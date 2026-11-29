@@ -91,14 +91,31 @@ def _resolve(session: Session, row: AgentFileEdit) -> tuple[str, bool]:
 
 def _folder_id(
     session: Session, project_id: int, parent_id: int | None, name: str
-) -> int:
+) -> int | None:
     """The id of folder `name` under `parent_id`, created if it is missing.
 
     An overlay row stores a project-relative path, but a FileEntry stores one
     name plus a parent. Flattening "chapters/new.tex" into the name would leave
     a separator in it, and `project_source_paths` refuses a name like that for
     the whole project -- so every later compile breaks, not just this file.
+
+    None when a *non-folder* entry already holds the name, which the caller
+    turns into a conflict. Minting the folder anyway left two entries with one
+    name, `project_source_paths` then yielded both, and the next materialise
+    raised NotADirectoryError on the write -- so every compile in the project
+    failed until someone deleted one, long after this accept.
     """
+    taken = session.exec(
+        select(FileEntry).where(
+            FileEntry.project_id == project_id,
+            FileEntry.parent_id == parent_id,
+            FileEntry.name == name,
+            FileEntry.type != "folder",
+        )
+    ).first()
+    if taken is not None:
+        return None
+
     folder = session.exec(
         select(FileEntry).where(
             FileEntry.project_id == project_id,
@@ -227,6 +244,15 @@ def accept_task(
             parent_id = None
             for folder in folders:
                 parent_id = _folder_id(session, task.project_id, parent_id, folder)
+                if parent_id is None:
+                    break
+            if folders and parent_id is None:
+                conflict(
+                    row,
+                    f"{row.path!r} needs a folder named {folder!r}, but a file "
+                    "of that name is already there.",
+                )
+                continue
             entry = FileEntry(
                 project_id=task.project_id, parent_id=parent_id, name=name,
                 type="file",

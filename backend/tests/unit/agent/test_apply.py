@@ -709,3 +709,28 @@ class TestTerminalStatus:
             assert reject_task(s, task) == []
             assert task.status == TASK_COMPLETED
 
+
+class TestFolderCollision:
+    def test_a_create_conflicts_when_a_file_holds_the_folder_name(self, fx) -> None:
+        """Minting the folder anyway left two root entries named 'chapters'.
+
+        `project_source_paths` then yields both, and the next materialise raises
+        NotADirectoryError on the write -- so every compile in the project fails
+        until the user deletes one of them, long after this accept.
+        """
+        _, engine, project_id, _, task_id = fx
+        with Session(engine) as s:
+            clash = FileEntry(project_id=project_id, name="chapters", type="file")
+            s.add(clash); s.commit(); s.refresh(clash)
+            create_file_snapshot(s, clash.id, "a file, not a folder")
+            stage_create(s, task_id, project_id, "chapters/new.tex", "Fresh.")
+            s.commit()
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert [r.status for r in results] == [EDIT_CONFLICTED]
+            named_chapters = s.exec(
+                select(FileEntry).where(FileEntry.name == "chapters")
+            ).all()
+            assert [e.type for e in named_chapters] == ["file"]
