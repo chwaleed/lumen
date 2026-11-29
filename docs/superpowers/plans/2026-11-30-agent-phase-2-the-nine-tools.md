@@ -7,7 +7,12 @@
 every tool is exercised and proven without a model, an API key, or a network call.
 
 **Architecture:** One module per tool group under `backend/src/agent/tools/`, each a
-plain function over a `Session` returning a dataclass. No LangChain binding yet — Phase 3
+plain function over a `ToolContext` returning a dataclass. **A tool is given a session
+factory, never a live session** — spec line 279: *"A tool never receives a long-lived
+session; it opens and closes its own"*. The compile tool is the case that forces it: it
+blocks for up to `compile_queue_timeout_seconds` (120s) and must not hold a pooled
+connection while it does. Each tool therefore owns its transaction and commits it, so a
+tool call and whatever it staged land together or not at all. No LangChain binding yet — Phase 3
 wraps these; Phase 2 proves them. Reads route through Phase 1's `overlay_content` so the
 agent sees its own staged edits; writes route through `stage_edit`/`stage_create` so
 nothing touches the project until accept.
@@ -41,7 +46,7 @@ Every task's requirements implicitly include this section.
 | `overlay_creates(session, task_id)` | Staged `OP_CREATE` rows as `{project_relative_path: content}`. Creates have no `FileEntry`, so the entry-keyed resolver can never reach them. |
 | `materialise_project(..., content_resolver=None, extra_files=None)` | `content_resolver` for existing entries; `extra_files` for staged creates. A real project file wins over a staged create. |
 | `stage_edit` / `stage_create` | The only write paths. Both refuse `file_url` entries and `is_executed_by_toolchain` names. |
-| `_count_overlapping` | "Appears exactly once" counts **overlapping** positions. `"aaa"` contains `"aa"` twice. |
+| `count_overlapping` | "Appears exactly once" counts **overlapping** positions. `"aaa"` contains `"aa"` twice. **Task 7 renames this from `_count_overlapping` to `count_overlapping`** — it is not an implementation detail, it is the definition of uniqueness that `edit_file`'s refusal message quotes, and a private name crossing a module boundary makes every future caller re-litigate whether it may. |
 | `apply_replacement` raises | `NoMatch` (zero) / `Ambiguous` (more than one), both `ReplacementError`. |
 
 ---
@@ -50,6 +55,19 @@ Every task's requirements implicitly include this section.
 
 Each is given/when/then so it can be failed. **No task is complete until its
 acceptance tests pass end to end.** None of these needs a model.
+
+**B0. An agent compile sees the overlay, through the worker.**
+Given a task with a staged edit to `main.tex` and a staged create of
+`chapters/new.tex`, and a `compile_jobs` row whose `agent_task_id` is that task;
+when the **compile worker** runs that job — not `materialise_project` called directly;
+then the work directory holds the staged text for `main.tex` and the created
+`chapters/new.tex`, and the project's own snapshots are unchanged. Given the same project
+with a job whose `agent_task_id` is NULL, the work directory holds the snapshot text and
+no `chapters/new.tex`.
+
+This is the acceptance test Gate 1 should have had. Its A1 and A2 called
+`materialise_project` directly, so they proved the function and not the path, and the
+path did not exist.
 
 **B1. `list_files` returns structure, never content.**
 Given a project with `main.tex`, `chapters/intro.tex` and an uploaded `fig.png`;
@@ -184,7 +202,30 @@ passes with `ANTHROPIC_API_KEY` unset; `-m texlive` passes.
 | `backend/alembic/versions/` | One revision only if a column is genuinely needed. Expected: none. |
 
 Tests mirror this: `backend/tests/unit/agent/tools/test_<module>.py`, plus
-`backend/tests/integration/compiles/` for B10, B14 and B17.
+`backend/tests/integration/compiles/` for B0, B10 and B14 and
+`backend/tests/integration/agent/` for B17.
+
+### The shared fixtures — define these in `backend/tests/unit/agent/tools/conftest.py`
+
+Every test body in this plan is written against these names. **The test bodies below are
+illustrative of intent, not literal pytest: implement them as real functions taking these
+fixtures as parameters.** Where a body references `ctx`, `task`, `session` or a helper, it
+means the fixture of that name here.
+
+| Fixture | What it is |
+|---|---|
+| `fixture` | `(settings, engine, project_id, entry_id, task_id)`. Project with `main.tex` = `Hello world`, `chapters/intro.tex` = `Chapter intro`, `appendix/intro.tex`, an uploaded `fig.png` with `file_url` set, and one `queued` task. Builds its own engine and `_engines.pop(url, None)` on teardown. |
+| `ctx` | A `ToolContext` over `fixture`'s engine, carrying `settings` so tests can `model_copy` it. |
+| `other_ctx` | A `ToolContext` for a **second task on the SAME project with a terminal status**. It must be terminal: the partial unique index allows one active task per project, and a different-project task would make `resolve_entry` raise instead of returning the snapshot — which is not what the overlay-isolation tests mean to assert. |
+| `big_file` | A handle to `chapters/long.tex`, 100 lines of `line N`, with `.path` and `.size_bytes`. Over every ceiling any test sets. |
+| `ranked_ctx` | A `ctx` whose `main.tex` is `RANKED` from Task 5. |
+| `big_search_ctx` | Five chapters, `chapters/one.tex` … `chapters/five.tex`, **each ≥ 4 KB of filler prose**. `widget` appears ~40 times across four of them. `chapters/three.tex` begins at **line 1** with `\section{Widgets}` and contains **exactly three** occurrences of lowercase `widget` inside that section. The heading says `Widgets` so the lowercase pattern does not match it — deliberate, so the count is three and not four. |
+| `flat_ctx` | One file, no sectioning commands at all. For B6. |
+
+The byte sizes in `big_search_ctx` are load-bearing, not decoration: B17 asserts that
+two-stage retrieval costs a fraction of reading the chapters whole, and on a toy fixture
+the outline and hit `repr`s alone exceed the chapters, so the assertion fails on a correct
+implementation.
 
 ---
 
@@ -192,22 +233,198 @@ Tests mirror this: `backend/tests/unit/agent/tools/test_<module>.py`, plus
 
 | # | Task | Acceptance tests | Needs Docker |
 |---|---|---|---|
-| 1 | Tool plumbing and `list_files` | B1 | No |
-| 2 | `read_file` | B2, B3, B4 | No |
-| 3 | `outline` | B5, B6 | No |
-| 4 | `search` | B7, B8, B9 | No |
-| 5 | `locate` | B10, B11 | B10 yes |
-| 6 | `edit_file` and `write_file` | B12, B13 | No |
-| 7 | `compile` and its own slot | B14, B15 | B14 yes |
-| 8 | `read_log` | B16 | No |
-| 9 | End-to-end proof | B17, B18 | Yes |
+| **1** | **Wire the overlay into the compile worker** | **B0** | **yes** |
+| 2 | Tool plumbing and `list_files` | B1 | No |
+| 3 | `read_file` | B2, B3, B4 | No |
+| 4 | `outline` | B5, B6 | No |
+| 5 | `search` | B7, B8, B9 | No |
+| 6 | `locate` | B10, B11 | B10 yes |
+| 7 | `edit_file` and `write_file` | B12, B13 | No |
+| 8 | `compile` and its own slot | B14, B15 | B14 yes |
+| 9 | `read_log` | B16 | No |
+| 10 | End-to-end proof | B17, B18 | Yes |
+
+**Task 1 comes first and nothing else can be proven before it.** Phase 1 added
+`content_resolver` and `extra_files` to `materialise_project`, and the compile worker
+never passed either — the only callers in the repo are tests. So the overlay is reachable
+from tests and from nothing else, and a real agent compile would typeset the project with
+the staged edits absent. Gate 1's A1/A2 proved the function and not the path.
 
 Task detail follows in the sections below. Each task's implementer receives only its own
 section plus the Global Constraints and the inherited-contracts table.
 
 ---
 
-### Task 1: Tool plumbing and `list_files`
+### Task 1: Wire the overlay into the compile worker
+
+**Files:**
+- Modify: `backend/src/compiles/worker.py`, `backend/src/compiles/service.py`
+- Test: `backend/tests/unit/compiles/test_worker_overlay.py`,
+  `backend/tests/integration/compiles/test_worker_overlay.py` (`-m texlive`)
+
+**Interfaces:**
+- Consumes: `overlay_resolver`, `overlay_creates` from `src.agent.overlay`.
+- Produces: `create_job(session, project, *, root_file_id=None, agent_task_id=None, halt_on_error=False)`
+  — two new keyword arguments, both defaulting to today's behaviour.
+
+**Why this task exists and why it is first.** `materialise_project` grew
+`content_resolver` and `extra_files` in Phase 1, and `worker.py:85` never passed either:
+
+```python
+paths = materialise_project(session, project, settings, work_dir)
+```
+
+`grep -rn "content_resolver=\|extra_files=" src/ tests/` returns **only test files**. So
+an agent compile typesets project state with the staged edits missing, which is the one
+thing §4.1 calls "build step 1, and the rest of the agent is worthless without it".
+
+**`agent_task_id` already exists** on `compile_jobs` (added by Phase 1's
+`20261129_0003`), so **no migration is needed**. Confirm that rather than assuming it.
+
+**`--halt-on-error`**: `compile/compile.sh:29` accepts the flag, but
+`grep halt backend/src/compiles/worker.py` is **empty** — there is no path from a job row
+to the flag. This task adds one. Decide between a new nullable boolean column (needs a
+migration) and deriving it from `agent_task_id is not None` (no migration, and every
+agent compile wants it). **Prefer deriving it**, and say so in a comment: the spec asks
+for `--halt-on-error` on agent compiles specifically, so a column would be a second way
+to say the same thing.
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+def test_an_agent_job_materialises_through_the_overlay(tmp_path, fixture) -> None:
+    """The worker, not materialise_project, is what has to pass the resolver."""
+    settings, engine, project_id, entry_id, task_id = fixture
+    with Session(engine) as session:
+        entry = session.get(FileEntry, entry_id)
+        stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
+        stage_create(session, task_id, project_id, "chapters/new.tex", "New chapter.")
+        project = session.get(Project, project_id)
+        job = create_job(session, project, agent_task_id=task_id)
+
+        work = tmp_path / "work"
+        written = materialise_for_job(session, job, project, settings, work)
+
+        assert (work / "main.tex").read_text() == "Goodbye world"
+        assert (work / "chapters" / "new.tex").read_text() == "New chapter."
+        assert "chapters/new.tex" in written
+        # The project itself is untouched: that is the whole point of staging.
+        assert get_latest_file_snapshot(session, entry_id).content == "Hello world"
+
+
+def test_a_human_job_is_unaffected(tmp_path, fixture) -> None:
+    settings, engine, project_id, entry_id, task_id = fixture
+    with Session(engine) as session:
+        entry = session.get(FileEntry, entry_id)
+        stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
+        stage_create(session, task_id, project_id, "chapters/new.tex", "New chapter.")
+        project = session.get(Project, project_id)
+        job = create_job(session, project)          # agent_task_id stays NULL
+
+        work = tmp_path / "work"
+        materialise_for_job(session, job, project, settings, work)
+
+        # A staged edit must leak into nobody else's compile, including the
+        # user's own Compile button on the same project.
+        assert (work / "main.tex").read_text() == "Hello world"
+        assert not (work / "chapters" / "new.tex").exists()
+
+
+def test_halt_on_error_is_requested_only_for_agent_jobs(fixture) -> None:
+    settings, engine, project_id, _, task_id = fixture
+    with Session(engine) as session:
+        project = session.get(Project, project_id)
+        agent_job = create_job(session, project, agent_task_id=task_id)
+        human_job = create_job(session, project)
+        assert halt_on_error_for(agent_job) is True
+        assert halt_on_error_for(human_job) is False
+```
+
+- [ ] **Step 2: Run them and watch them fail**
+
+Run: `cd backend && python -m pytest tests/unit/compiles/test_worker_overlay.py -q`
+Expected: FAIL — `ImportError: cannot import name 'materialise_for_job'`.
+
+- [ ] **Step 3: Extend `create_job`**
+
+```python
+def create_job(
+    session: Session,
+    project: Project,
+    *,
+    root_file_id: int | None = None,
+    agent_task_id: int | None = None,
+) -> CompileJob:
+    job = CompileJob(
+        project_id=project.id,
+        root_file_id=root_file_id,
+        engine=project_engine(project),
+        status=STATUS_QUEUED,
+        # Set here rather than by the caller after the fact, so a job can never
+        # exist briefly without the id that decides whether it sees the overlay.
+        agent_task_id=agent_task_id,
+    )
+    session.add(job)
+    session.commit()
+    session.refresh(job)
+    return job
+```
+
+- [ ] **Step 4: Add the two helpers in `src/compiles/service.py`**
+
+```python
+def halt_on_error_for(job: CompileJob) -> bool:
+    """Whether this job wants latexmk to stop at the first error.
+
+    Derived from `agent_task_id` rather than stored, because the spec asks for
+    --halt-on-error on agent compiles specifically and a column would be a
+    second way to say the same thing -- one that could disagree with the first.
+    An agent reads the first error and fixes it; a human wants the whole list.
+    """
+    return job.agent_task_id is not None
+
+
+def materialise_for_job(
+    session: Session,
+    job: CompileJob,
+    project: Project,
+    settings: Settings,
+    work_dir: Path,
+) -> list[str]:
+    """Materialise for one job, through the overlay when the job is an agent's.
+
+    The resolver and extra_files existed from Phase 1 and nothing passed them, so
+    an agent compile typeset the project without the staged edits -- the function
+    worked and the path did not exist.
+    """
+    if job.agent_task_id is None:
+        return materialise_project(session, project, settings, work_dir)
+    return materialise_project(
+        session, project, settings, work_dir,
+        content_resolver=overlay_resolver(session, job.agent_task_id),
+        extra_files=overlay_creates(session, job.agent_task_id),
+    )
+```
+
+- [ ] **Step 5: Call it from the worker**
+
+Replace `worker.py:85` with `materialise_for_job(session, job, project, settings, work_dir)`,
+and pass `--halt-on-error` to the container when `halt_on_error_for(job)` is true. Read the
+surrounding code first: the argument list is assembled a few lines further down, and the
+flag belongs with the other per-job arguments rather than in a second place.
+
+- [ ] **Step 6: Run the tests and watch them pass**, then the `-m texlive` test proving a
+  staged create reaches a real PDF through the worker.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git commit -m "Materialise an agent compile through its overlay"
+```
+
+---
+
+### Task 2: Tool plumbing and `list_files`
 
 **Files:**
 - Create: `backend/src/agent/tools/__init__.py`, `backend/src/agent/tools/base.py`, `backend/src/agent/tools/files.py`
@@ -219,11 +436,26 @@ section plus the Global Constraints and the inherited-contracts table.
   `src.file_entries.service` (signature `(session, project) -> list[FileEntry]`);
   `entry_path` from `src.agent.overlay`.
 - Produces:
+  - `ToolContext` — frozen dataclass carrying `task_id`, `project_id`, `user_id`,
+    `session_factory: Callable[[], ContextManager[Session]]` and `iteration: int = 0`.
+    `ctx.session()` is the context manager every tool opens.
   - `ToolError(Exception)` with `retryable: bool` — a retryable error is one the model can
     react to and try again (a queue timeout); a fatal one ends the step.
-  - `record_step(session, task, node, iteration, seq, tool_name, tool_input, tool_output) -> AgentStep`
-  - `list_files(session, task) -> list[FileInfo]` where
-    `FileInfo = (path: str, size_bytes: int | None, is_asset: bool)`
+  - `record_step(session, task, node, iteration, tool_name, tool_input, tool_output) -> AgentStep`
+  - `list_files(ctx) -> list[FileInfo]` where
+    `FileInfo = (path: str, size_bytes: int | None, is_asset: bool, staged_create: bool)`
+
+**Every public tool takes `ctx` as its first and only session-bearing argument.** Internal
+helpers (`resolve_entry`, `file_content`) still take a `Session`, because they run inside a
+tool's own transaction. Tests build a `ToolContext` from the fixture engine:
+
+```python
+@pytest.fixture()
+def ctx(fixture):
+    _, engine, project_id, _, task_id = fixture
+    return ToolContext(task_id=task_id, project_id=project_id, user_id=1,
+                       session_factory=lambda: Session(engine))
+```
 
 Why a `retryable` flag on the error type rather than a status string: the only caller that
 cares is Phase 3's graph, and it has exactly one decision to make — retry the tool or fail
@@ -250,6 +482,11 @@ class TestListFiles:
             assert by_path["main.tex"].is_asset is False
             # Structure only. A tool that leaked content would make the tree
             # unusable on a large project, which is the one place it is needed.
+            # Sizes are real, not None: a tree of None sizes cannot tell the
+            # agent whether a read will clear the ceiling.
+            assert by_path["main.tex"].size_bytes == len(b"Hello world")
+            # Asserted against the serialised result rather than named fields,
+            # so adding a content field later fails here too.
             blob = repr(infos)
             assert "Hello world" not in blob
             assert "Chapter intro" not in blob
@@ -297,9 +534,33 @@ In `backend/src/core/config.py`, beside `agent_max_file_bytes`:
 """What every tool shares: its error type and how a call becomes a step row."""
 from __future__ import annotations
 
-from sqlmodel import Session, select, func
+from collections.abc import Callable
+from contextlib import AbstractContextManager as ContextManager
+from dataclasses import dataclass
+
+from sqlmodel import Session, func, select
 
 from src.agent.models import AgentStep, AgentTask
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    """What a tool is given instead of a session.
+
+    A session FACTORY, not a session: the compile tool blocks for up to 120s and
+    must not hold a pooled connection while it waits. Each tool opens its own
+    short transaction and commits it, so a tool call and whatever it staged land
+    together or not at all.
+    """
+
+    task_id: int
+    project_id: int
+    user_id: int
+    session_factory: Callable[[], ContextManager[Session]]
+    iteration: int = 0
+
+    def session(self) -> ContextManager[Session]:
+        return self.session_factory()
 
 
 class ToolError(Exception):
@@ -340,11 +601,11 @@ def record_step(
     tool_output: dict | None = None,
     message: str | None = None,
 ) -> AgentStep:
-    """Append one step. The caller flushes or commits; this never does.
+    """Append one step. The tool commits; this never does.
 
-    Keeping the commit out means a tool call and whatever it staged land in one
-    transaction, so a crash cannot leave a step claiming an edit that is not
-    there.
+    The commit stays with the tool so a step row and whatever it staged land in
+    the same transaction -- a crash between them would otherwise leave a step
+    claiming an edit that is not there.
     """
     step = AgentStep(
         task_id=task.id,
@@ -398,9 +659,17 @@ def list_files(session: Session, task: AgentTask) -> list[FileInfo]:
     for entry in list_project_files(session, project):
         if entry.type == "folder":
             continue
+        # `size_bytes` on FileEntry is set only for uploads
+        # (file_entries/service.py:127), so every .tex would report None. Take
+        # the length of what the agent would actually read, which is also the
+        # number that tells it whether a read will clear the ceiling.
+        if entry.file_url:
+            size = entry.size_bytes
+        else:
+            size = len(file_content(session, task, entry)[0].encode("utf-8"))
         out.append(FileInfo(
             path=entry_path(session, entry),
-            size_bytes=entry.size_bytes,
+            size_bytes=size,
             is_asset=bool(entry.file_url),
         ))
 
@@ -430,7 +699,7 @@ git commit -m "Add the agent tool base and list_files"
 
 ---
 
-### Task 2: `read_file`
+### Task 3: `read_file`
 
 **Files:**
 - Modify: `backend/src/agent/tools/files.py`
@@ -474,26 +743,29 @@ class TestReadFile:
             session.commit()
             assert read_file(session, other_task, "main.tex").content == "Hello world"
 
-    def test_a_whole_file_read_over_the_ceiling_is_refused_not_truncated(self, fixture) -> None:
-        settings, engine, _, entry_id, task_id = fixture
-        small = settings.model_copy(update={"agent_max_read_bytes": 16})
-        with Session(engine) as session:
-            task = session.get(AgentTask, task_id)
-            with pytest.raises(ToolError) as caught:
-                read_file(session, task, "main.tex", settings=small)
-            # Both numbers, because "too big" without them tells the agent
-            # nothing about how to page.
-            assert "16" in str(caught.value)
-            assert str(len("Hello world".encode("utf-8"))) in str(caught.value)
+    def test_a_whole_file_read_over_the_ceiling_is_refused_not_truncated(self, ctx, big_file) -> None:
+        """`big_file` is 100 lines of `line N`, comfortably over both ceilings.
 
-    def test_a_paged_read_of_the_same_file_succeeds(self, fixture) -> None:
-        settings, engine, _, _, task_id = fixture
-        small = settings.model_copy(update={"agent_max_read_bytes": 16})
-        with Session(engine) as session:
-            task = session.get(AgentTask, task_id)
-            got = read_file(session, task, "main.tex", offset=1, limit=1, settings=small)
-            assert got.content == "Hello world"
-            assert got.start_line == 1 and got.end_line == 1
+        The first draft set the ceiling to 16 against an 11-byte `main.tex`, so
+        `11 > 16` was False and the test DID NOT RAISE -- and its paired paged
+        test reused the same 16 against the same 11 bytes, so fixing one broke
+        the other. The two need different numbers and a file bigger than both.
+        """
+        over = ctx.settings.model_copy(update={"agent_max_read_bytes": 64})
+        with pytest.raises(ToolError) as caught:
+            read_file(ctx, big_file.path, settings=over)
+        # Both numbers, because "too big" without them tells the agent nothing
+        # about how to page.
+        assert "64" in str(caught.value)
+        assert str(big_file.size_bytes) in str(caught.value)
+
+    def test_a_paged_read_of_the_same_file_succeeds(self, ctx, big_file) -> None:
+        # A ceiling that a 2-line slice fits under but the whole file does not.
+        over = ctx.settings.model_copy(update={"agent_max_read_bytes": 64})
+        got = read_file(ctx, big_file.path, offset=3, limit=2, settings=over)
+        assert got.content == "line 3\nline 4"
+        assert (got.start_line, got.end_line) == (3, 4)
+        assert got.total_lines == 100
 
     def test_the_hash_is_of_the_whole_file_even_on_a_partial_read(self, fixture) -> None:
         _, engine, project_id, _, task_id = fixture
@@ -641,7 +913,7 @@ git commit -m "Add read_file, reading through the agent overlay"
 
 ---
 
-### Task 3: `outline`
+### Task 4: `outline`
 
 **Files:**
 - Create: `backend/src/agent/tools/outline.py`
@@ -813,15 +1085,23 @@ def _strip_comment(line: str) -> str:
 def _balanced(text: str, open_at: int) -> tuple[str, int]:
     """The contents of the brace group starting at `open_at`, and the index after it."""
     depth = 0
-    for index in range(open_at, len(text)):
+    index = open_at
+    while index < len(text):
+        # Skip the escaped character, not just the backslash: `continue` on the
+        # backslash alone still counted the `{` in `\section{A \{ brace}`, so the
+        # title ran past its closing brace and swallowed the rest of the line.
         if text[index] == "\\":
+            index += 2
             continue
         if text[index] == "{":
             depth += 1
+            index += 1
+            continue
         elif text[index] == "}":
             depth -= 1
             if depth == 0:
                 return text[open_at + 1:index], index + 1
+        index += 1
     return text[open_at + 1:], len(text)
 
 
@@ -894,7 +1174,7 @@ git commit -m "Add outline, the document's sectioning skeleton"
 
 ---
 
-### Task 4: `search`
+### Task 5: `search`
 
 **Files:**
 - Create: `backend/src/agent/tools/search.py`
@@ -924,20 +1204,30 @@ map already in the source.
 - [ ] **Step 1: Write the failing tests**
 
 ```python
+# Every line below must contain the SEARCH PATTERN verbatim, or the test asserts
+# an ordering over hits that were never produced. The first draft of this fixture
+# used `\section{Compile latency}` (capital C) and `\label{sec:compile-latency}`
+# (hyphen), so the pattern matched neither, `wheres` came back as
+# ['index','first_para','body'], and `.index("heading")` raised ValueError --
+# the test failed without ever testing ranking.
+PATTERN = "compile latency"
 RANKED = "\n".join([
-    r"\section{Compile latency}",          # 1 heading
-    r"\label{sec:compile-latency}",        # 2 label
-    r"\index{compile latency}",            # 3 index
-    "We care about compile latency here.", # 4 first paragraph
+    r"\section{compile latency}",           # 1 heading
+    r"\label{compile latency}",             # 2 label
+    r"\index{compile latency}",             # 3 index
+    "We care about compile latency here.",  # 4 first paragraph
     "",
     "Later prose mentions compile latency again.",  # 6 body
 ])
 
 
 class TestRanking:
-    def test_heading_and_label_outrank_prose(self, fixture_with(RANKED)) -> None:
-        got = search(session, task, "compile latency")
+    def test_heading_and_label_outrank_prose(self, ranked_ctx) -> None:
+        got = search(ranked_ctx, PATTERN)
         wheres = [hit.where for hit in got.hits]
+        # Guard the fixture before asserting the ordering: if the pattern stops
+        # matching every category, the assertions below fail for the wrong reason.
+        assert set(wheres) == {"heading", "label", "index", "first_para", "body"}
         # Asserted by position, not presence: a ranking that merely contains the
         # right values in the wrong order is the bug this test exists for.
         assert wheres.index("heading") < wheres.index("first_para")
@@ -1067,7 +1357,7 @@ def classify_line(line: str, is_first_para: bool) -> str:
     return "first_para" if is_first_para else "body"
 
 
-def section_range(headings: list[Heading], path: str, line: int) -> tuple[int, int]:
+def section_range(headings: list[Heading], line: int, total_lines: int) -> tuple[int, int]:
     """The line span the heading at `line` owns.
 
     Ends where the next heading of the same or higher level begins, so a chapter
@@ -1076,11 +1366,13 @@ def section_range(headings: list[Heading], path: str, line: int) -> tuple[int, i
     """
     chosen = next((h for h in headings if h.line == line), None)
     if chosen is None:
-        raise ToolError(f"No heading at line {line} of {path!r}.")
+        raise ToolError(f"No heading begins at line {line}; scope must name one from outline().")
     for heading in headings:
         if heading.line > chosen.line and heading.level <= chosen.level:
             return (chosen.line, heading.line - 1)
-    return (chosen.line, 1 << 30)
+    # The real last line, not a sentinel: this range is also handed to read_file
+    # as offset/limit, where 1 << 30 would be a nonsense limit.
+    return (chosen.line, total_lines)
 
 
 def search(
@@ -1158,7 +1450,7 @@ git commit -m "Add search, ranked by where the match landed"
 
 ---
 
-### Task 5: `locate`
+### Task 6: `locate`
 
 **Files:**
 - Create: `backend/src/agent/tools/locate.py`
@@ -1341,13 +1633,21 @@ def locate(session: Session, task: AgentTask, page: int, *, iteration: int = 0) 
                                  "page index. Compile first, then locate.")
 
     project = session.get(Project, task.project_id)
+    # Keyed by "/" + the project-relative path so the endswith below is anchored
+    # at a path separator: unanchored, "/work/xmain.tex" would resolve to
+    # "main.tex" and map a page to the wrong file.
     by_workdir: dict[str, str] = {}
     for entry, rel_path in project_source_paths(session, project):
-        by_workdir[Path(rel_path).as_posix()] = rel_path
+        by_workdir["/" + Path(rel_path).as_posix()] = rel_path
 
+    # `synctex_path` is RELATIVE to Settings.compile_output_dir (models.py:76), and
+    # output_path refuses anything resolving outside it. Reading it as an absolute
+    # path raised FileNotFoundError, which this very `except OSError` then
+    # swallowed -- so locate would have reported "could not be read" forever and
+    # the cause would have been invisible.
     try:
-        raw = gzip.decompress(Path(job.synctex_path).read_bytes())
-    except (OSError, gzip.BadGzipFile) as exc:
+        raw = gzip.decompress(output_path(settings, job.synctex_path).read_bytes())
+    except (OSError, gzip.BadGzipFile, ProjectFilesError) as exc:
         return Located([], True, f"The page index for this task could not be read: {exc}")
 
     spans: dict[str, list[int]] = {}
@@ -1356,13 +1656,20 @@ def locate(session: Session, task: AgentTask, page: int, *, iteration: int = 0) 
         # tail, which is the same list materialise_project wrote.
         posix = Path(workdir_path).as_posix()
         rel = next((r for w, r in by_workdir.items() if posix.endswith(w)), None)
+        if rel is None and posix.lstrip("/") in {v for v in by_workdir.values()}:
+            rel = posix.lstrip("/")        # synctex can record a bare relative path
         if rel is not None:
             spans.setdefault(rel, []).append(line)
 
     positions = [(path, (min(lines), max(lines))) for path, lines in sorted(spans.items())]
 
+    # Scoped to THIS project. Unscoped, any other project's save would flag this
+    # run stale and send the agent to re-compile for no reason.
     newest_snapshot = session.exec(
-        select(FileSnapshot.created_at).order_by(FileSnapshot.created_at.desc())
+        select(FileSnapshot.created_at)
+        .join(FileEntry, FileEntry.id == FileSnapshot.file_id)
+        .where(FileEntry.project_id == task.project_id)
+        .order_by(FileSnapshot.created_at.desc())
     ).first()
     stale = bool(newest_snapshot and job.created_at and newest_snapshot > job.created_at)
 
@@ -1386,7 +1693,7 @@ git commit -m "Add locate, mapping a PDF page to source through SyncTeX"
 
 ---
 
-### Task 6: `edit_file` and `write_file`
+### Task 7: `edit_file` and `write_file`
 
 **Files:**
 - Create: `backend/src/agent/tools/writes.py`
@@ -1505,7 +1812,13 @@ from sqlmodel import Session
 
 from src.agent.models import OP_CREATE, OP_EDIT, AgentTask
 from src.agent.overlay import OverlayError, stage_create, stage_edit
-from src.agent.replacements import Ambiguous, NoMatch, Replacement, _count_overlapping
+from src.agent.replacements import (
+    Ambiguous,
+    NoMatch,
+    Replacement,
+    ReplacementError,
+    count_overlapping,
+)
 from src.agent.tools.base import ToolError, record_step
 from src.agent.tools.files import file_content, resolve_entry
 from src.core.config import Settings, get_settings
@@ -1537,8 +1850,12 @@ def edit_file(
     rather than on a version number.
     """
     entry = resolve_entry(session, task, path)
+    # Count against exactly what stage_edit will apply to. It chains off
+    # `row.preview_content` when a pending row exists, so counting against the
+    # snapshot would put the wrong number in the Ambiguous message -- the one
+    # number the model uses to decide whether to add context or pass replace_all.
     current, _ = file_content(session, task, entry)
-    occurrences = _count_overlapping(current, old_string)
+    occurrences = count_overlapping(current, old_string)
 
     try:
         row = stage_edit(
@@ -1559,6 +1876,11 @@ def edit_file(
             f"surrounding text to make it unique, or pass replace_all=True.",
             retryable=False,
         ) from exc
+    except ReplacementError as exc:
+        # The base class, for the cases that are neither NoMatch nor Ambiguous --
+        # an empty `old_string` is refused at replacements.py:67. Without this it
+        # escapes as something Phase 3's graph has no branch for.
+        raise ToolError(str(exc), retryable=False) from exc
     except OverlayError as exc:
         raise ToolError(str(exc), retryable=False) from exc
 
@@ -1616,7 +1938,7 @@ git commit -m "Add edit_file and write_file over the agent overlay"
 
 ---
 
-### Task 7: `compile` and its own concurrency slot
+### Task 8: `compile` and its own concurrency slot
 
 **Files:**
 - Create: `backend/src/agent/tools/compiling.py`
@@ -1624,13 +1946,34 @@ git commit -m "Add edit_file and write_file over the agent overlay"
 - Test: `backend/tests/unit/agent/tools/test_compiling.py`, `backend/tests/unit/compiles/test_service.py`
 
 **Interfaces:**
-- Consumes: `CompileJob`, `STATUS_*` from `src.compiles.models`; `claim_next_job`,
-  `running_jobs_per_user` from `src.compiles.service`.
+- Consumes: `CompileJob`, `STATUS_*` from `src.compiles.models`; `claim_next_job` and
+  **`create_job(session, project, *, root_file_id=None, agent_task_id=None)`** from
+  `src.compiles.service` — Task 1 added that keyword, so this task inserts its job through
+  the same function the HTTP path uses rather than constructing a row by hand.
 - Produces:
   - `running_jobs_per_user_split(session) -> dict[int, tuple[int, int]]` — in-flight
     compiles per user as `(interactive, agent)`.
-  - `compile(session, task, iteration=0, settings=None) -> CompileOutcome` where
+  - `run_compile(ctx, settings=None) -> CompileOutcome` where
     `CompileOutcome = (status, error_count, duration_ms, job_id)`
+
+**Named `run_compile`, not `compile`.** `compile` is a Python builtin, and
+`tools/__init__.py` re-exports every tool into one namespace — shadowing it there would be
+a trap for every later reader of that module. The model-facing tool name stays `compile`;
+Phase 3 maps it.
+
+**Three mechanics the spec requires and the first draft of this plan left unnamed:**
+
+1. **The job row** comes from `create_job(session, project, agent_task_id=ctx.task_id)`.
+2. **`--halt-on-error`** is derived by `halt_on_error_for(job)` from Task 1. Nothing to do
+   here beyond passing the `agent_task_id`, which is what makes it true.
+3. **`task.compiles_used` is incremented by this tool**, in the same transaction that
+   inserts the job, and it counts against `compiles` rather than `iterations`. Increment
+   on insert, not on settle: a compile that was started and then timed out has consumed
+   the capacity whether or not it produced a PDF.
+
+**Sessions:** insert the job in one short transaction and close it. Then poll in separate
+short transactions with sleeps between, so no connection is held while blocked. This is
+the tool the session-factory rule in the Architecture section exists for.
 
 **Why `running_jobs_per_user` is not changed in place:** it has existing consumers and
 returns a plain count. Add the split function, and leave the original as a wrapper that
@@ -1681,28 +2024,47 @@ class TestClaimPartition:
 
 
 class TestCompileTool:
-    def test_inserts_a_job_carrying_the_agent_task_id(self, fixture) -> None:
-        _settle_next_job(session, STATUS_SUCCESS, error_count=0)
-        got = compile(session, task)
-        job = session.get(CompileJob, got.job_id)
-        assert job.agent_task_id == task.id
+    def test_inserts_a_job_carrying_the_agent_task_id(self, ctx, settle_next_job) -> None:
+        settle_next_job(STATUS_SUCCESS, error_count=0)
+        got = run_compile(ctx)
+        with ctx.session() as session:
+            job = session.get(CompileJob, got.job_id)
+            assert job.agent_task_id == ctx.task_id
+            # The flag the agent needs, derived rather than stored.
+            assert halt_on_error_for(job) is True
 
-    def test_a_queue_timeout_is_retryable_and_does_not_end_the_run(self, fixture) -> None:
-        quick = settings.model_copy(update={"compile_queue_timeout_seconds": 0})
+    def test_a_queue_timeout_is_retryable_and_does_not_end_the_run(self, ctx) -> None:
+        quick = ctx.settings.model_copy(update={"compile_queue_timeout_seconds": 0})
         with pytest.raises(ToolError) as caught:
-            compile(session, task, settings=quick)
+            run_compile(ctx, settings=quick)
         assert caught.value.retryable is True
-        session.refresh(task)
-        # A stopped worker must not kill a run; only the ceilings end one.
-        assert task.status not in TASK_TERMINAL_STATUSES
+        with ctx.session() as session:
+            task = session.get(AgentTask, ctx.task_id)
+            # A stopped compile worker must not kill a run; only the ceilings
+            # end one, and a timeout is something the model can react to.
+            assert task.status not in TASK_TERMINAL_STATUSES
 
-    def test_counts_against_compiles_not_iterations(self, fixture) -> None:
-        before = task.compiles_used
-        _settle_next_job(session, STATUS_SUCCESS, error_count=0)
-        compile(session, task)
-        session.refresh(task)
-        assert task.compiles_used == before + 1
-        assert task.iterations_used == before_iterations
+    def test_counts_against_compiles_not_iterations(self, ctx, settle_next_job) -> None:
+        with ctx.session() as session:
+            task = session.get(AgentTask, ctx.task_id)
+            before_compiles, before_iterations = task.compiles_used, task.iterations_used
+        settle_next_job(STATUS_SUCCESS, error_count=0)
+        run_compile(ctx)
+        with ctx.session() as session:
+            task = session.get(AgentTask, ctx.task_id)
+            assert task.compiles_used == before_compiles + 1
+            assert task.iterations_used == before_iterations
+
+    def test_a_timed_out_compile_still_consumed_its_capacity(self, ctx) -> None:
+        quick = ctx.settings.model_copy(update={"compile_queue_timeout_seconds": 0})
+        with ctx.session() as session:
+            before = session.get(AgentTask, ctx.task_id).compiles_used
+        with pytest.raises(ToolError):
+            run_compile(ctx, settings=quick)
+        with ctx.session() as session:
+            # Incremented on insert, not on settle: the capacity was spent.
+            # Otherwise a run facing a stopped worker retries without limit.
+            assert session.get(AgentTask, ctx.task_id).compiles_used == before + 1
 ```
 
 - [ ] **Step 2: Run them and watch them fail**
@@ -1764,9 +2126,11 @@ limit per candidate:
             break
 ```
 
-- [ ] **Step 4: Implement the tool**, polling the job to settle and raising a retryable
-  `ToolError` on `compile_queue_timeout_seconds`. Pass `--halt-on-error`, which
-  `compile/compile.sh` already supports at line 29 for exactly this caller.
+- [ ] **Step 4: Implement the tool.** Insert through `create_job(..., agent_task_id=...)`,
+  increment `task.compiles_used` in the same transaction, close it, then poll in separate
+  short transactions until the job reaches a terminal status or
+  `compile_queue_timeout_seconds` elapses — raising a **retryable** `ToolError` on timeout.
+  `--halt-on-error` needs nothing here: Task 1 derives it from `agent_task_id`.
 - [ ] **Step 5: Run the tests and watch them pass**
 - [ ] **Step 6: Commit**
 
@@ -1776,7 +2140,7 @@ git commit -m "Give agent compiles their own concurrency slot"
 
 ---
 
-### Task 8: `read_log`
+### Task 9: `read_log`
 
 **Files:**
 - Modify: `backend/src/agent/tools/compiling.py`
@@ -1812,19 +2176,37 @@ class TestReadLog:
         got = read_log(session, task)
         assert not any("exfiltrate" in (d.message or "") for d in got)
 
-    def test_is_deduplicated_and_capped(self, fixture) -> None:
-        _settled_job(session, project_id, agent_task_id=task_id,
-                     log="\n".join(["! Undefined control sequence.\nl.5 x"] * 30))
-        got = read_log(session, task, limit=5)
-        assert len(got) <= 5
+    def test_is_capped_at_the_limit(self, ctx) -> None:
+        # DISTINCT diagnostics, one per line. Thirty identical ones dedup to a
+        # single record, so `len(got) <= 5` would have held against an
+        # implementation with no cap at all -- measuring parse_log's dedup
+        # rather than this tool's limit.
+        log = "\n".join(f"! Undefined control sequence.\nl.{n} \\bad{n}" for n in range(1, 31))
+        _settled_job(ctx, log=log)
+        assert len(read_log(ctx, limit=5)) == 5
+
+    def test_is_deduplicated(self, ctx) -> None:
+        _settled_job(ctx, log="\n".join(["! Undefined control sequence.\nl.5 x"] * 30))
+        # Thirty identical diagnostics are one. parse_log owns this; the test
+        # pins that read_log does not undo it.
+        assert len(read_log(ctx, limit=25)) == 1
 
     def test_no_compile_is_an_empty_list_not_an_error(self, fixture) -> None:
         assert read_log(session, task) == []
 ```
 
-- [ ] **Step 2–4: Run failing, implement, run passing.** Read the job's `log_path`, parse
-  through `parse_log`, deduplicate on `(path, line, message)`, rank errors above warnings,
-  truncate to `limit`.
+- [ ] **Step 2–4: Run failing, implement, run passing.**
+
+Three things to get right, each already solved elsewhere in the repo:
+
+- **Read through `read_log_text(path, settings.compile_log_max_bytes)`**
+  (`src/compiles/service.py:475`). A runaway compile can emit a log of hundreds of
+  megabytes, which is exactly what that ceiling exists for. Resolve the path with
+  `output_path(settings, job.log_path)` — `log_path` is relative, like `synctex_path`.
+- **`parse_log` already deduplicates and ranks** (`log_parser.py:261, 264, 277`). Do not
+  re-implement either. The only new behaviour here is `[:limit]`.
+- **No compile is an empty list, not an error.** The agent asking for diagnostics before
+  compiling has made a sequencing mistake, not hit a failure.
 - [ ] **Step 5: Commit**
 
 ```bash
@@ -1833,7 +2215,7 @@ git commit -m "Add read_log, parsed diagnostics scoped to this run"
 
 ---
 
-### Task 9: End-to-end proof
+### Task 10: End-to-end proof
 
 **Files:**
 - Create: `backend/tests/integration/agent/test_tools_roundtrip.py`
@@ -1905,11 +2287,18 @@ Checked against the spec before execution:
    degradation rows are in Task 9; §1.1's two instruments (`retrieval_tokens`,
    `retrieval_missed`) are **deferred to Phase 3**, which owns the graph that can count
    them. Noted here so the omission is deliberate rather than forgotten.
-2. **Type consistency** — `FileInfo`, `FileRead`, `Heading`, `Outline`, `Hit`,
+2. **§1.1's instruments are half-recorded here, deliberately** — `retrieval_tokens` and
+   `retrieval_missed` already exist on `AgentTask` (`models.py:102, 105`), and Phase 3 owns
+   the graph that accumulates them. But a row count (`{"hits": 12}`) cannot be turned back
+   into tokens after the fact, so **every retrieval tool records `result_bytes` in its
+   `tool_output`** — `outline`, `search`, `read_file` and `locate`. Without it Phase 3
+   would have to re-run the tools to learn what they cost, which makes the cost/benefit
+   rule unmeasurable and so not a rule.
+3. **Type consistency** — `FileInfo`, `FileRead`, `Heading`, `Outline`, `Hit`,
    `SearchResult`, `Located`, `EditResult`, `CompileOutcome` are each defined once, in the
    module that produces them, and consumed by name elsewhere.
-3. **Checked, not assumed** — Task 6 depends on `Replacement` carrying `replace_all`.
+4. **Checked, not assumed** — Task 6 depends on `Replacement` carrying `replace_all`.
    Verified before execution: `src/agent/replacements.py:37` already has
    `replace_all: bool = False`, and `apply_replacement` already branches on it at line 74.
    So Task 6 adds nothing to Phase 1's frozen dataclass.
-4. **No placeholders** — every step has either real code or a named, bounded action.
+5. **No placeholders** — every step has either real code or a named, bounded action.
