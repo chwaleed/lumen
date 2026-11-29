@@ -202,6 +202,40 @@ class TestReadThrough:
 
             assert overlay_content(session, other.id, entry) is None
 
+    def test_returns_none_for_a_conflicted_row(self, fixture) -> None:
+        """A conflicted row describes an edit that was refused.
+
+        Serving it would show the agent, and a compile, a file that nothing ever
+        wrote -- the real snapshot is the only honest answer.
+        """
+        from src.agent.models import EDIT_CONFLICTED, AgentFileEdit
+
+        _, engine, _, entry_id, task_id = fixture
+        with Session(engine) as session:
+            entry = session.get(FileEntry, entry_id)
+            stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
+            session.commit()
+            row = session.exec(select(AgentFileEdit)).one()
+            row.status = EDIT_CONFLICTED
+            session.add(row)
+            session.commit()
+
+            assert overlay_content(session, task_id, entry) is None
+
+    def test_returns_none_after_the_run_is_rejected(self, fixture) -> None:
+        from src.agent.apply import reject_task
+        from src.agent.models import AgentTask
+
+        _, engine, _, entry_id, task_id = fixture
+        with Session(engine) as session:
+            entry = session.get(FileEntry, entry_id)
+            stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
+            session.commit()
+
+            reject_task(session, session.get(AgentTask, task_id))
+
+            assert overlay_content(session, task_id, entry) is None
+
     def test_the_resolver_matches_the_read_through(self, fixture) -> None:
         _, engine, _, entry_id, task_id = fixture
         with Session(engine) as session:

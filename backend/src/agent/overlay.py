@@ -42,6 +42,13 @@ def _row(session: Session, task_id: int, path: str) -> AgentFileEdit | None:
 
 
 def overlay_rows(session: Session, task_id: int) -> list[AgentFileEdit]:
+    """Every row of this task's overlay, whatever its status.
+
+    Deliberately unfiltered, unlike the read-through: this is what a review
+    panel lists, and a run's conflicted and applied rows are most of what the
+    reviewer needs to see. Filtering here would hide exactly the outcomes
+    someone opens the panel to read.
+    """
     return list(
         session.exec(
             select(AgentFileEdit)
@@ -87,7 +94,21 @@ def overlay_content(session: Session, task_id: int, entry: FileEntry) -> str | N
     missing -- which looks like a silent failure rather than an error.
     """
     row = _row(session, task_id, entry_path(session, entry))
-    return None if row is None else row.preview_content
+    # Pending only, because the overlay means "staged and still undecided". The
+    # filter is here and not in `_row`, which is the unique-index lookup the two
+    # write paths need unscoped by status: that index covers every status, so a
+    # `stage_create` that could not see a settled row would pass its duplicate
+    # check and then fail on the insert instead.
+    #
+    # An applied row is the case that was a plain wrong answer rather than a
+    # latent one. When accept re-applies to moved content, what it wrote is
+    # deliberately not the preview -- that is what `differs_from_preview`
+    # reports -- so serving the preview shadowed the snapshot accept had just
+    # written and rendered the human's edit missing. Conflicted and rejected
+    # rows describe edits that were refused or discarded; nothing wrote them.
+    if row is None or row.status != EDIT_PENDING:
+        return None
+    return row.preview_content
 
 
 def overlay_resolver(session: Session, task_id: int) -> Callable[[FileEntry], str | None]:

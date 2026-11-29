@@ -42,8 +42,12 @@ MAIN = """\\documentclass{article}
 \\input{appendix/intro}
 \\end{document}
 """
-CHAPTER = "Chapter intro: alpha body\n"
+# Two regions in the chapter, so a human can edit one while the agent edits the
+# other -- which is the case where accept re-applies and what it writes is
+# deliberately not the preview.
+CHAPTER = "Chapter intro: alpha body\nChapter tail: omega body\n"
 APPENDIX = "Appendix intro: alpha body\n"
+HUMAN_CHAPTER = CHAPTER.replace("Chapter tail: omega body", "Chapter tail: HUMAN TAIL")
 
 # Distinct anchors and distinct results per file. A shared anchor would still
 # pass if both nested files resolved to one overlay row, which is exactly the
@@ -51,8 +55,8 @@ APPENDIX = "Appendix intro: alpha body\n"
 CHAPTER_EDIT = Replacement("Chapter intro: alpha body", "Chapter intro: STAGED CHAPTER")
 APPENDIX_EDIT = Replacement("Appendix intro: alpha body", "Appendix intro: STAGED APPENDIX")
 
-STAGED_CHAPTER = "Chapter intro: STAGED CHAPTER\n"
-STAGED_APPENDIX = "Appendix intro: STAGED APPENDIX\n"
+STAGED_CHAPTER = CHAPTER.replace("Chapter intro: alpha body", "Chapter intro: STAGED CHAPTER")
+STAGED_APPENDIX = APPENDIX.replace("Appendix intro: alpha body", "Appendix intro: STAGED APPENDIX")
 
 
 @pytest.fixture()
@@ -189,6 +193,38 @@ def test_undo_returns_the_files_to_their_pre_accept_bytes(fx) -> None:
 
         assert original == _materialise(s, project, settings,
                                         Path(settings.compile_work_dir) / "after-undo")
+
+
+def test_the_resolver_never_shadows_what_accept_actually_wrote(fx) -> None:
+    """An applied row must fall through to the snapshot, not serve its preview.
+
+    When a human edits a different part of the same file, accept re-applies the
+    replacements to the current text, so what it writes is deliberately NOT the
+    preview -- `differs_from_preview` is that difference. A read-through that
+    ignores row status then serves the stale preview in preference to the file
+    accept just wrote, and a compile under the task renders the human's work
+    missing.
+    """
+    settings, engine, project, ids, task_id = fx
+    with Session(engine) as s:
+        chapter_id = ids["chapters/intro.tex"]
+        stage_edit(s, task_id, s.get(FileEntry, chapter_id), CHAPTER_EDIT)
+        create_file_snapshot(s, chapter_id, HUMAN_CHAPTER)
+        s.commit()
+
+        applied = accept_task(s, s.get(AgentTask, task_id))
+        assert [r.differs_from_preview for r in applied] == [True]
+
+        real = _materialise(s, project, settings,
+                            Path(settings.compile_work_dir) / "real")
+        resolved = _materialise(s, project, settings,
+                                Path(settings.compile_work_dir) / "resolved",
+                                resolver=overlay_resolver(s, task_id))
+
+        assert real["chapters/intro.tex"] == (
+            "Chapter intro: STAGED CHAPTER\nChapter tail: HUMAN TAIL\n"
+        )
+        assert resolved == real
 
 
 def test_reject_leaves_the_project_exactly_as_it_was(fx) -> None:
