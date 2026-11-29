@@ -36,6 +36,17 @@ done
 [ -n "$WORK" ] || { echo "compile.sh: --work is required" >&2; exit 2; }
 [ -d "$WORK" ] || { echo "compile.sh: '$WORK' is not a directory" >&2; exit 2; }
 
+# `docker run -v` reads a relative path as a NAMED VOLUME, not a directory, and
+# refuses it with a message about invalid characters. Resolve both paths here so
+# a relative argument is a working compile rather than an opaque Docker error --
+# and, for the cache, so it fails before seeding 251 MB into a directory that
+# was never going to be mounted.
+WORK=$(cd "$WORK" && pwd)
+if [ -n "$CACHE" ]; then
+  mkdir -p "$CACHE"
+  CACHE=$(cd "$CACHE" && pwd)
+fi
+
 # latexmk drives every engine; it decides the pass count and whether to run
 # biber or bibtex. One profile, not two -- a warm rebuild is as fast as a
 # single -draftmode pass. See docs/decisions/0010-one-compile-profile.md.
@@ -69,9 +80,36 @@ CACHE_MOUNT=()
 if [ -n "$CACHE" ]; then
   mkdir -p "$CACHE"
   if [ -z "$(ls -A "$CACHE" 2>/dev/null)" ]; then
-    cid=$(docker create "$IMAGE" 2>/dev/null) || { echo "compile.sh: cannot create seed container" >&2; exit 1; }
-    docker cp "$cid:/usr/local/texlive/2026/texmf-var/." "$CACHE/" >/dev/null 2>&1
-    docker rm "$cid" >/dev/null 2>&1
+    # The source path comes from the image, not from here. It contains the TeX
+    # Live release number, so hardcoding it meant the next upgrade would seed
+    # nothing and say nothing.
+    # Read it out of the env list as text. A `{{range}}` template over
+    # .Config.Env with slice arithmetic looks tidier and silently returns
+    # nothing: slice errors on any variable shorter than the prefix, which
+    # fails the whole template.
+    BAKED=$(docker image inspect --format '{{json .Config.Env}}' "$IMAGE" 2>/dev/null \
+      | tr ',' '\n' \
+      | sed -n 's/.*"LUMEN_BAKED_CACHE=\([^"]*\)".*/\1/p' \
+      | head -1)
+    if [ -z "$BAKED" ]; then
+      echo "compile.sh: $IMAGE sets no LUMEN_BAKED_CACHE; cannot seed the cache." >&2
+    else
+      cid=$(docker create "$IMAGE" 2>/dev/null) || { echo "compile.sh: cannot create seed container" >&2; exit 1; }
+      seed_log=$(docker cp "$cid:$BAKED/." "$CACHE/" 2>&1) || true
+      docker rm "$cid" >/dev/null 2>&1
+      # Seeding used to be silent on failure, and the failure is invisible from
+      # the outside: compiles still succeed, because TeX regenerates what it
+      # cannot find into the writable cache. They are just permanently slow --
+      # luaotfload rebuilds its font database every run, measured at 11.2s
+      # against 1.1s on a two-page article. Observed on a Snap-confined Docker,
+      # where `docker cp` cannot write to the host path at all. Not fatal, since
+      # a slow compile beats no compile, but never again quiet.
+      if [ -z "$(ls -A "$CACHE" 2>/dev/null)" ]; then
+        echo "compile.sh: WARNING cache seed produced nothing in '$CACHE'." >&2
+        echo "            Compiles will work but stay slow; LuaLaTeX worst." >&2
+        [ -n "$seed_log" ] && echo "            docker cp: $seed_log" >&2
+      fi
+    fi
   fi
   CACHE_MOUNT=(-v "$CACHE:/texcache" -e TEXMFCACHE=/texcache -e TEXMFVAR=/texcache)
 fi
