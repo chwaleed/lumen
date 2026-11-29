@@ -111,6 +111,59 @@ also replaced with one that states the units.
 B, C and D are in the design spec, and §16 of the spec lists what is
 deliberately out of v1 with the reason for each.
 
+## Durability decided: DBOS, not a LangGraph checkpointer (2026-11-29)
+
+E5 is resolved. Deployment is a single server, so the options narrowed to
+hand-rolled durability versus a library, and DBOS Transact won on the merits.
+Verified against the DBOS docs rather than assumed, because the dependency
+interaction was the thing flagged as unverified when the option was first
+offered.
+
+**What it deletes from the spec**, which is the case for it:
+
+- `PostgresSaver` entirely — so no second state store, which is the argument
+  ADR 0011 already made about the compile queue. C3's quadratic growth (the
+  `messages` channel rewritten whole on every step, with file contents in it)
+  stops being a problem rather than a managed one.
+- The claim loop, `lease_epoch`, `claimed_by`, `lease_expires_at`, the
+  off-thread heartbeat and its four rules. DBOS does not need liveness pings to
+  know a process died; on a single node it scans for incomplete workflows at
+  startup. **This removes the hardest part of the old §7** — a heartbeat that
+  had to run off the thread blocked by a 420-second compile.
+- C1's per-user concurrency filter in the claim query, replaced by
+  `partition_concurrency` partitioned on `user_id`.
+- Checkpoint pruning from the sweeper.
+
+**Two real costs, both now written into the spec:**
+
+1. **The migration race is documented and must be handled.** `DBOS.launch()`
+   migrates its own system schema and races `migrations/env.py` — the same class
+   of problem `checkpointer.setup()` had, and the reason C2 existed. The fix is
+   to call `DBOS.migrate(system_database_url=..., schema="dbos")` from
+   `migrations/env.py` before Alembic's own revisions, serialised with a Postgres
+   advisory lock. Upstream has an open issue asking for this to be cleaner. The
+   mitigating detail is that DBOS keeps its tables in a separate `dbos` schema
+   rather than in `public`.
+2. **DBOS only recovers workflows whose `application_version` matches the
+   running process.** On DBOS Cloud old instances are kept alive to drain. On
+   one self-hosted server there is nothing to drain to, so a deploy during an
+   in-flight run orphans it — and orphaned means `running` forever with nobody
+   coming, which looks healthy. For this project, deploying mid-run is routine.
+   So `application_version` is **pinned to a workflow-contract version**, bumped
+   only when the step sequence changes, `agent_tasks` records the version a run
+   started under, and the sweeper fails mismatches loudly. A third-party
+   `dbos-monitor` project exists to hunt these orphans, which is fair evidence
+   it is a real rough edge.
+
+**One blocking spike before build step 6**, now recorded in §16: whether
+LangGraph's executor fast-forwards correctly under DBOS replay with each node as
+a step. It should — LangGraph nodes return state deltas rather than mutating
+shared state, which is what makes replay reconstructable, and it is the shape
+Temporal's own LangGraph plugin uses. But it needs proving, and the fallback (a
+plain `while` loop in the workflow, LangChain still supplying the provider
+abstraction) would need a one-paragraph amendment to `ch_1_introduction.tex`.
+Steps 1–5 are unaffected either way.
+
 ---
 
 ## A. Pre-existing defects in the current codebase

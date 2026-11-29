@@ -1,8 +1,9 @@
 # Module 5 — Automated LaTeX Agent
 
-Design spec. Status: design revised against the review findings
-(`2026-11-29-automated-agent-review-findings.md`, Group B applied). Not yet
-implemented.
+Design spec. Status: all review findings applied
+(`2026-11-29-automated-agent-review-findings.md`). Durability is DBOS, not a
+LangGraph checkpointer — decided 2026-11-29, see §7. Not yet implemented; one
+blocking spike before build step 6, see §16.
 
 The agent reads a project, edits its files, compiles, reads the log, and
 iterates until the document builds clean or a ceiling stops it. Every run is
@@ -42,9 +43,9 @@ This mirrors a decision the project already made for compilation
 wall-clock with dozens of model calls; it cannot live inside an HTTP request.
 
 ```
-POST /projects/{id}/agent/tasks   ->  agent_tasks row, status=queued
+POST /projects/{id}/agent/tasks   ->  agent_tasks row + DBOS enqueue
                                         |
-       agent worker claims it  <---------
+       agent worker dequeues it <--------
                                         |
             LangGraph loop runs  --------+
               edits   -> agent_file_edits (overlay, not the project)
@@ -81,18 +82,14 @@ the container's IP by hand. As a compose service the agent worker reaches
 Postgres by service name and that problem does not exist.
 
 Deployment is a single server, so there is exactly one agent worker process.
-That matters for §7: the dangerous case there is two workers racing one task,
-and with one process the realistic failure is a restart rather than a zombie.
-The lease and fencing epoch still earn their place — a deploy can start the new
-worker before the old one has exited — but they are guarding a narrower window
-than a multi-worker deployment would need.
+That is also the configuration DBOS recovers automatically: on a single node it
+scans for incomplete workflows at startup, where a distributed deployment would
+need coordination to decide who recovers what (§7).
 
 ## 3. Data model
 
-Three tables of our own, plus LangGraph's four checkpoint tables, in one
-Alembic revision. The checkpoint tables are ours to declare for the reason in
-§7: `checkpointer.setup()` would otherwise run a second migration system inside
-our database.
+Three tables, one Alembic revision. DBOS keeps its own state in a separate
+`dbos` schema, brought up to date from the same migration run — see §7.
 
 ### 3.1 `agent_tasks`
 
@@ -107,9 +104,8 @@ totals.
 | `prompt` | text | the user's instruction |
 | `mode` | varchar(20) | `auto` or `review` |
 | `status` | varchar(20) | see below |
-| `claimed_by` | varchar(128) null | worker id |
-| `lease_epoch` | int default 0 | fencing token; see §7 |
-| `lease_expires_at` | timestamptz null | liveness, not expected duration |
+| `workflow_id` | varchar(128) null | the DBOS workflow handle, for cancel and for tracing |
+| `workflow_version` | varchar(64) null | the `application_version` it started under; see §7.0 |
 | `max_iterations` | int | snapshotted at submit |
 | `max_compiles` | int | snapshotted at submit |
 | `max_tokens` | int | snapshotted at submit |
@@ -204,7 +200,6 @@ The overlay. Pending edits live here, never in the project, until accepted.
 |---|---|---|
 | `id` | serial pk | |
 | `task_id` | fk agent_tasks, cascade | isolation key |
-| `lease_epoch` | int | the epoch that wrote this; see §7 |
 | `file_entry_id` | fk file_entries, set null | null for a created file |
 | `path` | varchar(1024) | the path the agent named |
 | `op` | varchar(16) | `edit` or `create` |
@@ -250,8 +245,7 @@ builds its tool list from the registry, so adding Google Scholar later is one
 module plus one `register()` call, and the ceiling accounting, logging, and
 network gate apply to it for free without touching the graph.
 
-`ctx` carries `task_id`, `project_id`, `user_id`, `lease_epoch`, and a session
-factory. A tool never receives a long-lived session; it opens and closes its
+`ctx` carries `task_id`, `project_id`, `user_id`, and a session factory. A tool never receives a long-lived session; it opens and closes its
 own, because the compile tool blocks for minutes and must not hold a pooled
 connection while it does.
 
@@ -309,8 +303,7 @@ the scope section:
 | Any delete, move, or rename | No such tool exists. The exclusion is enforced by absence, not by a check |
 - **`compile()`** — inserts a `compile_jobs` row carrying `agent_task_id`, waits
   for it to settle, returns status, error count, and duration. Counts against
-  `compiles`, not `iterations`. Refreshes the task lease while it waits (§7).
-  Passes `--halt-on-error`, which `compile.sh` already supports for exactly this
+  `compiles`, not `iterations`. Passes `--halt-on-error`, which `compile.sh` already supports for exactly this
   caller.
 
   **Agent compiles get their own concurrency slot.** `claim_next_job` applies
@@ -452,8 +445,7 @@ runs, because every cache invalidator fails silently.
 Four mechanisms, none of them "the code is careful":
 
 1. **Overlay keyed by task.** Every pending edit carries `task_id`. There is no
-   query in the system that reads another task's overlay. Rows also carry
-   `lease_epoch`, so a reclaimed run cannot interleave with its own zombie (§7).
+   query in the system that reads another task's overlay.
 2. **One active task per project**, by partial unique index (§3.1). Two agents
    cannot be mid-flight on the same project, so they cannot interleave edits.
 3. **Per-task compile work directory.** `compile_work_dir` is per project today,
@@ -462,8 +454,9 @@ Four mechanisms, none of them "the code is careful":
    directory and two runs never share `.aux`. Removed at terminal status.
    The TeX cache stays per project — it is already split that way, and a
    project's own compiles sharing a font cache is the same tenant.
-4. **`FOR UPDATE SKIP LOCKED` on claim**, exactly as `claim_next_job` does, so
-   running two agent workers is safe and neither double-claims.
+4. **A DBOS queue, not a claim loop.** Work handoff is `queue.enqueue()`, which
+   is durable by construction, so there is no claim query to get wrong and no
+   window in which two workers hold one task (§7).
 
 ### 6.1 Fair use, and the ceiling that actually bounds spend
 
@@ -524,64 +517,85 @@ the attack walks around.
 A run may take many minutes. It has to survive a worker restart without
 starting over, and a worker crash without wedging the project.
 
-**Checkpointing.** LangGraph's `PostgresSaver`, pointed at the same database,
-with `thread_id = str(task_id)`. A worker killed at iteration 14 restarts,
-claims the same task, and resumes rather than re-running fourteen iterations of
-model calls and compiles.
+**Durability comes from DBOS, not from a LangGraph checkpointer.** LangGraph
+supplies the graph shape; DBOS Transact supplies durable execution. There is no
+`PostgresSaver` anywhere in this design, and that is deliberate — two state
+stores could only disagree, which is the argument ADR 0011 already made about
+the compile queue.
 
-`durability` is set deliberately rather than left at the default `"async"`,
-which persists in the background and can lose the newest checkpoint on a hard
-crash.
+DBOS is a **library, not a server**: it runs in the agent worker's own process
+and writes its state to Lumen's existing Postgres, in its own `dbos` schema. A
+workflow's completed steps are recorded, and on restart the workflow resumes
+with completed steps returning their recorded results instead of re-running.
 
-**The checkpoint tables are created by our Alembic revision, and
-`checkpointer.setup()` is never called.** `setup()` runs a second, independent
-migration system inside our database — its own `MIGRATIONS` list tracked in a
-`checkpoint_migrations` table, guarded only by an in-process lock, which two
-replicas cold-starting will race. `CLAUDE.md` says never create tables
-directly, and this is that rule, not an exception to it.
+What that removes from this spec outright:
 
-**Retention is ours too.** The open-source `PostgresSaver` has no TTL and no
-sweeper; the `ttl` block in `langgraph.json` is LangGraph Platform only. Worse,
-the `messages` channel is rewritten **whole** on every step that touches it, so
-turn *n* stores a blob containing all *n* messages — quadratic, and this design
-puts file contents in those messages. Mitigations, in order of effect: only the
-top-level graph gets a checkpointer; `prune(thread_ids, strategy="keep_latest")`
-and `delete_thread()` on our own schedule once a task is terminal; `DeltaChannel`
-for message history. Do not build on `ShallowPostgresSaver` — deprecated and
-removed in 3.0.0.
+- No second migration system in `public`. DBOS's tables live in schema `dbos`.
+- No quadratic checkpoint growth. `PostgresSaver` rewrites the whole `messages`
+  channel on every step that touches it, and this design puts file contents in
+  those messages.
+- No hand-rolled claim, lease, heartbeat or fencing epoch. See below.
+- No checkpoint pruning in §7.1.
 
-**Leases, with a fencing token.** Claiming sets `claimed_by`, increments
-`lease_epoch`, and sets `lease_expires_at = now + lease_seconds`. The claim
-query treats a task as claimable when `queued`, or `running` with an expired
-lease.
+**Migrations go through Alembic, and this needs care.** `DBOS.launch()` migrates
+its own system schema, which races `migrations/env.py` — the same class of
+problem `checkpointer.setup()` had, and `CLAUDE.md` forbids creating tables
+outside Alembic either way. The fix is documented and upstream has an open issue
+asking for it to be cleaner: call
 
-The lease is a **liveness** signal, not an estimate of how long the work takes —
-a run may take an hour on a two-minute lease because the heartbeat keeps
-extending it. Four rules, because eliminating simultaneous attempts is
-impossible and the goal is containment:
+```python
+DBOS.migrate(system_database_url=..., schema="dbos")
+```
 
-1. **Heartbeat from a separate thread or timer, never the thread doing the
-   work.** The `compile` tool blocks for up to `compile_queue_timeout_seconds`
-   (120s) plus `compile_timeout_seconds` (300s) inside one node. A heartbeat
-   that only runs at node boundaries dies mid-compile, the task is reclaimed,
-   and two workers run the same run.
-2. **Heartbeat timeout at 2–3x the interval.**
-3. **Abort the worker's run immediately when a heartbeat is rejected.** A
-   rejected heartbeat — the row's `lease_epoch` has moved — is the signal that
-   this worker has been fenced. It stops; it does not finish its tool.
-4. **Re-claim delay longer than the heartbeat timeout**, so a replacement
-   attempt does not start before the evicted one has noticed.
+from `migrations/env.py` **before** Alembic's own revisions run, serialised with
+a Postgres session advisory lock so two concurrent `alembic upgrade head` runs
+cannot race. Then `DBOS.launch()` finds the schema already current.
 
-**`lease_epoch` is what makes the above safe rather than hopeful.** Every
-overlay write carries the writing epoch, and both overlay writes and accept
-reject a stale epoch. Without it a reaped-but-alive worker keeps writing rows
-for a run a second worker is already redoing, and the `(task_id, path)` key
-silently interleaves two agents' output into one reviewed diff.
+**Queues replace the claim-and-lease machinery.** `DBOS.register_queue()` takes
+the limits this design was going to hand-roll:
 
-**`compile_jobs` deliberately keeps wall-clock staleness** and gains no lease.
-Two nested liveness leases would be two things to get right; one liveness lease
-on the agent run plus one deadline on the compile is coherent, and
-`reap_stale_jobs` already handles a dead compile worker.
+| Need | Previously | Now |
+|---|---|---|
+| Durable work handoff | `FOR UPDATE SKIP LOCKED` claim loop | `queue.enqueue()` — "guaranteed to eventually execute even if your app is interrupted" |
+| Per-user concurrency (§6.1) | per-user filter in the claim query | `partition_concurrency`, partitioned on `user_id` |
+| One active run per project | partial unique index | index **stays** — it also guards `awaiting_review`, which is not a queue state |
+| Worker death mid-run | `lease_epoch` + off-thread heartbeat + 4 rules | automatic: on a single node, DBOS scans for incomplete (`PENDING`) workflows at startup and recovers them |
+
+`lease_epoch`, `claimed_by`, `lease_expires_at`, `AGENT_SWEEP_INTERVAL_SECONDS` and
+the four heartbeat rules are all **deleted**. The hardest part of the previous
+design — a heartbeat that had to run off the thread blocked by a 420-second
+compile — simply stops existing, because DBOS does not need liveness pings to
+know a process died; it looks for unfinished workflows when the process comes
+back.
+
+### 7.0 The deploy trap, and why `application_version` is pinned
+
+**DBOS only recovers workflows whose `application_version` matches the current
+process.** That is a safety feature — it stops a new build resuming a workflow
+whose step sequence it no longer matches — and on DBOS Cloud it is handled for
+you by keeping old instances alive to drain.
+
+**On one self-hosted server there is nothing to drain to.** Deploy while an
+agent run is in flight and the new process will not recover it, because the
+version moved. For this project that is not an edge case: pushing a fix while a
+run is going is a Tuesday.
+
+So `application_version` is **pinned to a deliberate workflow-contract
+version**, not left to default to something that changes per build. It is bumped
+only when the workflow's step sequence changes — which is exactly when old runs
+*should not* resume. `agent_tasks` records the version a run started under, and
+the sweeper (§7.1) fails any task whose version no longer matches with a
+`halt_reason` saying so, rather than leaving it `running` forever with nobody
+coming for it.
+
+That last part matters because a mismatched workflow is otherwise invisible: it
+is not failed, it is just never picked up. A third-party `dbos-monitor` project
+exists to find exactly these orphans, which is a fair signal that it is a real
+rough edge rather than a hypothetical one.
+
+**`compile_jobs` keeps wall-clock staleness** and gains no lease. DBOS now owns
+liveness for the agent run; `reap_stale_jobs` already handles a dead compile
+worker. Two mechanisms, one per concern, neither nested inside the other.
 
 **Wall-clock ceiling.** `deadline_at` is set at submit. `observe` checks it
 every pass. Separate from the iteration ceiling because a run can be slow
@@ -589,8 +603,9 @@ without being long: twelve cold compiles is minutes at a low iteration count.
 
 ### 7.1 The sweeper
 
-The agent worker runs one periodic sweep, doing three unrelated-looking jobs
-that are all the same job: nothing in this design cleans up after itself.
+The agent worker runs one periodic sweep. Three unrelated-looking jobs that are
+all the same job: nothing here cleans up after itself, and two of the three are
+states that look healthy while being stuck.
 
 **Expire abandoned reviews.** The partial unique index of §3.1 includes
 `awaiting_review`, so a user who starts a run, looks at the diff, and closes
@@ -616,9 +631,14 @@ and timestamps all stay. The audit trail and the cost history survive; the bulk
 does not. This is a redaction, not a delete, so the transcript still shows what
 a run did and what it cost.
 
-**Prune checkpoints.** `prune(thread_ids, strategy="keep_latest")` and
-`delete_thread()` for terminal tasks, per §7. This is the largest of the three
-by volume, because the `messages` channel is rewritten whole on every step.
+**Fail version-orphaned runs.** A task whose `workflow_version` no longer
+matches the pinned `application_version` will never be recovered by DBOS (§7.0).
+Left alone it sits `running` with nobody coming for it, which is the worst of
+the three states to be in because it looks healthy. The sweep fails it with a
+`halt_reason` naming the version, and the overlay survives for review.
+
+DBOS prunes its own system tables, so checkpoint retention is no longer ours to
+write — that was the third job in the previous draft of this section.
 
 One sweep, one schedule, idempotent, and safe to run on several workers at once
 — each statement is a bounded `UPDATE ... WHERE` or a `DELETE`, not a
@@ -846,6 +866,10 @@ New `Settings` fields, all with defaults, all overridable by environment:
 
 ```
 ANTHROPIC_API_KEY              (required for the agent worker only)
+DBOS_SYSTEM_DATABASE_URL       same Postgres as the app; schema `dbos`
+DBOS_APP_NAME                  default lumen-agent
+DBOS_APPLICATION_VERSION       PINNED to a workflow-contract version (§7.0),
+                               never a per-build value
 AGENT_MODEL                    default claude-opus-5
 AGENT_INPUT_COST_PER_MTOK      default 5.00
 AGENT_OUTPUT_COST_PER_MTOK     default 25.00
@@ -855,8 +879,6 @@ AGENT_MAX_ITERATIONS           default 25
 AGENT_MAX_COMPILES             default 20
 AGENT_MAX_TOKENS               default 2_000_000
 AGENT_MAX_WALL_SECONDS         default 1800
-AGENT_LEASE_SECONDS            default 120
-AGENT_HEARTBEAT_SECONDS        default 45
 AGENT_POLL_SECONDS             default 2.0
 AGENT_MAX_FILE_BYTES           default 1_048_576
 AGENT_READ_MAX_BYTES           default 65_536      (per read_file call)
@@ -894,9 +916,6 @@ No bare `os.getenv` outside the `__main__` entrypoint, per `CLAUDE.md`.
 `AGENT_MAX_COMPILES` defaults to 20, which is the order of magnitude
 `docs/product/ai-agent-vision.md` §8 has in mind when it says an agent session
 gets a compile budget.
-
-`AGENT_HEARTBEAT_SECONDS` is deliberately well under a third of
-`AGENT_LEASE_SECONDS`, per §7.
 
 The default mode is `review`. An agent that silently rewrites a thesis is not a
 good first impression; auto-approval is a choice the user makes.
@@ -954,7 +973,7 @@ Backend (`cd backend && pytest`):
   and **keeps** the row with its tokens and cost intact; running the sweep
   twice changes nothing the second time.
 - Isolation: a second submit on an active project returns 409; two overlays on
-  different tasks do not see each other; a stale `lease_epoch` write is refused.
+  different tasks do not see each other.
 - Resume: a node interrupted mid-tool re-runs at most one tool; a replayed
   compile step returns the recorded result instead of enqueuing a second job.
 - Accept: clean re-apply; re-apply over an unrelated human edit succeeds and is
@@ -981,8 +1000,9 @@ commits, per the project's commit discipline.
    `content_resolver`; default behaviour unchanged, existing tests still pass.
    First because §4.1 is load-bearing and everything after it is pointless if
    this does not work.
-2. **Migration and models.** Three tables, the partial unique index, the
-   checkpointer tables, and `compile_jobs.agent_task_id`.
+2. **Migration and models.** Three tables, the partial unique index,
+   `compile_jobs.agent_task_id`, and `DBOS.migrate()` wired into
+   `migrations/env.py` behind an advisory lock (§7).
 3. **Tool registry and the file tools.** `list_files`, `search`, `read_file`,
    `edit_file`, `write_file`, with overlay read-through, paging, the match
    rules and the refusal table. Unit tested without any model.
@@ -996,8 +1016,9 @@ commits, per the project's commit discipline.
    model.
 7. **The brakes.** Ceilings, `RemainingSteps` exit, no-progress detection.
    Tested with a stub model that refuses to stop.
-8. **The worker.** Claim with skip-locked and the per-user limit, fencing epoch,
-   off-thread heartbeat, checkpointer, resume, and the §7.1 sweep.
+8. **The worker.** DBOS wiring: `DBOS.migrate()` from Alembic's `env.py`, a
+   partitioned queue for the per-user limit, a pinned `application_version`,
+   recovery-on-start, and the §7.1 sweep.
 9. **The API.** Nine endpoints.
 10. **The panel.** Frontend wiring and e2e.
 11. **LangSmith.** Env-var only, off by default, documented with the privacy
@@ -1009,9 +1030,35 @@ correctness risk lives. If anything in this spec is wrong, it is most likely in
 
 ## 16. Open questions
 
-None blocking. Everything from the review findings is either applied or
-explicitly deferred below. Three things to revisit after the first real runs,
-all of them numbers rather than designs:
+**One blocking question, for build step 6 — not before.** How LangGraph's
+executor and DBOS's replay model fit together needs a spike before the graph is
+written. Steps 1–5 are unaffected.
+
+DBOS resumes by re-entering the workflow function from the top, with completed
+steps returning their recorded results instead of running again. LangGraph's
+executor drives its own control flow in process. Two candidate shapes:
+
+- **Node as step.** Each LangGraph node is a `@DBOS.step` returning that node's
+  state delta. On resume the graph is invoked again from `START`, re-walks the
+  same route, and each step returns its recorded delta — so it fast-forwards to
+  where it died without re-running any work. This should hold, because
+  LangGraph nodes already return state deltas rather than mutating shared
+  state, and the routing is deterministic given that state. It is the shape the
+  Temporal plugin uses, mapping nodes to activities. **Needs proving, not
+  assuming.**
+- **Plain loop.** Drop LangGraph's executor; the workflow function is a Python
+  `while` loop calling `plan`/`act`/`observe` as DBOS steps, with LangChain
+  still supplying the provider abstraction and tool declarations. Strictly
+  simpler under DBOS, and a four-node cycle is not much of a graph.
+
+The first is preferred because `ch_1_introduction.tex` says LangGraph "handles
+the harder half: the work is a cycle", and the second would make that sentence
+describe something we did not build. But if the spike shows the replay does not
+fast-forward cleanly, the honest fix is the plain loop plus an amendment to that
+paragraph — not a design bent to match prose.
+
+Three more to revisit after the first real runs, all of them numbers rather than
+designs:
 
 - Whether `AGENT_MAX_ITERATIONS` of 25 is generous or stingy in practice.
 - Whether `AGENT_USER_COST_CAP_MICRODOLLARS` of $5/day is the right starting
@@ -1026,7 +1073,8 @@ Deliberately not in v1, with the reason rather than a shrug:
   UI change on the same table.
 - **Streaming the transcript.** Polling already works for compiles; streaming
   is one call site later and buys nothing now.
-- **A lease on `compile_jobs`.** §7 explains why one liveness lease plus one
-  deadline beats two nested liveness leases.
+- **A lease on `compile_jobs`.** DBOS owns liveness for the agent run and
+  `reap_stale_jobs` already covers a dead compile worker — one mechanism per
+  concern, neither nested in the other (§7).
 - **Per-job rather than per-project TeX cache.** Measured: the cache must be
   writable, and a project's own compiles sharing one is the same tenant.
