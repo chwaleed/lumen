@@ -9,9 +9,14 @@ from sqlmodel import select
 
 from src.agent.models import TASK_TERMINAL_STATUSES, AgentStep, AgentTask
 from src.agent.tools.base import ToolContext, ToolError
-from src.agent.tools.compiling import read_log, run_compile
+from src.agent.tools.compiling import STATUS_TIMED_OUT, read_log, run_compile
 from src.compiles.log_parser import Diagnostic
-from src.compiles.models import STATUS_FAILURE, STATUS_SUCCESS, CompileJob
+from src.compiles.models import (
+    STATUS_FAILURE,
+    STATUS_SUCCESS,
+    TERMINAL_STATUSES,
+    CompileJob,
+)
 from src.compiles.service import halt_on_error_for
 
 
@@ -90,6 +95,43 @@ class TestCompileTool:
             # Incremented on insert, not on settle: the capacity was spent.
             # Otherwise a run facing a stopped worker retries without limit.
             assert session.get(AgentTask, ctx.task_id).compiles_used == before + 1
+
+    def test_the_compile_is_recorded_in_the_transcript(
+            self, ctx, settle_next_job) -> None:
+        """Catches the shipped implementation: `run_compile` was the only tool
+        recording no step at all, so a transcript read back showed edit_file ->
+        read_log with nothing between and `compiles_used` as the sole trace
+        that a compile had happened. Read in a session of its own, so a step
+        appended to the polling transaction and never committed fails here."""
+        _settler(settle_next_job, STATUS_FAILURE, error_count=2, duration_ms=1234)
+        got = run_compile(ctx)
+
+        with ctx.session() as session:
+            steps = session.exec(
+                select(AgentStep).where(AgentStep.tool_name == "compile")).all()
+        assert len(steps) == 1
+        # Everything a reader would otherwise have to re-query CompileJob for.
+        assert steps[0].tool_output == {
+            "job_id": got.job_id, "status": STATUS_FAILURE,
+            "error_count": 2, "duration_ms": 1234}
+        assert steps[0].node == "tool"
+
+    def test_a_timed_out_compile_is_still_in_the_transcript(self, ctx) -> None:
+        """Catches recording only on the settled path, which is the easy half to
+        get right. A compile that was attempted and timed out is precisely what
+        explains why the run carried on with no fresh diagnostics -- and the
+        raise must not take the row with it."""
+        with pytest.raises(ToolError):
+            run_compile(ctx, settings=_no_wait(ctx))
+
+        with ctx.session() as session:
+            step = session.exec(
+                select(AgentStep).where(AgentStep.tool_name == "compile")).one()
+        assert step.tool_output["status"] == STATUS_TIMED_OUT
+        # Not a CompileJob status: the job may still be queued and may yet
+        # succeed, so the transcript records the TOOL's outcome.
+        assert step.tool_output["status"] not in TERMINAL_STATUSES
+        assert step.tool_output["job_id"] is not None
 
     def test_reports_what_the_job_settled_to(self, ctx, settle_next_job) -> None:
         # Plain values, read off the row before the transaction closed: an ORM

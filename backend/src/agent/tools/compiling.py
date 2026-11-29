@@ -54,6 +54,45 @@ def _insert_job(session: Session, task: AgentTask) -> int:
     return create_job(session, project, agent_task_id=task.id).id
 
 
+# The tool's own outcome when the wait ran out, which is not a CompileJob
+# status: the job is still queued or running and may yet succeed. The
+# transcript needs the fact that a compile was ATTEMPTED and gave the agent
+# nothing, which is why the timeout path records a step at all.
+STATUS_TIMED_OUT = "timed_out"
+
+
+def _record_compile(ctx: ToolContext, *, job_id: int, status: str,
+                    error_count: int, duration_ms: int) -> None:
+    """One transcript row for a compile, in a short transaction of its own.
+
+    Its own, and committed here, because `run_compile` blocks for up to 120s
+    and deliberately holds no connection while it waits -- so there is no
+    open transaction to put this in. The step lands AFTER the outcome is
+    known, so a reader of the transcript never sees a compile claimed that had
+    not settled.
+
+    Without this `run_compile` was the only tool recording nothing, and the
+    transcript is the system of record: Phase 3 reconstructing a run saw
+    edit_file -> read_log with nothing between and could not report the status,
+    job id or duration without re-querying CompileJob. `compiles_used` was the
+    only trace that a compile had happened at all.
+    """
+    with ctx.session() as session:
+        task = session.get(AgentTask, ctx.task_id)
+        if task is None:
+            # The run was deleted while the compile ran. Nothing to append to,
+            # and raising here would replace the outcome the caller is owed
+            # with an error about bookkeeping.
+            return
+        record_step(
+            session, task, node="tool", iteration=ctx.iteration, tool_name="compile",
+            tool_input={},
+            tool_output={"job_id": job_id, "status": status,
+                         "error_count": error_count, "duration_ms": duration_ms},
+        )
+        session.commit()
+
+
 def run_compile(ctx: ToolContext, settings: Settings | None = None) -> CompileOutcome:
     """Compile the project through the overlay and block until it settles.
 
@@ -79,7 +118,8 @@ def run_compile(ctx: ToolContext, settings: Settings | None = None) -> CompileOu
         job_id = _insert_job(session, task)
         session.commit()
 
-    deadline = time.monotonic() + settings.compile_queue_timeout_seconds
+    waiting_since = time.monotonic()
+    deadline = waiting_since + settings.compile_queue_timeout_seconds
     while True:
         with ctx.session() as session:
             job = session.get(CompileJob, job_id)
@@ -89,14 +129,30 @@ def run_compile(ctx: ToolContext, settings: Settings | None = None) -> CompileOu
                 # Read off the row inside the transaction and returned as
                 # values: the row itself would be detached by the time the
                 # caller touched it.
-                return CompileOutcome(
+                outcome = CompileOutcome(
                     status=job.status,
                     error_count=job.error_count or 0,
                     duration_ms=job.duration_ms or 0,
                     job_id=job_id,
                 )
+            else:
+                outcome = None
+
+        if outcome is not None:
+            _record_compile(ctx, job_id=outcome.job_id, status=outcome.status,
+                            error_count=outcome.error_count,
+                            duration_ms=outcome.duration_ms)
+            return outcome
 
         if time.monotonic() >= deadline:
+            # Recorded BEFORE the raise, and on this path too: a compile that
+            # was attempted and timed out is exactly what a later reader needs
+            # to explain why the run carried on without fresh diagnostics.
+            # `duration_ms` is the wait, since the job has no duration yet.
+            _record_compile(
+                ctx, job_id=job_id, status=STATUS_TIMED_OUT, error_count=0,
+                duration_ms=int((time.monotonic() - waiting_since) * 1000),
+            )
             raise ToolError(
                 f"Compile {job_id} was still waiting after "
                 f"{settings.compile_queue_timeout_seconds}s. The build service "
