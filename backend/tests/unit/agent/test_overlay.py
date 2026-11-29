@@ -131,9 +131,56 @@ class TestStageEdit:
         settings, engine, _, entry_id, task_id = fixture
         with Session(engine) as session:
             entry = session.get(FileEntry, entry_id)
-            huge = "x" * (settings.agent_max_file_bytes + 1)
+            # A ceiling that is NOT the default, passed explicitly. Asserting
+            # against the fixture's own `agent_max_file_bytes` while letting
+            # stage_edit fall back to get_settings() proved nothing: the two
+            # values were equal, so the test passed without the code ever
+            # reading the Settings it was asserting about.
+            tiny = Settings(database_url=settings.database_url,
+                            agent_max_file_bytes=16)
             with pytest.raises(OverlayError):
-                stage_edit(session, task_id, entry, Replacement("Hello world", huge))
+                stage_edit(session, task_id, entry,
+                           Replacement("Hello world", "x" * 17), settings=tiny)
+
+    def test_content_at_the_ceiling_is_allowed(self, fixture) -> None:
+        settings, engine, _, entry_id, task_id = fixture
+        with Session(engine) as session:
+            entry = session.get(FileEntry, entry_id)
+            tiny = Settings(database_url=settings.database_url,
+                            agent_max_file_bytes=16)
+            # "x" * 10 + " world" is exactly 16 bytes: the boundary is a refusal
+            # of *over*, so an off-by-one here would refuse a legal edit.
+            row = stage_edit(session, task_id, entry,
+                             Replacement("Hello", "x" * 10), settings=tiny)
+
+            assert len(row.preview_content.encode("utf-8")) == 16
+
+    def test_an_uploaded_asset_is_refused(self, fixture) -> None:
+        """A trust boundary: an S3-backed entry has no snapshot to edit."""
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            asset = FileEntry(project_id=project_id, name="figure.png", type="file",
+                              file_url="https://example.invalid/figure.png")
+            session.add(asset)
+            session.commit()
+            session.refresh(asset)
+
+            with pytest.raises(OverlayError):
+                stage_edit(session, task_id, asset, Replacement("a", "b"))
+
+    def test_a_file_the_toolchain_executes_is_refused(self, fixture) -> None:
+        """The other trust boundary: .latexmkrc is run as Perl, not typeset."""
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            rc = FileEntry(project_id=project_id, name=".latexmkrc", type="file")
+            session.add(rc)
+            session.commit()
+            session.refresh(rc)
+            create_file_snapshot(session, rc.id, "$pdflatex = 'echo';")
+            session.commit()
+
+            with pytest.raises(OverlayError):
+                stage_edit(session, task_id, rc, Replacement("echo", "rm -rf /"))
 
 
 class TestStageCreate:
@@ -155,6 +202,39 @@ class TestStageCreate:
         with Session(engine) as session:
             with pytest.raises(OverlayError):
                 stage_create(session, task_id, project_id, "main.tex", "clobber")
+
+
+class TestOverlayCreates:
+    def test_returns_pending_creates_only(self, fixture) -> None:
+        """Creates have no FileEntry, so the resolver can never reach them.
+
+        They go to `materialise_project` as extra files instead, and the same
+        pending-only rule as the read-through applies: an accepted create is a
+        real project file by then, and a rejected one was never written.
+        """
+        from src.agent.models import EDIT_APPLIED
+        from src.agent.overlay import overlay_creates
+
+        _, engine, project_id, entry_id, task_id = fixture
+        with Session(engine) as session:
+            entry = session.get(FileEntry, entry_id)
+            stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
+            stage_create(session, task_id, project_id, "chapters/new.tex", "Fresh.")
+            settled = stage_create(session, task_id, project_id, "gone.tex", "Old.")
+            settled.status = EDIT_APPLIED
+            session.commit()
+
+            # The edit row is excluded too: it has an entry, so the resolver
+            # serves it, and writing it here as well would be two sources for
+            # one file.
+            assert overlay_creates(session, task_id) == {"chapters/new.tex": "Fresh."}
+
+    def test_is_empty_for_a_task_that_created_nothing(self, fixture) -> None:
+        from src.agent.overlay import overlay_creates
+
+        _, engine, _, _, task_id = fixture
+        with Session(engine) as session:
+            assert overlay_creates(session, task_id) == {}
 
 
 class TestReadThrough:

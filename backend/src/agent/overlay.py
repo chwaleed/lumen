@@ -58,6 +58,28 @@ def overlay_rows(session: Session, task_id: int) -> list[AgentFileEdit]:
     )
 
 
+def overlay_creates(session: Session, task_id: int) -> dict[str, str]:
+    """This task's staged new files, as project-relative path -> content.
+
+    A create has no `FileEntry`, so `project_source_paths` never yields it and
+    the entry-keyed resolver can never be asked about it. Without this a staged
+    create was invisible to a compile: latexmk reported the \\input target
+    missing and the agent set about fixing a problem that did not exist.
+
+    Pending only, for the same reason the read-through is: an accepted create is
+    a real project file by now, and a rejected one was never written.
+    """
+    rows = session.exec(
+        select(AgentFileEdit).where(
+            AgentFileEdit.task_id == task_id,
+            AgentFileEdit.op == OP_CREATE,
+            AgentFileEdit.status == EDIT_PENDING,
+        )
+    ).all()
+    # `content`, not `preview_content`, because that is what accept writes.
+    return {row.path: row.content or "" for row in rows}
+
+
 def entry_path(session: Session, entry: FileEntry) -> str:
     """The project-relative path of `entry`, e.g. 'chapters/intro.tex'.
 
@@ -107,6 +129,15 @@ def overlay_content(session: Session, task_id: int, entry: FileEntry) -> str | N
     # written and rendered the human's edit missing. Conflicted and rejected
     # rows describe edits that were refused or discarded; nothing wrote them.
     if row is None or row.status != EDIT_PENDING:
+        return None
+
+    # Edits only. One channel per op: edits come through here keyed on an entry,
+    # creates through `overlay_creates`. Being asked about a create by entry
+    # means the file exists for real -- the human added it while the run waited
+    # -- so the row is one accept will certainly conflict, and answering with
+    # its content would hide the human's new file behind text that is never
+    # going to be applied.
+    if row.op != OP_EDIT:
         return None
     return row.preview_content
 

@@ -263,6 +263,61 @@ class TestMaterialiseContentResolver:
 
         assert (work / "main.tex").read_text(encoding="utf-8") == "from snapshot"
 
+    def test_an_empty_string_from_the_resolver_is_not_none(
+        self, session: Session, settings: Settings
+    ) -> None:
+        # The contract is `is None`, not falsiness: an agent that empties a file
+        # has an opinion, and treating "" as "no opinion" would silently
+        # resurrect the snapshot it just cleared.
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-5"
+
+        materialise_project(
+            session, project, settings, work, content_resolver=lambda e: ""
+        )
+
+        assert (work / "main.tex").read_text(encoding="utf-8") == ""
+
+    def test_extra_files_are_written_for_paths_with_no_entry(
+        self, session: Session, settings: Settings
+    ) -> None:
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-6"
+
+        written = materialise_project(
+            session, project, settings, work,
+            extra_files={"chapters/new.tex": "staged create"},
+        )
+
+        assert (work / "chapters" / "new.tex").read_text(encoding="utf-8") == "staged create"
+        # In the manifest, so a later compile without the create prunes it.
+        assert "chapters/new.tex" in written
+
+    def test_an_extra_file_never_overwrites_a_real_project_file(
+        self, session: Session, settings: Settings
+    ) -> None:
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-7"
+
+        materialise_project(
+            session, project, settings, work,
+            extra_files={"main.tex": "from an extra file"},
+        )
+
+        assert (work / "main.tex").read_text(encoding="utf-8") == "from snapshot"
+
+    def test_an_unsafe_extra_path_is_refused(
+        self, session: Session, settings: Settings
+    ) -> None:
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-8"
+
+        with pytest.raises(ProjectFilesError):
+            materialise_project(
+                session, project, settings, work,
+                extra_files={"../escape.tex": "out of the work directory"},
+            )
+
     def test_the_rewrite_only_if_changed_check_survives(
         self, session: Session, settings: Settings
     ) -> None:

@@ -28,7 +28,7 @@ from src.agent.models import (
     TASK_AWAITING_REVIEW,
     TASK_REJECTED,
 )
-from src.agent.overlay import overlay_resolver, stage_edit
+from src.agent.overlay import overlay_creates, overlay_resolver, stage_create, stage_edit
 from src.agent.replacements import Replacement
 from src.compiles.service import materialise_project
 from src.core.config import Settings
@@ -115,10 +115,12 @@ def _stage_both(session: Session, task_id: int, ids: dict[str, int]) -> None:
     session.commit()
 
 
-def _materialise(session, project, settings, work: Path, resolver=None) -> dict[str, str]:
+def _materialise(session, project, settings, work: Path, resolver=None,
+                 extra_files=None) -> dict[str, str]:
     """What a compile in `work` would read, keyed by project-relative path."""
     written = materialise_project(session, project, settings, work,
-                                  content_resolver=resolver)
+                                  content_resolver=resolver,
+                                  extra_files=extra_files)
     return {path: (work / path).read_text(encoding="utf-8") for path in written}
 
 
@@ -193,6 +195,63 @@ def test_undo_returns_the_files_to_their_pre_accept_bytes(fx) -> None:
 
         assert original == _materialise(s, project, settings,
                                         Path(settings.compile_work_dir) / "after-undo")
+
+
+def test_a_staged_create_reaches_the_work_directory(fx) -> None:
+    """A staged create is a staged edit, so a compile has to see it too.
+
+    It has no `FileEntry`, so `project_source_paths` never yields it and the
+    resolver -- keyed on an entry -- can never be asked about it. Without the
+    extra-files channel latexmk reports the \\input target missing, and the
+    agent starts fixing a problem that does not exist.
+    """
+    settings, engine, project, ids, task_id = fx
+    with Session(engine) as s:
+        stage_create(s, task_id, project.id, "chapters/new.tex", "A fresh chapter.\n")
+        stage_edit(s, task_id, s.get(FileEntry, ids["main.tex"]),
+                   Replacement("\\input{appendix/intro}",
+                               "\\input{chapters/new}\n\\input{appendix/intro}"))
+        s.commit()
+
+        staged = _materialise(s, project, settings,
+                              Path(settings.compile_work_dir) / "staged",
+                              resolver=overlay_resolver(s, task_id),
+                              extra_files=overlay_creates(s, task_id))
+        clean = _materialise(s, project, settings,
+                             Path(settings.compile_work_dir) / "clean")
+
+        assert staged["chapters/new.tex"] == "A fresh chapter.\n"
+        assert "\\input{chapters/new}" in staged["main.tex"]
+        # Nothing of the create reaches a compile outside the task.
+        assert "chapters/new.tex" not in clean
+        assert not (Path(settings.compile_work_dir) / "clean" / "chapters" / "new.tex").exists()
+
+
+def test_a_staged_create_cannot_overwrite_a_real_project_file(fx) -> None:
+    """The project wins, which is the same answer accept gives.
+
+    `stage_create` refuses a path that exists, but the human can add that file
+    while the run waits for review -- and accept conflicts the row for exactly
+    that reason. If materialise preferred the staged content instead, the
+    compile would show the human's new file replaced by text that is certain
+    never to be applied.
+    """
+    settings, engine, project, ids, task_id = fx
+    with Session(engine) as s:
+        stage_create(s, task_id, project.id, "chapters/new.tex", "staged version\n")
+        folder = s.get(FileEntry, ids["chapters/intro.tex"]).parent_id
+        human = FileEntry(project_id=project.id, parent_id=folder,
+                          name="new.tex", type="file")
+        s.add(human); s.commit(); s.refresh(human)
+        create_file_snapshot(s, human.id, "the human's version\n")
+        s.commit()
+
+        staged = _materialise(s, project, settings,
+                              Path(settings.compile_work_dir) / "staged",
+                              resolver=overlay_resolver(s, task_id),
+                              extra_files=overlay_creates(s, task_id))
+
+        assert staged["chapters/new.tex"] == "the human's version\n"
 
 
 def test_the_resolver_never_shadows_what_accept_actually_wrote(fx) -> None:
