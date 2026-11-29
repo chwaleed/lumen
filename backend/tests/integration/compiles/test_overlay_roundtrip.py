@@ -1,0 +1,211 @@
+"""Gate 1: the staged-edit round trip, from overlay to work directory and back.
+
+The companion to `test_overlay_compile.py`, which proves the same thing through
+a real container and is therefore deselected by default. This file stops at the
+work directory instead of the PDF, so it runs in every suite -- the bytes
+latexmk would read are the bytes asserted here.
+
+What makes it an integration test rather than a fourth unit test: every
+assertion is made through `materialise_project`, the only place the overlay, the
+resolver, the snapshots and the apply machinery meet. A unit test can prove
+`stage_edit` wrote a row; only this can prove a compile reads it, that accepting
+it makes it the real file, and that undo puts the old bytes back.
+
+`appendix/intro.tex` shares a basename with `chapters/intro.tex` deliberately.
+An overlay keyed on the basename rather than the project-relative path writes
+one file's staged text into the other, which is a defect this phase really had.
+"""
+from pathlib import Path
+
+import pytest
+from sqlmodel import Session, select
+
+from src.agent.apply import accept_task, reject_task, undo_available, undo_task
+from src.agent.models import (
+    AgentFileEdit,
+    AgentTask,
+    EDIT_REJECTED,
+    TASK_AWAITING_REVIEW,
+    TASK_REJECTED,
+)
+from src.agent.overlay import overlay_resolver, stage_edit
+from src.agent.replacements import Replacement
+from src.compiles.service import materialise_project
+from src.core.config import Settings
+from src.db.session import _engines, get_engine, init_db
+from src.file_entries.models import FileEntry
+from src.file_snapshots.service import create_file_snapshot, get_latest_file_snapshot
+
+MAIN = """\\documentclass{article}
+\\begin{document}
+\\input{chapters/intro}
+\\input{appendix/intro}
+\\end{document}
+"""
+CHAPTER = "Chapter intro: alpha body\n"
+APPENDIX = "Appendix intro: alpha body\n"
+
+# Distinct anchors and distinct results per file. A shared anchor would still
+# pass if both nested files resolved to one overlay row, which is exactly the
+# basename collision this fixture exists to catch.
+CHAPTER_EDIT = Replacement("Chapter intro: alpha body", "Chapter intro: STAGED CHAPTER")
+APPENDIX_EDIT = Replacement("Appendix intro: alpha body", "Appendix intro: STAGED APPENDIX")
+
+STAGED_CHAPTER = "Chapter intro: STAGED CHAPTER\n"
+STAGED_APPENDIX = "Appendix intro: STAGED APPENDIX\n"
+
+
+@pytest.fixture()
+def fx(tmp_path: Path):
+    """A project with two files sharing a basename, plus one agent task.
+
+    One task only: a partial unique index allows a project a single active one,
+    so a second would have to be terminal, and nothing here needs two.
+    """
+    from src.auth.models import User
+    from src.auth.utils import hash_password
+    from src.projects.models import Project
+
+    url = f"sqlite:///{(tmp_path / 'roundtrip.db').as_posix()}"
+    # Work directories under tmp_path, not the default `backend/.compile/work`:
+    # a compile directory is reused by design, and sharing one between tests
+    # would let a previous test's materialised bytes answer this one's reads.
+    settings = Settings(database_url=url, compile_work_dir=str(tmp_path / "work"))
+    init_db(settings)
+    engine = get_engine(settings)
+    with Session(engine) as s:
+        user = User(name="O", email="rt@example.com",
+                    password_hash=hash_password("password123"))
+        s.add(user); s.commit(); s.refresh(user)
+        project = Project(name="P", user_id=user.id)
+        s.add(project); s.commit(); s.refresh(project)
+
+        ids: dict[str, int] = {}
+        main = FileEntry(project_id=project.id, name="main.tex", type="file")
+        s.add(main); s.commit(); s.refresh(main)
+        create_file_snapshot(s, main.id, MAIN)
+        ids["main.tex"] = main.id
+        for folder_name, content in (("chapters", CHAPTER), ("appendix", APPENDIX)):
+            folder = FileEntry(project_id=project.id, name=folder_name, type="folder")
+            s.add(folder); s.commit(); s.refresh(folder)
+            entry = FileEntry(project_id=project.id, parent_id=folder.id,
+                              name="intro.tex", type="file")
+            s.add(entry); s.commit(); s.refresh(entry)
+            create_file_snapshot(s, entry.id, content)
+            ids[f"{folder_name}/intro.tex"] = entry.id
+
+        task = AgentTask(project_id=project.id, user_id=user.id, prompt="p",
+                         mode="review", status=TASK_AWAITING_REVIEW,
+                         max_iterations=25, max_compiles=20, max_tokens=2_000_000)
+        s.add(task); s.commit(); s.refresh(task)
+        yield settings, engine, project, ids, task.id
+    _engines.pop(url, None)
+    engine.dispose()
+
+
+def _stage_both(session: Session, task_id: int, ids: dict[str, int]) -> None:
+    stage_edit(session, task_id, session.get(FileEntry, ids["chapters/intro.tex"]),
+               CHAPTER_EDIT)
+    stage_edit(session, task_id, session.get(FileEntry, ids["appendix/intro.tex"]),
+               APPENDIX_EDIT)
+    session.commit()
+
+
+def _materialise(session, project, settings, work: Path, resolver=None) -> dict[str, str]:
+    """What a compile in `work` would read, keyed by project-relative path."""
+    written = materialise_project(session, project, settings, work,
+                                  content_resolver=resolver)
+    return {path: (work / path).read_text(encoding="utf-8") for path in written}
+
+
+def _snapshots(session: Session, ids: dict[str, int]) -> dict[str, tuple[int, str]]:
+    return {
+        path: (snap.version, snap.content)
+        for path, entry_id in ids.items()
+        if (snap := get_latest_file_snapshot(session, entry_id)) is not None
+    }
+
+
+def test_staged_text_reaches_a_compile_only_through_the_resolver(fx) -> None:
+    """Proofs 1, 2 and 6: invisible to the project, visible to the resolver."""
+    settings, engine, project, ids, task_id = fx
+    with Session(engine) as s:
+        before = _snapshots(s, ids)
+        _stage_both(s, task_id, ids)
+
+        # Nothing the project can see moved: same version, same content.
+        assert _snapshots(s, ids) == before
+
+        staged = _materialise(s, project, settings,
+                              Path(settings.compile_work_dir) / "staged",
+                              resolver=overlay_resolver(s, task_id))
+        clean = _materialise(s, project, settings,
+                             Path(settings.compile_work_dir) / "clean")
+
+        assert staged == {
+            "main.tex": MAIN,
+            "appendix/intro.tex": STAGED_APPENDIX,
+            "chapters/intro.tex": STAGED_CHAPTER,
+        }
+        # The contrast is the proof: the same call without the resolver is the
+        # project as it stands, so neither dictionary can be right by accident.
+        assert clean == {
+            "main.tex": MAIN,
+            "appendix/intro.tex": APPENDIX,
+            "chapters/intro.tex": CHAPTER,
+        }
+
+
+def test_accept_makes_the_staged_bytes_the_real_file(fx) -> None:
+    """Proof 3: after accept, a compile with no resolver reads the staged bytes."""
+    settings, engine, project, ids, task_id = fx
+    with Session(engine) as s:
+        _stage_both(s, task_id, ids)
+        staged = _materialise(s, project, settings,
+                              Path(settings.compile_work_dir) / "staged",
+                              resolver=overlay_resolver(s, task_id))
+
+        accept_task(s, s.get(AgentTask, task_id))
+
+        # A fresh directory, not the staged one: reusing it would let a
+        # materialise that wrote nothing at all pass this assertion.
+        assert staged == _materialise(s, project, settings,
+                                      Path(settings.compile_work_dir) / "after-accept")
+        assert [v for v, _ in _snapshots(s, ids).values()] == [1, 2, 2]
+
+
+def test_undo_returns_the_files_to_their_pre_accept_bytes(fx) -> None:
+    """Proof 4: undo is visible through a resolverless materialise."""
+    settings, engine, project, ids, task_id = fx
+    with Session(engine) as s:
+        original = _materialise(s, project, settings,
+                                Path(settings.compile_work_dir) / "original")
+        _stage_both(s, task_id, ids)
+        task = s.get(AgentTask, task_id)
+        accept_task(s, task)
+
+        assert undo_available(s, task) is True
+        undo_task(s, task)
+
+        assert original == _materialise(s, project, settings,
+                                        Path(settings.compile_work_dir) / "after-undo")
+
+
+def test_reject_leaves_the_project_exactly_as_it_was(fx) -> None:
+    """Proof 5: a rejected run is indistinguishable from one that never ran."""
+    settings, engine, project, ids, task_id = fx
+    with Session(engine) as s:
+        before = _materialise(s, project, settings,
+                              Path(settings.compile_work_dir) / "before")
+        snapshots_before = _snapshots(s, ids)
+        _stage_both(s, task_id, ids)
+        task = s.get(AgentTask, task_id)
+
+        reject_task(s, task)
+
+        assert before == _materialise(s, project, settings,
+                                      Path(settings.compile_work_dir) / "after-reject")
+        assert _snapshots(s, ids) == snapshots_before
+        rows = s.exec(select(AgentFileEdit)).all()
+        assert {row.status for row in rows} == {EDIT_REJECTED}
+        assert task.status == TASK_REJECTED
