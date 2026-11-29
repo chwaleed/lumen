@@ -7,6 +7,7 @@ from src.file_entries.schemas import FileEntryCreateRequest, FileEntryResponse, 
 from src.file_snapshots.service import create_file_snapshot, get_latest_file_snapshot
 from src.projects.models import Project
 from src.shared.project_access import clean_name, get_project_for_user, projects_exception, touch_project
+from src.shared.project_files import is_executed_by_toolchain
 
 
 def _delete_file_entry_tree(session: Session, file_entry: FileEntry) -> None:
@@ -83,6 +84,22 @@ def serialize_file_entry(session: Session, file_entry: FileEntry) -> FileEntryRe
     )
 
 
+def _clean_entry_name(name: str, *, field_name: str) -> str:
+    """clean_name, plus a refusal for names the compiler executes.
+
+    `safe_component` catches these too, but only when the project is
+    materialised -- which means a compile failing for a reason the editor never
+    explained. Rejecting at creation puts the error where the user is.
+    """
+    cleaned = clean_name(name, field_name=field_name)
+    if is_executed_by_toolchain(cleaned):
+        raise projects_exception(
+            f"{cleaned!r} is run by the LaTeX toolchain rather than typeset, "
+            "so it cannot be part of a project."
+        )
+    return cleaned
+
+
 def create_file_entry(
     session: Session,
     current_user: User,
@@ -90,7 +107,7 @@ def create_file_entry(
     payload: FileEntryCreateRequest,
 ) -> FileEntry:
     project = get_project_for_user(session, current_user, project_id)
-    clean_file_name = clean_name(payload.name, field_name="File name")
+    clean_file_name = _clean_entry_name(payload.name, field_name="File name")
 
     parent_id = payload.parent_id
     if parent_id is not None:
@@ -132,7 +149,7 @@ def update_file_entry(
         raise projects_exception("File entry not found.", status.HTTP_404_NOT_FOUND)
 
     if payload.name is not None:
-        file_entry.name = clean_name(
+        file_entry.name = _clean_entry_name(
             payload.name,
             field_name="Folder name" if file_entry.type == "folder" else "File name",
         )

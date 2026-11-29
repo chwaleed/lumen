@@ -23,6 +23,21 @@ from src.shared.s3 import object_key_from_url, s3_client
 # file breaks \input in a way the user cannot see.
 _UNSAFE_NAME = re.compile(r"(^$|^\.{1,2}$|[/\\\x00])")
 
+# Names the toolchain EXECUTES or obeys rather than typesets, so a project
+# carrying one is carrying code, not content.
+#
+# latexmk reads `latexmkrc` and `.latexmkrc` from the working directory and runs
+# them as Perl -- before any option compile.sh sets, and entirely outside the
+# shell_escape allowlist ADR 0009 relies on. Measured on this image: a
+# project-supplied `.latexmkrc` wrote a file inside the container. `texmf.cnf`
+# would re-open the very primitives the Dockerfile hardens.
+#
+# compile.sh passing -norc is the control that actually stops this. Refusing the
+# name as well means a project cannot sit there carrying one, waiting for the day
+# someone drops that flag. Matched case-insensitively: the compiler is
+# case-sensitive here, but a case-insensitive filesystem upstream is not.
+EXECUTED_BY_TOOLCHAIN = frozenset({"latexmkrc", ".latexmkrc", "texmf.cnf"})
+
 # A corrupt parent_id cannot be allowed to hang the walk.
 MAX_DEPTH = 64
 
@@ -31,9 +46,18 @@ class ProjectFilesError(RuntimeError):
     """A project's files could not be resolved safely."""
 
 
+def is_executed_by_toolchain(name: str) -> bool:
+    """True for a file name the LaTeX toolchain would run instead of typeset."""
+    return name.strip().lower() in EXECUTED_BY_TOOLCHAIN
+
+
 def safe_component(name: str) -> str:
     if _UNSAFE_NAME.search(name):
         raise ProjectFilesError(f"Unsafe file or folder name: {name!r}")
+    # Belt and braces behind the creation-time check: this is the one place every
+    # path into the work directory funnels through, including archive import.
+    if is_executed_by_toolchain(name):
+        raise ProjectFilesError(f"File name is executed by the toolchain: {name!r}")
     return name
 
 

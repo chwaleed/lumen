@@ -161,3 +161,52 @@ class TestDeleteEndpoint:
         response = client.delete(f"/projects/{project_id}/files/{entry_id}", headers=intruder)
 
         assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+class TestToolchainExecutedNames:
+    """A project may not carry a file the toolchain runs instead of typesets.
+
+    latexmk interprets `latexmkrc`/`.latexmkrc` from the working directory as
+    Perl, which runs outside the `shell_escape` allowlist ADR 0009 relies on.
+    compile.sh passes -norc, so this is defence in depth -- but it is also the
+    only layer that tells the user why, at the moment they do it.
+    """
+
+    @pytest.mark.parametrize("name", ["latexmkrc", ".latexmkrc", "texmf.cnf", ".LATEXMKRC"])
+    def test_refuses_to_create_one(
+        self, client: TestClient, auth_headers: dict[str, str], project_id: int, name: str
+    ) -> None:
+        response = create_entry(client, auth_headers, project_id, name)
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json()["success"] is False
+
+    def test_refuses_a_folder_with_the_same_name(
+        self, client: TestClient, auth_headers: dict[str, str], project_id: int
+    ) -> None:
+        # A directory would not be run as Perl, but allowing the name here means
+        # materialise rejects it later and the compile fails for a reason the
+        # editor never explained.
+        response = create_entry(client, auth_headers, project_id, ".latexmkrc", "folder")
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_refuses_a_rename_into_one(
+        self, client: TestClient, auth_headers: dict[str, str], project_id: int
+    ) -> None:
+        entry_id = create_entry(client, auth_headers, project_id, "notes.tex").json()["data"]["id"]
+
+        response = client.patch(
+            f"/projects/{project_id}/files/{entry_id}",
+            json={"name": ".latexmkrc"},
+            headers=auth_headers,
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_still_allows_names_that_merely_resemble_one(
+        self, client: TestClient, auth_headers: dict[str, str], project_id: int
+    ) -> None:
+        response = create_entry(client, auth_headers, project_id, "latexmkrc.tex")
+
+        assert response.status_code == status.HTTP_201_CREATED
