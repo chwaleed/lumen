@@ -19,7 +19,7 @@ Test names are unique across the suite, so `pytest -k <name>` finds each one.
 | A12 | Undo restores by writing new rows | `test_restores_content_by_writing_a_new_snapshot`, `test_undo_never_deletes_a_snapshot`; end to end, `test_undo_returns_the_files_to_their_pre_accept_bytes` | PASS |
 | A13 | Undo deletes a created file | `test_undo_deletes_a_created_file` | PASS |
 | A14 | Undo refused when the file moved | `test_undo_is_refused_when_the_file_moved_after_accept`, `test_availability_is_rechecked_inside_the_transaction` | PASS |
-| A15 | Suites green | `cd backend && env -u ANTHROPIC_API_KEY python -m pytest -q` → `425 passed, 1 skipped, 3 deselected`; `cd compile && TMPDIR="$HOME" LUMEN_SECOPT= ./verify.sh` → `passed 15, failed 0` | PASS |
+| A15 | Suites green | `cd backend && env -u ANTHROPIC_API_KEY python -m pytest -q` → `429 passed, 1 skipped, 3 deselected`; `cd compile && TMPDIR="$HOME" LUMEN_SECOPT= ./verify.sh` → `passed 15, failed 0` | PASS |
 | A16 | No model, no key, no network | `grep -rn "anthropic\|httpx\|requests" backend/src/agent/` → empty; the suite above ran with `ANTHROPIC_API_KEY` unset | PASS |
 
 The 1 skip is `test_models.py`'s partial-unique-index check, which is enforced on
