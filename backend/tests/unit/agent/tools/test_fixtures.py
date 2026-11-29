@@ -50,6 +50,37 @@ class TestRanked:
     def test_the_fixture_serves_that_content(self, ranked_ctx) -> None:
         assert _read(ranked_ctx, "main.tex") == RANKED
 
+    def test_ranked_alone_cannot_prove_a_ranking(self) -> None:
+        """RANKED lists its categories in rank order BY LINE. That is the trap.
+
+        Document order and rank order coincide, so sorting by `(path, line)` and
+        by `(rank, path, line)` produce the same list -- deleting the rank key
+        entirely leaves a ranking test green. Task 5 found this by mutation after
+        the contract test above had already "verified" the fixture: presence of
+        all five categories is necessary and nowhere near sufficient.
+
+        Pinned here so the next ranking test is not built on this fixture alone.
+        A real ranking assertion needs content whose document order is the
+        INVERSE of rank order, which is what Task 5's companion test stages.
+        """
+        rank = {"heading": 0, "label": 1, "index": 1, "first_para": 2, "body": 3}
+        hits = []
+        for number, line in enumerate(RANKED.split("\n"), start=1):
+            if PATTERN not in line:
+                continue
+            where = ("heading" if "\\section" in line
+                     else "label" if "\\label" in line
+                     else "index" if "\\index" in line
+                     else "first_para" if number <= 4 else "body")
+            hits.append((number, where))
+
+        by_rank = [n for n, w in sorted(hits, key=lambda h: (rank[h[1]], h[0]))]
+        by_line = [n for n, _ in sorted(hits, key=lambda h: h[0])]
+        assert by_rank == by_line, (
+            "RANKED has stopped coinciding with rank order -- if that was "
+            "deliberate, this test and the comment above it are now wrong"
+        )
+
 
 class TestBigFile:
     def test_is_a_hundred_lines_and_over_a_small_ceiling(self, big_file, ctx) -> None:

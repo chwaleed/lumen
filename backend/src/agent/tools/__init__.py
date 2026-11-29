@@ -11,6 +11,7 @@ from src.agent.tools.compiling import read_log, run_compile
 from src.agent.tools.files import list_files, read_file
 from src.agent.tools.locate import locate
 from src.agent.tools.outline import outline
+from src.agent.tools.search import search
 from src.agent.tools.writes import edit_file, write_file
 
 # `run_compile`, not `compile`: the builtin would be shadowed in this namespace,
@@ -24,5 +25,6 @@ __all__ = [
     "read_file",
     "read_log",
     "run_compile",
+    "search",
     "write_file",
 ]
