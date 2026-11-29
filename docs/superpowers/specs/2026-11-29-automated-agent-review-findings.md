@@ -39,6 +39,44 @@ building one with no consumer and guessing its shape; B5 needs a fencing epoch
 and a heartbeat that runs off the blocking thread, and the two should be
 designed together.
 
+**Group B: done.** All eight applied to the design spec. Two of them collapsed
+into one mechanism, which is the main thing the pass bought: because B8's
+`edit_file` stores string *replacements* rather than resulting content, B1's
+conflict policy becomes "re-apply the replacement to current content" — a match
+that is still unique is unambiguous by construction. No merge library, no
+three-way merge, and a human editing elsewhere in the same file stops being a
+conflict at all.
+
+A6 is resolved as part of B5: `compile_jobs` keeps wall-clock staleness and
+gains no lease. One liveness lease on the agent run plus one deadline on the
+compile is coherent; two nested liveness leases would be two things to get
+right.
+
+Two errors in the rewrite, caught in the audit and fixed:
+
+- The spec sent an implementer to `src/shared/project_files.py` for
+  `materialise_project`, which actually lives in `src/compiles/service.py`.
+  That is build step 1, so it would have been the first thing anyone hit.
+  Pinning it down also showed the resolver belongs in one branch only, which
+  makes the S3-asset exclusion (C13) fall out for free — a `file_url` entry
+  never reaches the resolver and has no snapshot to record as a base.
+- §8 still justified reading the step log by claiming the overlay "has already
+  forgotten the earlier write", which stopped being true once B8 made `edits`
+  append. The real reason is better: the step log also records the edits
+  `edit_file` *refused*, and an agent retrying a replacement that matches
+  nothing is looping just as surely as one reapplying the same change.
+
+**Group B incidentally closed 16 of the C/D items**, because they lived in the
+sections being rewritten: C2, C3, C4, C5, C7, C9, C10 (the full-dedup-set half),
+C11, C12, C15, C16, C17, C20, D1, D2, D3, D4.
+
+**Group C/D remaining — 8 items:** C1 (per-user spend and concurrency cap),
+C6 (`awaiting_review` TTL), C8 (agent compile concurrency class), C10b
+(A/B-alternation detector, result-aware comparison, batch-phase exemption,
+stall-then-replan), C13 (enforce the tree-op and S3 exclusion rather than
+stating it), C14 (transcript retention), C18 (`read_file` offset/limit),
+C19 (`search` tool).
+
 ---
 
 ## A. Pre-existing defects in the current codebase
