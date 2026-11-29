@@ -15,8 +15,8 @@ isolated, fully logged, bounded, and reversible.
 In scope for v1:
 
 - A new `src/agent/` package in the backend and a second worker process.
-- Seven tools: `list_files`, `search`, `read_file`, `edit_file`, `write_file`,
-  `compile`, `read_log`.
+- Nine tools: `list_files`, `outline`, `locate`, `search`, `read_file`,
+  `edit_file`, `write_file`, `compile`, `read_log`.
 - Two modes: auto-approval (apply at the end without asking) and manual
   review (hold the edits, user accepts or rejects).
 - Accept per file or all at once.
@@ -36,6 +36,34 @@ Out of scope for v1, deliberately:
 - Google Scholar and any other network tool. The registry is built so adding
   one is a module plus a registration line, but none ship in v1.
 - Multi-agent or sub-agent delegation. One graph, one loop.
+
+### 1.1 How we decide what to add
+
+Nothing here will be right every time. Retrieval will sometimes fail to find
+the section a user meant; the no-progress detector will sometimes stop a run
+that was about to succeed. The useful question is never "is it accurate?" but
+**"what does this cost, and what does it buy?"** — and a feature whose benefit
+is small relative to its cost gets skipped, not perfected.
+
+That is a standing rule for this module, not a one-off judgement, and it is why
+the cheap-and-exact options in §4.2 are preferred over a semantic index even
+though a semantic index would catch more cases.
+
+A rule like that is worthless without an instrument, so it has one. The
+telemetry of §3.1 already records tokens and cost per step and per run. Two
+counters are added to make retrieval judgeable on the same terms:
+
+- **retrieval misses** — a run where the agent searched, found nothing, and the
+  user's subsequent message indicated it had looked in the wrong place.
+- **tokens spent on retrieval** — the share of input tokens attributable to
+  `outline`, `locate`, `search` and `read_file` results.
+
+A proposal to add anything heavier — a semantic index being the obvious
+candidate — is argued against those two numbers. If misses are rare, the
+cheaper design was right and the index is not worth its upkeep. If misses are
+common *and* retrieval is already a large share of spend, the index pays for
+itself. Either way the decision is measured rather than assumed, which is the
+whole point of the rule.
 
 ## 2. Why a worker, not a request handler
 
@@ -119,6 +147,8 @@ totals.
 | `cache_read_tokens` | int default 0 | bills at 0.1x |
 | `output_tokens` | int default 0 | |
 | `cost_microdollars` | int default 0 | integer; floats do not belong in money |
+| `retrieval_tokens` | int default 0 | input tokens from outline/locate/search/read_file results; see §1.1 |
+| `retrieval_missed` | bool default false | set when the agent searched and looked in the wrong place; see §1.1 |
 | `halt_reason` | varchar(500) null | why it stopped, in one sentence |
 | `summary` | text null | the agent's closing report |
 | `created_at`, `started_at`, `finished_at` | timestamptz | |
@@ -250,18 +280,62 @@ network gate apply to it for free without touching the graph.
 own, because the compile tool blocks for minutes and must not hold a pooled
 connection while it does.
 
-The seven v1 tools:
+The nine v1 tools:
 
 - **`list_files`** — the project's file tree. Reads `list_project_files`. Paths
   and sizes only, no content.
-- **`search(pattern, path_glob=None, max_results=50)`** — regex across the
-  project, reading through the overlay the same way `read_file` does. Returns
-  `(path, line_number, line)` with each line truncated.
+- **`outline()`** — the document's sectioning skeleton: every `\part`,
+  `\chapter`, `\section`, `\subsection` and `\subsubsection`, with its `\label`
+  if it has one, as `(path, line, level, title, label)`.
 
-  Without it, "where is this macro defined" costs twenty `read_file` calls and
-  the entire preamble in context. Anthropic's own harness ships `glob` and
-  `grep` as separate unprivileged tools for exactly this reason, and it is the
-  cheapest token win available here.
+  This is the tool that makes a 300-page thesis tractable without a semantic
+  index, and the reason is arithmetic. A thesis that size has perhaps 200
+  headings; at roughly ten tokens each that is **~2,000 tokens** — so the entire
+  navigable structure of the document fits in context, and the agent can reason
+  about where a topic lives the way a person glances at a table of contents.
+  Semantic search exists because a corpus will not fit in context. An outline
+  will.
+
+- **`locate(page)`** — a PDF page number to source positions, as
+  `(path, line_range)`, read from the `.synctex.gz` of this task's last compile.
+
+  Page numbers do not exist in the source: `ch3.tex` line 400 might be page 42
+  or page 58 depending on figures, fonts and margins, because TeX decides at
+  typeset time. So no amount of searching finds "page 42". SyncTeX is exactly
+  the PDF-to-source index, and Lumen already produces it — `compile.sh` passes
+  `-synctex=1`, the worker stores `synctex_path`, and nothing has consumed it
+  until now.
+
+  This is **exact, not approximate**, which is the whole appeal: no similarity
+  threshold and no false positives. Two constraints. It reflects the *last*
+  compile, so it is stale until the task has compiled once — the tool says so
+  rather than guessing. And synctex records work-directory paths, which are
+  mapped back to project paths through the list `materialise_project` already
+  returns.
+
+- **`search(pattern, scope=None, path_glob=None, max_results=50)`** — regex
+  across the project, reading through the overlay the same way `read_file` does.
+  Returns `(path, line_number, line, where)` with each line truncated.
+
+  `scope` is a section identifier from `outline()` or a `(path, line_range)` from
+  `locate()`. Scoped search is the second half of §4.2 and the reason this tool
+  is cheap on a large document: a flat search for "compile" across 300 pages can
+  return hundreds of hits, and scoped to one section it returns five. Result
+  size matters more than search speed here, because context is resent every
+  iteration — hundreds of hits entering context on iteration 3 are still being
+  paid for on iteration 25.
+
+  Results are **ranked by where they matched**, not just by position: a hit in a
+  heading or a `\label` outranks one in the first paragraph, which outranks one
+  in body text. A `\label` is often the better signal of the two, because it is
+  a name the author chose for the idea rather than prose about it — closer to
+  how someone describes their own work out loud. Any `\index{}` entries are
+  searched on the same footing, since an index is an author-curated topic map
+  already sitting in the source.
+
+  Without any of this, "where is this macro defined" costs twenty `read_file`
+  calls and the whole preamble in context. Anthropic's own harness ships `glob`
+  and `grep` as separate unprivileged tools for the same reason.
 - **`read_file(path, offset=None, limit=None)`** — the content the agent should
   see, which is the overlay's `preview_content` if a row exists for this task,
   otherwise the latest snapshot. Without the overlay read-through, the agent
@@ -371,6 +445,71 @@ base.
 
 An injected callable rather than the compile worker querying `agent_file_edits`
 directly: `compiles` is the older module and must not learn about `agent`.
+
+### 4.2 Finding the right part of a long document
+
+Two kinds of request, with different answers, and neither needs an embedding
+store.
+
+**"Fix this on page 42."** `locate(42)` → file and line range → read it. Exact.
+
+**"Fix the part where I discussed X."** Two stages, coarse then fine:
+
+```
+outline()                      ~2,000 tokens for a 300-page thesis
+  -> pick the plausible section(s)
+search(pattern, scope=that)    five hits, not five hundred
+  -> read_file(path, offset, limit)
+```
+
+**Scope by section, not by page.** Pages are a typeset artifact — they move when
+a figure resizes or a margin changes — so retrieval scoped by page is coupled to
+the last build. Sections are stable in the source. A page number is therefore a
+**translation at the boundary**, used because it is the frame of reference the
+*user* speaks in, converted to a section or line range immediately, and never the
+unit the agent works in. `locate` and `outline` then feed the same downstream
+path, which keeps the tool surface small.
+
+**On ambiguity, read the candidates — do not guess.** When `outline()` returns
+three plausible sections, headings and their opening lines are cheap, so the
+agent reads them and decides, or asks. Editing the wrong chapter of a 300-page
+thesis is exactly what review mode exists to catch, and it is much better not to
+need catching.
+
+#### Where this degrades, and what it does then
+
+This strategy trades on the document having a hierarchy. Stated plainly so the
+failure is designed rather than discovered:
+
+| Document | Behaviour |
+|---|---|
+| Well sectioned with labels | Two-stage as above. The intended path. |
+| Sectioned, no labels | Same, minus the `\label` ranking signal. Slightly worse ordering, no functional loss. |
+| **One long file, no sectioning** | `outline()` returns empty. The agent **falls back to flat `search` scoped by file**, with ranked results and paged reads. Degraded, not broken. |
+| Paraphrase with no shared vocabulary | The genuine miss. See below. |
+
+The empty-outline case needs saying out loud, because the failure is otherwise
+silent: an agent that searches an empty outline will conclude the topic is not
+in the document. `outline()` returning nothing is reported as *"this document
+has no sectioning"*, not as *"no match"*, so the agent falls back instead of
+giving up.
+
+**The residual gap is vocabulary mismatch** — the user says "the bit about making
+builds faster" and the document says "compile latency". Two things soften it.
+The agent is a language model, so it can expand the query itself and try
+several terms rather than one. And headings in academic writing tend to use the
+document's own terminology, which is also the terminology an author reaches for
+when describing their own thesis.
+
+What is left after that is the case a semantic index would catch, and per §1.1
+it is not worth its upkeep until the retrieval-miss counter says otherwise.
+Adding one later is a module and one `register()` call, the same shape as the
+Google Scholar tool §4 already anticipates — so this is a deferral, not a
+foreclosure.
+
+A side benefit worth noting: a `locate`-derived line range gives the overlay a
+tighter base for the conflict check in §9, because the agent is editing a known
+region rather than a whole file it happened to read.
 
 ## 5. The graph
 
@@ -882,6 +1021,8 @@ AGENT_POLL_SECONDS             default 2.0
 AGENT_MAX_FILE_BYTES           default 1_048_576
 AGENT_READ_MAX_BYTES           default 65_536      (per read_file call)
 AGENT_SEARCH_MAX_RESULTS       default 50
+AGENT_OUTLINE_MAX_HEADINGS     default 2000     (a 300-page thesis has ~200)
+AGENT_LOCATE_CONTEXT_LINES     default 40       (lines returned around a page hit)
 AGENT_STEP_PAYLOAD_MAX_BYTES   default 8192
 AGENT_DEFAULT_MODE             default review
 
@@ -948,7 +1089,18 @@ Backend (`cd backend && pytest`):
   truncated**; `offset`/`limit` return the right lines; the recorded hash is of
   the whole file even for a partial read.
 - `search`: reads through the overlay, respects `max_results`, truncates long
-  lines.
+  lines; a heading or `\label` hit ranks above a body hit; `scope` confines
+  results to the named section.
+- `outline`: finds every sectioning level with its label; returns **empty with
+  a "no sectioning" signal** -- not "no match" -- for a single unsectioned file,
+  and the agent falls back to flat scoped search rather than concluding the
+  topic is absent.
+- `locate`: a page number maps to the right file and line range; reports
+  staleness rather than guessing when the task has not compiled yet; work-dir
+  paths are mapped back to project paths.
+- Two-stage retrieval end to end: outline, then scoped search, then a ranged
+  read -- asserted to cost fewer tokens than a flat search over the same
+  fixture, because that is the claim §4.2 rests on.
 - `edit_file`: zero matches refused, two matches refused, `replace_all` honoured,
   operations compose across successive edits to one path.
 - Materialisation: a compile inside a task sees overlay content, and a compile
@@ -1002,9 +1154,11 @@ commits, per the project's commit discipline.
 2. **Migration and models.** Three tables, the partial unique index,
    `compile_jobs.agent_task_id`, and `DBOS.migrate()` wired into
    `migrations/env.py` behind an advisory lock (§7).
-3. **Tool registry and the file tools.** `list_files`, `search`, `read_file`,
-   `edit_file`, `write_file`, with overlay read-through, paging, the match
-   rules and the refusal table. Unit tested without any model.
+3. **Tool registry and the file tools.** `list_files`, `outline`, `search`,
+   `read_file`, `edit_file`, `write_file`, with overlay read-through, paging,
+   heading-weighted ranking, the match rules and the refusal table. Unit tested
+   without any model. `locate` lands in step 4, since it needs a compile to have
+   produced a `.synctex.gz`.
 4. **Compile integration.** `compile` and `read_log`, per-task work directory,
    `agent_task_id` threading, task-scoped log reads. Still no model.
 5. **Accept, reject, undo.** The re-apply policy, per-file accept, conflict
