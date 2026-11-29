@@ -110,6 +110,40 @@ class TestHumanEditElsewhere:
             assert "HUMAN EDIT" in latest.content
 
 
+class TestReplaceAll:
+    def test_it_rewrites_occurrences_the_human_added_during_review(self, fx) -> None:
+        """Deliberate, and recorded here because nothing else pins it.
+
+        `replace_all` has no ambiguity check to bypass: the caller has asserted
+        "every occurrence", so refusing a second match would contradict the
+        request it just made. The consequence is that accept re-applies to
+        current content and therefore also rewrites occurrences that appeared
+        while the run waited for review -- which is the behaviour, not a gap.
+        The narrow alternative, replacing only the count seen at stage time,
+        would pick which occurrences by position and silently skip the rest.
+        """
+        _, engine, project_id, _, task_id = fx
+        with Session(engine) as s:
+            entry = FileEntry(project_id=project_id, name="tags.tex", type="file")
+            s.add(entry); s.commit(); s.refresh(entry)
+            create_file_snapshot(s, entry.id, "tag\nmiddle\ntag\n")
+            s.commit()
+            stage_edit(s, task_id, entry,
+                       Replacement("tag", "TAG", replace_all=True))
+            # A third occurrence, added by the human after the agent staged.
+            create_file_snapshot(s, entry.id, "tag\nmiddle\ntag\nlate tag\n")
+            s.commit()
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert [r.status for r in results] == [EDIT_APPLIED]
+            assert results[0].differs_from_preview is True
+            assert get_latest_file_snapshot(s, entry.id).content == (
+                "TAG\nmiddle\nTAG\nlate TAG\n"
+            )
+
+
 class TestConflicts:
     def test_a_vanished_region_conflicts_and_writes_nothing(self, fx) -> None:
         _, engine, _, entry_id, task_id = fx
