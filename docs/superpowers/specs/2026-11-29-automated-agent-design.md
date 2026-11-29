@@ -60,17 +60,32 @@ an overlay table. The overlay is applied — as ordinary snapshots, through the
 existing `create_file_snapshot` path — only on accept. That single property is
 what makes a run abortable at any point with zero cleanup.
 
-The worker runs as its own process, `python -m src.agent.worker`, alongside the
-compile worker. It shares the database with the API, same as the compile
-worker, with the same caveat documented in `CLAUDE.md`.
+**The agent worker runs as a compose service**, `python -m src.agent.worker`,
+not as a host process. The compile worker stays on the host because it drives
+the Docker daemon directly; the agent worker is the opposite shape and the two
+should not be confused.
 
-**It must not run on a host with access to the Docker socket.** Because the
-agent enqueues a `compile_jobs` row rather than shelling out to `compile.sh`,
-the process holding `ANTHROPIC_API_KEY` never needs Docker. That is a security
-property, not an implementation detail: `compile/compile.sh` already warns that
-anything in the compile container's environment can be read back out through
-`\input{/proc/self/environ}` and into the log. Keep the key out of that blast
-radius by keeping the two workers separate.
+This is a security decision first. The agent enqueues a `compile_jobs` row
+rather than shelling out to `compile.sh`, so the process holding
+`ANTHROPIC_API_KEY` **never needs the Docker socket** — and it must never have
+it. `compile/compile.sh` already carries the matching warning: anything in the
+compile container's environment can be read back out with
+`\input{/proc/self/environ}` and lands in the log that is returned to the user.
+Keeping the key in a container that has no socket keeps it out of that blast
+radius entirely.
+
+It is also simpler than what the compile worker has to live with. `CLAUDE.md`
+documents the cost of running a host process against a composed database:
+Postgres is not published, so `POSTGRES_CONNECTION_STRING` has to be pointed at
+the container's IP by hand. As a compose service the agent worker reaches
+Postgres by service name and that problem does not exist.
+
+Deployment is a single server, so there is exactly one agent worker process.
+That matters for §7: the dangerous case there is two workers racing one task,
+and with one process the realistic failure is a restart rather than a zombie.
+The lease and fencing epoch still earn their place — a deploy can start the new
+worker before the old one has exited — but they are guarding a narrower window
+than a multi-worker deployment would need.
 
 ## 3. Data model
 
