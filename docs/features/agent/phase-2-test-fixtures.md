@@ -37,27 +37,12 @@ implementation.
 
 ---
 
-## Tasks
+**All of these are now built and committed**, in
+`backend/tests/unit/agent/tools/conftest.py`, and their promises are pinned by
+`backend/tests/unit/agent/tools/test_fixtures.py` — the exact widget counts, the
+heading on line 1, the 4 KB chapters, the 200-character line cap. **No task
+should need to edit `conftest.py`.** If one does, the fixture it needs is
+missing from this contract and that is worth saying rather than working around.
 
-| # | Task | Acceptance tests | Needs Docker |
-|---|---|---|---|
-| **1** | **Wire the overlay into the compile worker** | **B0** | **yes** |
-| 2 | Tool plumbing and `list_files` | B1 | No |
-| 3 | `read_file` | B2, B3, B4 | No |
-| 4 | `outline` | B5, B6 | No |
-| 5 | `search` | B7, B8, B9 | No |
-| 6 | `locate` | B10, B11 | B10 yes |
-| 7 | `edit_file` and `write_file` | B12, B13 | No |
-| 8 | `compile` and its own slot | B14, B15 | B14 yes |
-| 9 | `read_log` | B16 | No |
-| 10 | End-to-end proof | B17, B18 | Yes |
-
-**Task 1 comes first and nothing else can be proven before it.** Phase 1 added
-`content_resolver` and `extra_files` to `materialise_project`, and the compile worker
-never passed either — the only callers in the repo are tests. So the overlay is reachable
-from tests and from nothing else, and a real agent compile would typeset the project with
-the staged edits absent. Gate 1's A1/A2 proved the function and not the path.
-
-Task detail follows in the sections below. Each task's implementer receives only its own
-section plus the Global Constraints and the inherited-contracts table.
-
+`jobs` replaces the `_running`/`_queued` pair: `jobs.running(count=2)`,
+`jobs.queued(agent_task_id=jobs.agent_task_id)`.
