@@ -1,9 +1,10 @@
 # Module 5 — Automated LaTeX Agent
 
 Design spec. Status: all review findings applied
-(`2026-11-29-automated-agent-review-findings.md`). Durability is DBOS, not a
-LangGraph checkpointer — decided 2026-11-29, see §7. Not yet implemented; one
-blocking spike before build step 6, see §16.
+(`2026-11-29-automated-agent-review-findings.md`). Durability is DBOS, used for
+queueing and recovery but not for step replay — see §7 and
+[ADR 0012](../../decisions/0012-dbos-for-durability-not-for-replay.md). Not yet
+implemented; nothing blocking.
 
 The agent reads a project, edits its files, compiles, reads the log, and
 iterates until the document builds clean or a ceiling stops it. Every run is
@@ -524,9 +525,14 @@ stores could only disagree, which is the argument ADR 0011 already made about
 the compile queue.
 
 DBOS is a **library, not a server**: it runs in the agent worker's own process
-and writes its state to Lumen's existing Postgres, in its own `dbos` schema. A
-workflow's completed steps are recorded, and on restart the workflow resumes
-with completed steps returning their recorded results instead of re-running.
+and writes its state to Lumen's existing Postgres, in its own `dbos` schema.
+
+**It is used for durable queueing, per-user concurrency and recovery
+triggering — not for step-level replay.** That is ADR 0012, and it is what makes
+DBOS's two costs stop applying to us rather than merely be managed. Resume
+rebuilds from `agent_tasks` and `agent_steps`, which are already the system of
+record because the transcript and reversibility requirements demanded it.
+Replay granularity is therefore **one iteration, not one step**.
 
 What that removes from this spec outright:
 
@@ -561,45 +567,38 @@ the limits this design was going to hand-roll:
 | One active run per project | partial unique index | index **stays** — it also guards `awaiting_review`, which is not a queue state |
 | Worker death mid-run | `lease_epoch` + off-thread heartbeat + 4 rules | automatic: on a single node, DBOS scans for incomplete (`PENDING`) workflows at startup and recovers them |
 
-`lease_epoch`, `claimed_by`, `lease_expires_at`, `AGENT_SWEEP_INTERVAL_SECONDS` and
-the four heartbeat rules are all **deleted**. The hardest part of the previous
+`lease_epoch`, `claimed_by`, `lease_expires_at`, the heartbeat setting and all
+four heartbeat rules are **deleted**. The hardest part of the previous
 design — a heartbeat that had to run off the thread blocked by a 420-second
 compile — simply stops existing, because DBOS does not need liveness pings to
 know a process died; it looks for unfinished workflows when the process comes
 back.
 
-### 7.0 The deploy trap, and why `application_version` is pinned
+### 7.0 Why a deploy cannot orphan a run
 
-**DBOS only recovers workflows whose `application_version` matches the current
-process.** That is a safety feature — it stops a new build resuming a workflow
-whose step sequence it no longer matches — and on DBOS Cloud it is handled for
-you by keeping old instances alive to drain.
+**DBOS only recovers workflows whose `application_version` matches the running
+process.** That protects step replay: it stops a new build resuming a workflow
+whose recorded step sequence it no longer matches. On DBOS Cloud, old instances
+are kept alive to drain. On one self-hosted server there is nothing to drain to,
+so left alone a deploy mid-run would leave the workflow `PENDING` with nobody
+coming for it — worse than a failure, because it looks healthy.
 
-**On one self-hosted server there is nothing to drain to.** Deploy while an
-agent run is in flight and the new process will not recover it, because the
-version moved. For this project that is not an edge case: pushing a fix while a
-run is going is a Tuesday.
+Per ADR 0012, that guarantee is not one this design relies on, so the trap is
+disarmed in three moves rather than avoided by discipline:
 
-So `application_version` is **pinned to a deliberate workflow-contract
-version**, not left to default to something that changes per build. It is bumped
-only when the workflow's step sequence changes — which is exactly when old runs
-*should not* resume. `agent_tasks` records the version a run started under, and
-the sweeper (§7.1) fails any task whose version no longer matches with a
-`halt_reason` saying so, rather than leaving it `running` forever with nobody
-coming for it.
+1. **`application_version` is pinned to a constant workflow-contract string**,
+   never a build identifier. A deploy does not change it, so the common case
+   never arises.
+2. **Resume reads our tables, not DBOS step results.** A task's position is
+   `agent_steps` plus the counters on `agent_tasks`. Nothing about continuing a
+   run depends on matching a recorded step sequence.
+3. **The sweeper re-enqueues any non-terminal task regardless of the version it
+   started under.** This is the move that actually disarms it: version matching
+   exists to protect a replay contract we are not honouring, so a mismatch is
+   harmless. Even a deliberate version bump leaves in-flight runs continuing.
 
-That last part matters because a mismatched workflow is otherwise invisible: it
-is not failed, it is just never picked up. A third-party `dbos-monitor` project
-exists to find exactly these orphans, which is a fair signal that it is a real
-rough edge rather than a hypothetical one.
-
-**`compile_jobs` keeps wall-clock staleness** and gains no lease. DBOS now owns
-liveness for the agent run; `reap_stale_jobs` already handles a dead compile
-worker. Two mechanisms, one per concern, neither nested inside the other.
-
-**Wall-clock ceiling.** `deadline_at` is set at submit. `observe` checks it
-every pass. Separate from the iteration ceiling because a run can be slow
-without being long: twelve cold compiles is minutes at a low iteration count.
+`agent_tasks.workflow_version` is still recorded — not to gate recovery, but so
+that a run which behaved oddly can be traced to the code that ran it.
 
 ### 7.1 The sweeper
 
@@ -631,14 +630,14 @@ and timestamps all stay. The audit trail and the cost history survive; the bulk
 does not. This is a redaction, not a delete, so the transcript still shows what
 a run did and what it cost.
 
-**Fail version-orphaned runs.** A task whose `workflow_version` no longer
-matches the pinned `application_version` will never be recovered by DBOS (§7.0).
-Left alone it sits `running` with nobody coming for it, which is the worst of
-the three states to be in because it looks healthy. The sweep fails it with a
-`halt_reason` naming the version, and the overlay survives for review.
+**Re-enqueue stranded runs.** A non-terminal task with no live DBOS workflow —
+because the process died between the row being written and the enqueue landing,
+or because its `application_version` no longer matches — is re-enqueued, not
+failed (§7.0). Position comes from `agent_steps`, so continuing is safe
+regardless of what version started it.
 
-DBOS prunes its own system tables, so checkpoint retention is no longer ours to
-write — that was the third job in the previous draft of this section.
+This is the one sweep job that exists because of DBOS rather than in spite of
+it, and it is why the version trap is a non-event here.
 
 One sweep, one schedule, idempotent, and safe to run on several workers at once
 — each statement is a bounded `UPDATE ... WHERE` or a `DELETE`, not a
@@ -1030,32 +1029,11 @@ correctness risk lives. If anything in this spec is wrong, it is most likely in
 
 ## 16. Open questions
 
-**One blocking question, for build step 6 — not before.** How LangGraph's
-executor and DBOS's replay model fit together needs a spike before the graph is
-written. Steps 1–5 are unaffected.
-
-DBOS resumes by re-entering the workflow function from the top, with completed
-steps returning their recorded results instead of running again. LangGraph's
-executor drives its own control flow in process. Two candidate shapes:
-
-- **Node as step.** Each LangGraph node is a `@DBOS.step` returning that node's
-  state delta. On resume the graph is invoked again from `START`, re-walks the
-  same route, and each step returns its recorded delta — so it fast-forwards to
-  where it died without re-running any work. This should hold, because
-  LangGraph nodes already return state deltas rather than mutating shared
-  state, and the routing is deterministic given that state. It is the shape the
-  Temporal plugin uses, mapping nodes to activities. **Needs proving, not
-  assuming.**
-- **Plain loop.** Drop LangGraph's executor; the workflow function is a Python
-  `while` loop calling `plan`/`act`/`observe` as DBOS steps, with LangChain
-  still supplying the provider abstraction and tool declarations. Strictly
-  simpler under DBOS, and a four-node cycle is not much of a graph.
-
-The first is preferred because `ch_1_introduction.tex` says LangGraph "handles
-the harder half: the work is a cycle", and the second would make that sentence
-describe something we did not build. But if the spike shows the replay does not
-fast-forward cleanly, the honest fix is the plain loop plus an amendment to that
-paragraph — not a design bent to match prose.
+Nothing blocking. The LangGraph-under-DBOS-replay spike that stood here is
+**gone, not answered**: ADR 0012 does not use step replay, so there is no
+determinism contract for LangGraph's executor to satisfy. LangGraph runs the
+cycle in process; DBOS guarantees the cycle gets run and re-run if the process
+dies. The two no longer have to agree about anything.
 
 Three more to revisit after the first real runs, all of them numbers rather than
 designs:
