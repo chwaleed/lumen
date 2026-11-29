@@ -130,6 +130,58 @@ else
 fi
 
 echo
+echo "a project may not supply code to the toolchain:"
+# latexmk reads ./latexmkrc and ./.latexmkrc from the working directory and runs
+# them as PERL -- before any option compile.sh sets, and outside the
+# shell_escape allowlist entirely. Measured on this image before -norc was
+# passed: the Perl below wrote its file and the log read
+# "Rc files read (in order): ./.latexmkrc".
+mkdir -p "$TMP/rc"
+cat > "$TMP/rc/t.tex" <<'TEX'
+\documentclass{article}\begin{document}x\end{document}
+TEX
+cat > "$TMP/rc/.latexmkrc" <<'PERL'
+open(my $fh, '>', '/compile/pwned-rc.txt') or warn $!;
+print $fh "perl ran\n";
+close($fh);
+PERL
+run rc
+if [ ! -f "$TMP/rc/t.pdf" ]; then bad "latexmkrc check inconclusive: no PDF produced"
+elif [ -f "$TMP/rc/pwned-rc.txt" ]; then bad "project .latexmkrc EXECUTED as Perl"
+else ok "project .latexmkrc ignored (-norc)"; fi
+
+echo
+echo "engine version floor:"
+# CVE-2023-32700: LuaTeX kept a local copy of io.popen reachable via
+# debug.getupvalue, which defeated restricted shell escape completely. The
+# control was implemented in Lua; the fix moved it into C in 1.17.0. The floor
+# is asserted rather than assumed because the image is pinned by digest, and a
+# digest bump is a one-line change that could silently cross back under it.
+LUA_FLOOR=1.17.0
+lua_line=$(docker run --rm --network=none "$IMAGE" luatex --version 2>/dev/null | head -1)
+lua_got=$(printf '%s' "$lua_line" | sed -n 's/.*Version \([0-9][0-9.]*\).*/\1/p')
+if [ -z "$lua_got" ]; then
+  bad "could not read a LuaTeX version from '$lua_line'"
+elif [ "$(printf '%s\n%s\n' "$LUA_FLOOR" "$lua_got" | sort -V | head -1)" = "$LUA_FLOOR" ]; then
+  ok "LuaTeX $lua_got >= $LUA_FLOOR (CVE-2023-32700)"
+else
+  bad "LuaTeX $lua_got is BELOW $LUA_FLOOR -- restricted shell escape is bypassable (CVE-2023-32700)"
+fi
+
+# CVE-2018-17407: a malicious Type 1 font achieves code execution in pdflatex,
+# luatex and dvips regardless of every shell_escape setting. Fixed 2018-09-21.
+# A .pfb travels inside a thesis project, so this is reachable from an import.
+TL_FLOOR=2019
+tl_got=$(printf '%s' "$lua_line" | sed -n 's/.*TeX Live \([0-9][0-9]*\).*/\1/p')
+if [ -z "$tl_got" ]; then
+  bad "could not read a TeX Live year from '$lua_line'"
+elif [ "$tl_got" -ge "$TL_FLOOR" ]; then
+  ok "TeX Live $tl_got >= $TL_FLOOR (CVE-2018-17407)"
+else
+  bad "TeX Live $tl_got is BELOW $TL_FLOOR -- Type 1 font RCE (CVE-2018-17407)"
+fi
+
+echo
 echo "a real document must build:"
 doc real <<'TEX'
 \documentclass{article}
