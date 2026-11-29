@@ -20,6 +20,7 @@ from src.agent.models import (
     OP_CREATE,
     TASK_COMPLETED,
     TASK_REJECTED,
+    TASK_TERMINAL_STATUSES,
 )
 from src.agent.replacements import ReplacementError, apply_replacements, from_dicts
 from src.agent.schemas import AppliedFile
@@ -152,6 +153,15 @@ def accept_task(
     """
     settings = settings or get_settings()
 
+    # A decided run is not re-decidable. With no pending rows left, `_settle`'s
+    # guard clause passes and it overwrote the terminal status, so accepting an
+    # already-undone run reported `completed` with a fresh `finished_at` while
+    # nothing it wrote was in the project. The guard belongs here rather than in
+    # `_settle`, which `undo_task` calls deliberately to revise `completed` to
+    # `rejected`.
+    if task.status in TASK_TERMINAL_STATUSES:
+        return []
+
     statement = select(AgentFileEdit).where(
         AgentFileEdit.task_id == task.id,
         AgentFileEdit.status == EDIT_PENDING,
@@ -262,6 +272,12 @@ def reject_task(
     paths: list[str] | None = None,
 ) -> list[AppliedFile]:
     """Discard staged edits. The project is untouched, because it always was."""
+    # The mirror of the guard in `accept_task`: the rows of an accepted run are
+    # still EDIT_APPLIED and its text is still in the project, so calling the
+    # run rejected would be a lie about the file.
+    if task.status in TASK_TERMINAL_STATUSES:
+        return []
+
     statement = select(AgentFileEdit).where(
         AgentFileEdit.task_id == task.id,
         AgentFileEdit.status == EDIT_PENDING,

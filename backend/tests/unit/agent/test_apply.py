@@ -671,3 +671,41 @@ class TestTerminalStatus:
             undo_task(s, task)
 
             assert task.status == TASK_REJECTED
+
+    def test_accepting_an_undone_run_does_not_complete_it_again(self, fx) -> None:
+        """A terminal run has been decided, and a second press must not revise it.
+
+        With no pending rows left, the settle guard passes and the status was
+        overwritten: a fully reverted run reported `completed`, with a fresh
+        `finished_at`, while nothing it wrote was in the project.
+        """
+        from src.agent.apply import undo_task
+        from src.agent.models import TASK_REJECTED
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+            undo_task(s, task)
+            finished_at = task.finished_at
+
+            assert accept_task(s, task) == []
+            assert task.status == TASK_REJECTED
+            assert task.finished_at == finished_at
+
+    def test_rejecting_an_accepted_run_does_not_unmake_it(self, fx) -> None:
+        # The mirror case: the rows are still EDIT_APPLIED and the text is still
+        # in the project, so calling the run `rejected` is a lie about the file.
+        from src.agent.apply import reject_task
+        from src.agent.models import TASK_COMPLETED
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+
+            assert reject_task(s, task) == []
+            assert task.status == TASK_COMPLETED
+
