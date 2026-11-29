@@ -21,8 +21,21 @@ re-run after, rather than reasoned about:
 | A1 | A project `.latexmkrc` wrote `/compile/PWNED-BY-LATEXMKRC.txt` with the log reading `Rc files read (in order): ./.latexmkrc`. After `-norc`: rc list empty, nothing written, `main.pdf` byte-identical at 11169 bytes. Regression test in `verify.sh` fails if `-norc` is removed. |
 | A2 | 24 unit + 5 API tests. `safe_component` and file-entry creation both refuse the name; `latexmkrc.tex` still allowed. |
 | A3 | Two sessions produced versions `[1, 2, 2]` before, `[1, 2]` after. Migration's repair path verified on **real Postgres 16.16**, not just the SQLite test fallback: `[1,2,2,3] → [1,2,3,4]`, all content kept, duplicate then rejected. |
-| A4 | Cache must be writable — luaotfload aborts `no writeable cache path, quiting` under three separate read-only configurations. Cannot be dropped either: lualatex 12.1s cold vs 0.8s seeded. Split per project; seed costs 0.6s and 251 MB once per project. Direct `\openout` into it was already blocked by `openout_any = p`. |
+| A4 | Cache must be writable — luaotfload aborts `no writeable cache path, quiting` under three separate read-only configurations. Cannot be dropped either: lualatex 12.1s cold vs 0.8s seeded. Split per project; seed costs 0.6s and 251 MB once per project. Direct `\openout` into it was already blocked by `openout_any = p`. **This restored conformance with ADR 0008 rather than deciding anything new** — see below. |
 | A5 | `LuaTeX 1.24.0 >= 1.17.0`, `TeX Live 2026 >= 2019`. Asserted now because the image is digest-pinned and a bump is a one-line change. |
+
+**A4 correction.** The commit message presents the per-project split as a
+judgement call weighed against disk cost. It is not. ADR 0008 already decided
+it, in these words: *"Caches must live outside the container, remounted per job
+and **keyed per project** — a shared cache would be a cross-tenant channel."*
+ADR 0010 then built a performance dependency on that assumption, noting that if
+the cache is lost every agent iteration costs 36s instead of 7s.
+
+So A4 was **implementation drift from a documented decision**, which is a
+stronger finding than a design improvement and a more useful one: the ADR was
+right, the code had quietly stopped matching it, and nothing was checking. No
+new ADR is owed. Worth asking what else has drifted — the review found this one
+by accident, while looking for something else.
 
 Two extra defects surfaced while verifying A4 and are fixed in the same group:
 the cache seed path was hardcoded to a TeX Live release the next upgrade would
