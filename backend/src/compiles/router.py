@@ -25,6 +25,7 @@ from src.compiles.service import (
     settle_job,
     queue_stats,
     snapshot_storage_stats,
+    work_dir_for_job,
 )
 from src.core.api_response import ApiResponse, ApiResponseBuilder
 from src.core.config import Settings, get_settings
@@ -148,7 +149,10 @@ def get_compile_log(
 
     # Parsed on read rather than stored: the log is the source of truth, and
     # improving the parser should improve old jobs too, without a migration.
-    source_dir = Path(settings.compile_work_dir) / str(job.project_id)
+    # Through the same helper the worker uses: an agent's job compiled in its
+    # own directory, and resolving its log against the project's would attribute
+    # its errors to whatever a human compile last left there.
+    source_dir = work_dir_for_job(settings, job)
     diagnostics = parse_log(log_text, source_dir if source_dir.exists() else None)
 
     return ApiResponseBuilder.success(

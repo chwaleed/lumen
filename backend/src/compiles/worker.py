@@ -23,6 +23,7 @@ from src.compiles.service import (
     claim_next_job,
     halt_on_error_for,
     materialise_for_job,
+    work_dir_for_job,
     project_source_paths,
     reap_stale_jobs,
     resolve_root_tex,
@@ -42,12 +43,6 @@ EXIT_TIMEOUT = 124
 def _count_errors(log_text: str, source_dir: Path | None = None) -> int:
     """Count real errors, after follow-on suppression and deduplication."""
     return count_errors(parse_log(log_text, source_dir))
-
-
-def _work_dir(settings: Settings, project_id: int) -> Path:
-    # Per project, not per job: the surviving .aux and .fdb_latexmk are what make
-    # a rebuild ~7s instead of ~36s.
-    return Path(settings.compile_work_dir) / str(project_id)
 
 
 def _cache_dir(settings: Settings, project_id: int) -> Path:
@@ -79,7 +74,7 @@ def run_job(session: Session, job: CompileJob, settings: Settings | None = None)
             failure_reason="This project no longer exists.",
         )
 
-    work_dir = _work_dir(settings, project.id)
+    work_dir = work_dir_for_job(settings, job)
     started = time.monotonic()
 
     try:

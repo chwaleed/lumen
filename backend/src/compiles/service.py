@@ -156,6 +156,31 @@ def create_job(
     return job
 
 
+def work_dir_for_job(settings: Settings, job: CompileJob) -> Path:
+    """Where this job materialises and compiles.
+
+    Per project for a human's compile, deliberately: the surviving .aux and
+    .fdb_latexmk are what make a rebuild ~7s instead of ~36s.
+
+    An agent's gets `agent-<task_id>` instead, because deciding the overlay
+    correctly is worthless if both kinds of job write into one directory. The
+    user pressing Compile during a review would materialise the project over the
+    staged edits and `_prune_removed` would unlink the staged creates -- out of a
+    directory an agent's latexmk is reading -- and the reverse interleaving puts
+    the agent's staged text into the user's own PDF. A run also warms its own
+    .aux rather than fighting another run's. One of the four isolation mechanisms
+    in docs/features/agent/design.md, none of which is "the code is careful".
+
+    # ponytail: never removed, so a project accumulates one directory per run.
+    # The design says to drop it at terminal status, which is the agent task
+    # lifecycle's job (accept/reject/abort) and not the compile worker's -- the
+    # worker sees jobs and never learns that a task has ended.
+    """
+    if job.agent_task_id is not None:
+        return Path(settings.compile_work_dir) / f"agent-{job.agent_task_id}"
+    return Path(settings.compile_work_dir) / str(job.project_id)
+
+
 def halt_on_error_for(job: CompileJob) -> bool:
     """Whether this job wants latexmk to stop at the first error.
 

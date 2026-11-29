@@ -5,7 +5,9 @@ from sqlmodel import Session, SQLModel
 
 from src.auth.models import User
 from src.compiles import models as _compile_models  # noqa: F401
-from src.compiles.worker import _cache_dir, _count_errors, _finish, _work_dir
+from src.compiles.models import CompileJob
+from src.compiles.service import work_dir_for_job
+from src.compiles.worker import _cache_dir, _count_errors, _finish
 from src.core.config import Settings
 from src.db.session import _engines, get_engine
 from src.file_entries import models as _file_entry_models  # noqa: F401
@@ -132,4 +134,5 @@ class TestPerProjectDirectories:
             compile_cache_dir=str(tmp_path / "texcache"),
         )
 
-        assert _cache_dir(settings, 1) != _work_dir(settings, 1)
+        job = CompileJob(project_id=1, engine="pdflatex")
+        assert _cache_dir(settings, 1) != work_dir_for_job(settings, job)

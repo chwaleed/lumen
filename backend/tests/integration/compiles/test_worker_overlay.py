@@ -20,7 +20,7 @@ from src.agent.models import AgentTask, TASK_AWAITING_REVIEW
 from src.agent.overlay import stage_create, stage_edit
 from src.agent.replacements import Replacement
 from src.compiles.models import STATUS_SUCCESS
-from src.compiles.service import create_job
+from src.compiles.service import create_job, work_dir_for_job
 from src.compiles.worker import run_job
 from src.core.config import Settings
 from src.db.session import _engines, get_engine, init_db
@@ -122,6 +122,9 @@ def test_b0_an_agent_job_typesets_its_staged_edit_and_create(project_fixture) ->
         assert "Staged chapter text." in text
         # Nothing was written to the project: that is what makes a run abortable.
         assert get_latest_file_snapshot(session, entry_id).content == DOC
+        # And none of it was written where a human's compile would materialise.
+        assert (work_dir_for_job(settings, job) / "chapters" / "staged.tex").exists()
+        assert not (Path(settings.compile_work_dir) / str(project_id)).exists()
 
 
 def test_b0_a_human_job_on_the_same_project_sees_its_own_files(
