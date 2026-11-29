@@ -387,3 +387,58 @@ class TestAppendRefusal:
 
             assert overlay_content(session, task_id, entry) == ""
             assert overlay_content(session, task_id, entry) is not None
+
+
+class TestEntryPathIsBounded:
+    """A parent cycle must raise, not spin.
+
+    `project_source_paths` walks top-down from the roots, so a cycle is
+    unreachable there: a cycle has no node with parent_id None, so its nodes are
+    never visited and the walk terminates. `entry_path` walks bottom-up and would
+    follow a cycle forever, which in the agent worker is a pegged CPU rather than
+    an error. Only reachable by writing the rows directly -- file_entries/service
+    rejects a cyclic move -- which is exactly why it needs its own guard.
+    """
+
+    def test_a_parent_cycle_raises_instead_of_hanging(self, fixture) -> None:
+        _, engine, project_id, _, _ = fixture
+        with Session(engine) as session:
+            a = FileEntry(project_id=project_id, name="a", type="folder")
+            b = FileEntry(project_id=project_id, name="b", type="folder")
+            session.add(a)
+            session.add(b)
+            session.commit()
+            session.refresh(a)
+            session.refresh(b)
+            a.parent_id = b.id
+            b.parent_id = a.id
+            leaf = FileEntry(project_id=project_id, name="leaf.tex", type="file",
+                             parent_id=a.id)
+            session.add_all([a, b, leaf])
+            session.commit()
+            session.refresh(leaf)
+
+            with pytest.raises(OverlayError, match="nested too deeply"):
+                entry_path(session, leaf)
+
+    def test_a_chain_at_the_limit_still_resolves(self, fixture) -> None:
+        _, engine, project_id, _, _ = fixture
+        from src.shared.project_files import MAX_DEPTH
+
+        with Session(engine) as session:
+            parent_id = None
+            for i in range(MAX_DEPTH - 1):
+                folder = FileEntry(project_id=project_id, name=f"d{i}",
+                                   type="folder", parent_id=parent_id)
+                session.add(folder)
+                session.commit()
+                session.refresh(folder)
+                parent_id = folder.id
+            leaf = FileEntry(project_id=project_id, name="leaf.tex", type="file",
+                             parent_id=parent_id)
+            session.add(leaf)
+            session.commit()
+            session.refresh(leaf)
+
+            expected = "/".join([f"d{i}" for i in range(MAX_DEPTH - 1)] + ["leaf.tex"])
+            assert entry_path(session, leaf) == expected

@@ -21,6 +21,7 @@ from src.file_entries.models import FileEntry
 from src.file_snapshots.service import content_hash, get_latest_file_snapshot
 from src.projects.models import Project
 from src.shared.project_files import (
+    MAX_DEPTH,
     ProjectFilesError,
     is_executed_by_toolchain,
     project_source_paths,
@@ -61,12 +62,21 @@ def entry_path(session: Session, entry: FileEntry) -> str:
     """
     parts = [entry.name]
     parent_id = entry.parent_id
-    while parent_id is not None:
+    # `project_source_paths` walks top-down from the roots, so a parent cycle is
+    # unreachable there -- a cycle has no root, so its nodes are never visited.
+    # This walk goes bottom-up and would spin forever on one, which in the agent
+    # worker is a pegged CPU rather than an error. Bounded by the same constant so
+    # that past the limit both functions refuse instead of disagreeing.
+    for _ in range(MAX_DEPTH + 1):
+        if parent_id is None:
+            return "/".join(reversed(parts))
         parent = session.get(FileEntry, parent_id)
         if parent is None:
             break
         parts.append(parent.name)
         parent_id = parent.parent_id
+    else:
+        raise OverlayError("Project tree is nested too deeply.")
     return "/".join(reversed(parts))
 
 
