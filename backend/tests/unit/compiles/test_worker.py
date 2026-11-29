@@ -5,7 +5,7 @@ from sqlmodel import Session, SQLModel
 
 from src.auth.models import User
 from src.compiles import models as _compile_models  # noqa: F401
-from src.compiles.worker import _count_errors, _finish
+from src.compiles.worker import _cache_dir, _count_errors, _finish, _work_dir
 from src.core.config import Settings
 from src.db.session import _engines, get_engine
 from src.file_entries import models as _file_entry_models  # noqa: F401
@@ -91,3 +91,45 @@ class TestFinishDoesNotClobberACancellation:
 
         compile_session.refresh(job)
         assert job.status == STATUS_SUCCESS
+
+
+class TestPerProjectDirectories:
+    """Two projects must not share a directory a compile can write.
+
+    The TeX cache has to be writable: luaotfload aborts with "no writeable
+    cache path, quiting" if TEXMFVAR or TEXMFCACHE is read-only, and it will not
+    read a seeded cache through one variable while writing through the other
+    (measured three ways). So one shared cache is one directory every tenant
+    writes and every other tenant reads. `openout_any = p` blocks a document
+    writing there directly, which narrows it to the allowlisted helpers -- and
+    ADR 0009 is explicit that the allowlist is not the barrier.
+    """
+
+    def test_cache_is_per_project(self, tmp_path: Path) -> None:
+        settings = Settings(
+            database_url="sqlite:///unused.db",
+            compile_cache_dir=str(tmp_path / "texcache"),
+        )
+
+        assert _cache_dir(settings, 1) != _cache_dir(settings, 2)
+        assert _cache_dir(settings, 1).parent == Path(settings.compile_cache_dir)
+
+    def test_a_project_keeps_one_cache_across_compiles(self, tmp_path: Path) -> None:
+        # Per project rather than per job, so the 0.6s seed and the warm font
+        # database survive between a project's own compiles -- 0.8s against
+        # 12.1s on lualatex, measured.
+        settings = Settings(
+            database_url="sqlite:///unused.db",
+            compile_cache_dir=str(tmp_path / "texcache"),
+        )
+
+        assert _cache_dir(settings, 7) == _cache_dir(settings, 7)
+
+    def test_cache_and_work_are_separate_trees(self, tmp_path: Path) -> None:
+        settings = Settings(
+            database_url="sqlite:///unused.db",
+            compile_work_dir=str(tmp_path / "work"),
+            compile_cache_dir=str(tmp_path / "texcache"),
+        )
+
+        assert _cache_dir(settings, 1) != _work_dir(settings, 1)

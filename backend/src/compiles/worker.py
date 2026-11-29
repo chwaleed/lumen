@@ -49,6 +49,26 @@ def _work_dir(settings: Settings, project_id: int) -> Path:
     return Path(settings.compile_work_dir) / str(project_id)
 
 
+def _cache_dir(settings: Settings, project_id: int) -> Path:
+    """Per project, for the same reason the work directory is.
+
+    This used to be one directory shared by every compile on the host. It has to
+    be WRITABLE -- measured three ways, luaotfload aborts with "no writeable
+    cache path, quiting" if TEXMFVAR or TEXMFCACHE is read-only, and it will not
+    read a seeded cache through one variable while writing through the other. So
+    a shared cache is a directory every tenant's compile can write and every
+    other tenant's compile then reads.
+
+    `openout_any = p` already blocks a document writing there directly, which
+    leaves only the allowlisted helpers and luaotfload itself as write vectors
+    -- narrow, but ADR 0009 is explicit that the allowlist is not the barrier.
+    Splitting it per project costs 251 MB of disk and one 0.6s seed on a
+    project's first compile, against a cold build that already takes 12-36s.
+    That is cheap enough not to think about it again.
+    """
+    return Path(settings.compile_cache_dir) / str(project_id)
+
+
 def run_job(session: Session, job: CompileJob, settings: Settings | None = None) -> CompileJob:
     settings = settings or get_settings()
     project = session.get(Project, job.project_id)
@@ -81,7 +101,7 @@ def run_job(session: Session, job: CompileJob, settings: Settings | None = None)
             failure_reason=str(exc),
         )
 
-    cache_dir = Path(settings.compile_cache_dir)
+    cache_dir = _cache_dir(settings, project.id)
     container_name = f"lumen-compile-{job.id}-{uuid4().hex[:8]}"
     job.container_name = container_name
     session.add(job)
