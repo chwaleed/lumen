@@ -42,8 +42,14 @@ def _source_paths(session: Session, project_id: int) -> list[tuple[FileEntry, st
 def _project_bytes(session: Session, project_id: int) -> int:
     total = 0
     for entry, _ in _source_paths(session, project_id):
-        if entry.size_bytes:
-            total += entry.size_bytes
+        # `size_bytes` only for uploaded assets, which have no snapshot and so
+        # nothing else to measure. A text entry's `size_bytes` is
+        # client-supplied and the accept loop always credits back the latest
+        # snapshot, so taking it here would make the baseline and the
+        # subtraction two different quantities -- and the error compounds,
+        # because `projected` carries forward across rows.
+        if entry.file_url:
+            total += entry.size_bytes or 0
             continue
         snapshot = get_latest_file_snapshot(session, entry.id)
         if snapshot is not None:

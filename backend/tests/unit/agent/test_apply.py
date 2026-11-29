@@ -150,11 +150,14 @@ class TestConflicts:
             _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
             create_file_snapshot(s, entry_id, LONG + "\nparagraph 1")
             s.commit()
+            before = get_latest_file_snapshot(s, entry_id).version
             task = s.get(AgentTask, task_id)
 
             results = accept_task(s, task)
 
             assert results[0].status == EDIT_CONFLICTED
+            # Conflicted has to mean nothing was written, not just a label.
+            assert get_latest_file_snapshot(s, entry_id).version == before
 
 
 class TestPerFile:
@@ -272,6 +275,50 @@ class TestProjectCeiling:
             assert results[0].status == EDIT_CONFLICTED
             assert "ceiling" in (results[0].reason or "").lower()
             assert get_latest_file_snapshot(s, entry_id).version == before
+
+    def test_the_baseline_measures_what_the_delta_credits_back(self, fx) -> None:
+        """The ceiling charges a delta, so both halves must be one quantity.
+
+        `size_bytes` is client-supplied for any file entry, and the accept loop
+        always credits back the latest snapshot. A text entry carrying a stale
+        `size_bytes` therefore inflated the baseline while the subtraction
+        removed the real bytes -- here a same-size edit on a 115-byte file read
+        as 5 KB and conflicted, and the error compounds because `projected`
+        carries forward across rows.
+        """
+        settings, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            entry = s.get(FileEntry, entry_id)
+            entry.size_bytes = 5000  # stale: the file has since shrunk
+            s.add(entry)
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH 1")
+            task = s.get(AgentTask, task_id)
+            room = Settings(database_url=settings.database_url,
+                            PROJECT_MAX_BYTES=1000)
+
+            results = accept_task(s, task, settings=room)
+
+            assert results[0].status == EDIT_APPLIED, results[0].reason
+
+    def test_an_uploaded_asset_still_counts_towards_the_ceiling(self, fx) -> None:
+        # The other half of the same fix: an asset has no snapshot, so dropping
+        # size_bytes outright would stop charging the images that make a project
+        # big in the first place.
+        settings, engine, project_id, entry_id, task_id = fx
+        with Session(engine) as s:
+            s.add(FileEntry(project_id=project_id, name="plot.png", type="file",
+                            file_url="https://example.invalid/plot.png",
+                            size_bytes=5000))
+            s.commit()
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH 1")
+            task = s.get(AgentTask, task_id)
+            room = Settings(database_url=settings.database_url,
+                            PROJECT_MAX_BYTES=1000)
+
+            results = accept_task(s, task, settings=room)
+
+            assert results[0].status == EDIT_CONFLICTED
+            assert "ceiling" in (results[0].reason or "").lower()
 
 
 class TestAtomicWithinTheSubset:
