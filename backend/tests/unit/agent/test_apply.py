@@ -1,0 +1,337 @@
+"""Accept: re-apply the replacements to current content.
+
+The design this replaces compared version numbers and aborted the whole accept
+on any mismatch. That is the shape that kept a shipped editor's edit tool broken
+for sixteen months, and its dominant trigger was not concurrent users but the
+product's own saves. Re-applying makes a human edit elsewhere in the same file a
+non-event, which is the behaviour these tests pin down.
+"""
+from pathlib import Path
+
+import pytest
+from sqlmodel import Session, select
+
+from src.agent.apply import accept_task
+from src.agent.models import (
+    AgentFileEdit,
+    AgentTask,
+    EDIT_APPLIED,
+    EDIT_CONFLICTED,
+    EDIT_PENDING,
+    TASK_AWAITING_REVIEW,
+)
+from src.agent.overlay import stage_create, stage_edit
+from src.agent.replacements import Replacement
+from src.core.config import Settings
+from src.db.session import _engines, get_engine, init_db
+from src.file_entries.models import FileEntry
+from src.file_snapshots.models import FileSnapshot
+from src.file_snapshots.service import create_file_snapshot, get_latest_file_snapshot
+from src.projects.models import Project
+from src.shared.project_files import project_source_paths
+
+
+# Nine paragraphs, not ten: "paragraph 1" is a prefix of "paragraph 10", so a
+# tenth makes the anchor these tests edit appear twice and every stage_edit
+# refuses as ambiguous before accept is ever reached.
+LONG = "\n".join(f"paragraph {n}" for n in range(1, 10))
+
+
+@pytest.fixture()
+def fx(tmp_path: Path):
+    from src.auth.models import User
+    from src.auth.utils import hash_password
+    from src.projects.models import Project
+
+    url = f"sqlite:///{(tmp_path / 'apply.db').as_posix()}"
+    settings = Settings(database_url=url)
+    init_db(settings)
+    engine = get_engine(settings)
+    with Session(engine) as s:
+        user = User(name="O", email="ap@example.com",
+                    password_hash=hash_password("password123"))
+        s.add(user); s.commit(); s.refresh(user)
+        project = Project(name="P", user_id=user.id)
+        s.add(project); s.commit(); s.refresh(project)
+        entry = FileEntry(project_id=project.id, name="main.tex", type="file")
+        s.add(entry); s.commit(); s.refresh(entry)
+        create_file_snapshot(s, entry.id, LONG)
+        task = AgentTask(project_id=project.id, user_id=user.id, prompt="p",
+                         mode="review", status=TASK_AWAITING_REVIEW,
+                         max_iterations=25, max_compiles=20, max_tokens=2_000_000)
+        s.add(task); s.commit(); s.refresh(task)
+        yield settings, engine, project.id, entry.id, task.id
+    _engines.pop(url, None)
+    engine.dispose()
+
+
+def _stage(session, task_id, entry_id, old, new):
+    entry = session.get(FileEntry, entry_id)
+    stage_edit(session, task_id, entry, Replacement(old, new))
+    session.commit()
+
+
+class TestCleanAccept:
+    def test_writes_a_snapshot_matching_the_preview(self, fx) -> None:
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert [r.status for r in results] == [EDIT_APPLIED]
+            assert results[0].differs_from_preview is False
+            latest = get_latest_file_snapshot(s, entry_id)
+            assert "PARAGRAPH ONE" in latest.content
+            assert latest.version == 2
+            row = s.exec(select(AgentFileEdit)).first()
+            assert row.status == EDIT_APPLIED
+            assert row.applied_snapshot_id == latest.id
+
+
+class TestHumanEditElsewhere:
+    def test_applies_and_flags_that_it_differs_from_the_preview(self, fx) -> None:
+        # The behaviour that makes the whole design work: a human changing a
+        # different part of the same file is not a conflict.
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            create_file_snapshot(s, entry_id, LONG.replace("paragraph 9", "HUMAN EDIT"))
+            s.commit()
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert results[0].status == EDIT_APPLIED
+            assert results[0].differs_from_preview is True
+            latest = get_latest_file_snapshot(s, entry_id)
+            assert "PARAGRAPH ONE" in latest.content
+            assert "HUMAN EDIT" in latest.content
+
+
+class TestConflicts:
+    def test_a_vanished_region_conflicts_and_writes_nothing(self, fx) -> None:
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            create_file_snapshot(s, entry_id, LONG.replace("paragraph 1", "REWRITTEN"))
+            s.commit()
+            before = get_latest_file_snapshot(s, entry_id).version
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert results[0].status == EDIT_CONFLICTED
+            assert results[0].reason is not None
+            assert get_latest_file_snapshot(s, entry_id).version == before
+
+    def test_an_edit_whose_target_is_gone_conflicts(self, fx) -> None:
+        # file_entry_id is ON DELETE SET NULL, so deleting the file mid-run
+        # leaves an edit row pointing at nothing. That is a conflict; turning it
+        # into a new file would resurrect a document the human deleted.
+        _, engine, project_id, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            row = s.exec(select(AgentFileEdit)).one()
+            row.file_entry_id = None
+            s.add(row); s.commit()
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert results[0].status == EDIT_CONFLICTED
+            project = s.get(Project, project_id)
+            assert [rel for _, rel in project_source_paths(s, project)] == ["main.tex"]
+
+    def test_a_now_ambiguous_region_conflicts(self, fx) -> None:
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            create_file_snapshot(s, entry_id, LONG + "\nparagraph 1")
+            s.commit()
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert results[0].status == EDIT_CONFLICTED
+
+
+class TestPerFile:
+    def test_one_conflict_does_not_sink_the_others(self, fx) -> None:
+        _, engine, project_id, entry_id, task_id = fx
+        with Session(engine) as s:
+            other = FileEntry(project_id=project_id, name="ch2.tex", type="file")
+            s.add(other); s.commit(); s.refresh(other)
+            create_file_snapshot(s, other.id, "chapter two")
+            s.commit()
+
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            stage_edit(s, task_id, other, Replacement("two", "TWO"))
+            s.commit()
+            # Break only main.tex.
+            create_file_snapshot(s, entry_id, LONG.replace("paragraph 1", "GONE"))
+            s.commit()
+            task = s.get(AgentTask, task_id)
+
+            results = {r.path: r.status for r in accept_task(s, task)}
+
+            assert results == {"main.tex": EDIT_CONFLICTED, "ch2.tex": EDIT_APPLIED}
+            assert "TWO" in get_latest_file_snapshot(s, other.id).content
+
+    def test_accepting_a_subset_leaves_the_rest_pending(self, fx) -> None:
+        _, engine, project_id, entry_id, task_id = fx
+        with Session(engine) as s:
+            other = FileEntry(project_id=project_id, name="ch2.tex", type="file")
+            s.add(other); s.commit(); s.refresh(other)
+            create_file_snapshot(s, other.id, "chapter two")
+            s.commit()
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            stage_edit(s, task_id, other, Replacement("two", "TWO"))
+            s.commit()
+            task = s.get(AgentTask, task_id)
+
+            accept_task(s, task, paths=["ch2.tex"])
+
+            rows = {r.path: r.status for r in s.exec(select(AgentFileEdit)).all()}
+            assert rows == {"main.tex": EDIT_PENDING, "ch2.tex": EDIT_APPLIED}
+
+
+class TestCreate:
+    def test_a_created_file_gets_an_entry_and_a_snapshot(self, fx) -> None:
+        _, engine, project_id, _, task_id = fx
+        with Session(engine) as s:
+            stage_create(s, task_id, project_id, "appendix.tex", "New appendix.")
+            s.commit()
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert results[0].status == EDIT_APPLIED
+            entry = s.exec(
+                select(FileEntry).where(FileEntry.name == "appendix.tex")
+            ).first()
+            assert entry is not None
+            assert get_latest_file_snapshot(s, entry.id).content == "New appendix."
+
+    def test_a_nested_create_lands_under_a_folder_entry(self, fx) -> None:
+        """A FileEntry holds a name and a parent, not a path.
+
+        Flattening "chapters/new.tex" into the name leaves a separator in it,
+        and `project_source_paths` then refuses the whole project -- so every
+        later compile breaks, not just this one file.
+        """
+        _, engine, project_id, _, task_id = fx
+        with Session(engine) as s:
+            stage_create(s, task_id, project_id, "chapters/new.tex", "Nested.")
+            s.commit()
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert results[0].status == EDIT_APPLIED
+            project = s.get(Project, project_id)
+            paths = {rel for _, rel in project_source_paths(s, project)}
+            assert "chapters/new.tex" in paths
+
+    def test_a_create_whose_path_appeared_meanwhile_conflicts(self, fx) -> None:
+        # stage_create refused a path that already existed, but the human can
+        # add that file while the run waits for review. Two entries sharing one
+        # path make the materialiser write whichever it reaches last.
+        _, engine, project_id, _, task_id = fx
+        with Session(engine) as s:
+            stage_create(s, task_id, project_id, "appendix.tex", "Mine.")
+            s.commit()
+            human = FileEntry(project_id=project_id, name="appendix.tex", type="file")
+            s.add(human); s.commit(); s.refresh(human)
+            create_file_snapshot(s, human.id, "Theirs.")
+            s.commit()
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert results[0].status == EDIT_CONFLICTED
+            assert get_latest_file_snapshot(s, human.id).content == "Theirs."
+            project = s.get(Project, project_id)
+            paths = [rel for _, rel in project_source_paths(s, project)]
+            assert paths.count("appendix.tex") == 1
+
+
+class TestProjectCeiling:
+    def test_refuses_to_exceed_the_project_byte_ceiling(self, fx) -> None:
+        settings, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "x" * 2048)
+            task = s.get(AgentTask, task_id)
+            tiny = Settings(database_url=settings.database_url,
+                            PROJECT_MAX_BYTES=10)
+            before = get_latest_file_snapshot(s, entry_id).version
+
+            results = accept_task(s, task, settings=tiny)
+
+            assert results[0].status == EDIT_CONFLICTED
+            assert "ceiling" in (results[0].reason or "").lower()
+            assert get_latest_file_snapshot(s, entry_id).version == before
+
+
+class TestAtomicWithinTheSubset:
+    def test_nothing_persists_when_a_later_write_fails(self, fx, monkeypatch) -> None:
+        """A9. One transaction over the chosen subset.
+
+        This guards a regression rather than proving SQLAlchemy works. The
+        natural "fix" when debugging accept is to commit inside the loop, and
+        that would make a half-applied run reachable with nothing noticing --
+        which is the one state the overlay design exists to make unreachable.
+        """
+        from src.agent import apply as apply_module
+
+        _, engine, project_id, entry_id, task_id = fx
+        with Session(engine) as s:
+            other = FileEntry(project_id=project_id, name="ch2.tex", type="file")
+            s.add(other); s.commit(); s.refresh(other)
+            create_file_snapshot(s, other.id, "chapter two")
+            s.commit()
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            stage_edit(s, task_id, other, Replacement("two", "TWO"))
+            s.commit()
+            before = {r.id for r in s.exec(select(FileSnapshot)).all()}
+            task = s.get(AgentTask, task_id)
+
+            # accept_task orders by path, so ch2.tex is written first and
+            # main.tex is the one that blows up.
+            calls = {"n": 0}
+            real = apply_module.create_file_snapshot
+
+            def explode(session, file_id, content):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("simulated failure on the second write")
+                return real(session, file_id, content)
+
+            monkeypatch.setattr(apply_module, "create_file_snapshot", explode)
+
+            with pytest.raises(RuntimeError):
+                accept_task(s, task)
+            s.rollback()
+
+            after = {r.id for r in s.exec(select(FileSnapshot)).all()}
+            assert after == before, "a partial accept reached the database"
+            rows = {r.path: r.status for r in s.exec(select(AgentFileEdit)).all()}
+            assert rows == {"main.tex": EDIT_PENDING, "ch2.tex": EDIT_PENDING}
+
+
+class TestAppendOnly:
+    def test_accept_never_mutates_or_deletes_a_snapshot(self, fx) -> None:
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            before = [(r.id, r.version, r.content)
+                      for r in s.exec(select(FileSnapshot)).all()]
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+
+            after = [(r.id, r.version, r.content)
+                     for r in s.exec(select(FileSnapshot)).all()]
+            # Every original row is still there, byte for byte.
+            assert before == after[: len(before)]
+            assert len(after) == len(before) + 1
