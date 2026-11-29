@@ -271,8 +271,10 @@ section plus the Global Constraints and the inherited-contracts table.
 
 **Interfaces:**
 - Consumes: `overlay_resolver`, `overlay_creates` from `src.agent.overlay`.
-- Produces: `create_job(session, project, *, root_file_id=None, agent_task_id=None, halt_on_error=False)`
-  — two new keyword arguments, both defaulting to today's behaviour.
+- Produces: `create_job(session, project, *, root_file_id=None, agent_task_id=None)`
+  — one new keyword argument, defaulting to today's behaviour. **No `halt_on_error`
+  parameter**: it is derived from `agent_task_id` by `halt_on_error_for`, so a parameter
+  here would be a second way to say the same thing, free to disagree with the first.
 
 **Why this task exists and why it is first.** `materialise_project` grew
 `content_resolver` and `extra_files` in Phase 1, and `worker.py:85` never passed either:
@@ -413,17 +415,33 @@ def materialise_for_job(
     )
 ```
 
-- [ ] **Step 5: Call it from the worker**
+- [ ] **Step 5: Give an agent job its own work directory**
+
+`_work_dir` (`worker.py:47`) returns `work/<project_id>` for every job.
+`docs/features/agent/design.md:591-594` makes a per-task directory one of the four
+mechanisms that keep cross-task isolation structural rather than "the code is careful":
+
+> Agent compiles get `work/agent-<task_id>/` instead, so a run warms its own directory and
+> two runs never share `.aux`. Removed at terminal status.
+
+Without it, `materialise_for_job` can be perfectly correct and a staged edit still reaches
+the user's own Compile button. An agent job and a human job on one project both write
+`work/<project_id>`, `_prune_removed` (`service.py:109-114`) unlinks whatever the other
+wrote, and with two concurrent slots the user's PDF can typeset the agent's staged text.
+Keep the surviving-`.aux` rationale on the human path — it is why that one stays per
+project — and say why the agent path differs.
+
+- [ ] **Step 6: Call it from the worker**
 
 Replace `worker.py:85` with `materialise_for_job(session, job, project, settings, work_dir)`,
 and pass `--halt-on-error` to the container when `halt_on_error_for(job)` is true. Read the
 surrounding code first: the argument list is assembled a few lines further down, and the
 flag belongs with the other per-job arguments rather than in a second place.
 
-- [ ] **Step 6: Run the tests and watch them pass**, then the `-m texlive` test proving a
+- [ ] **Step 7: Run the tests and watch them pass**, then the `-m texlive` test proving a
   staged create reaches a real PDF through the worker.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
 git commit -m "Materialise an agent compile through its overlay"
