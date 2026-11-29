@@ -1,0 +1,202 @@
+from datetime import datetime
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    false,
+    func,
+)
+from sqlmodel import Field, SQLModel
+
+from src.core.security import utc_now
+
+TASK_QUEUED = "queued"
+TASK_RUNNING = "running"
+TASK_AWAITING_REVIEW = "awaiting_review"
+TASK_COMPLETED = "completed"
+TASK_REJECTED = "rejected"
+TASK_FAILED = "failed"
+TASK_CANCELLED = "cancelled"
+
+TASK_STATUSES = (
+    TASK_QUEUED, TASK_RUNNING, TASK_AWAITING_REVIEW,
+    TASK_COMPLETED, TASK_REJECTED, TASK_FAILED, TASK_CANCELLED,
+)
+# A run holding the project's one active slot. The lock covers awaiting_review
+# too, which is why that state needs a TTL.
+TASK_ACTIVE_STATUSES = (TASK_QUEUED, TASK_RUNNING, TASK_AWAITING_REVIEW)
+TASK_TERMINAL_STATUSES = (TASK_COMPLETED, TASK_REJECTED, TASK_FAILED, TASK_CANCELLED)
+
+MODE_AUTO = "auto"
+MODE_REVIEW = "review"
+
+EDIT_PENDING = "pending"
+EDIT_APPLIED = "applied"
+EDIT_CONFLICTED = "conflicted"
+EDIT_REJECTED = "rejected"
+
+OP_EDIT = "edit"
+OP_CREATE = "create"
+
+
+class AgentTask(SQLModel, table=True):
+    """One run. Holds the request, the mode, the ceilings and the totals."""
+
+    __tablename__ = "agent_tasks"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued','running','awaiting_review','completed','rejected','failed','cancelled')",
+            name="ck_agent_tasks_status",
+        ),
+        CheckConstraint("mode IN ('auto','review')", name="ck_agent_tasks_mode"),
+        Index("idx_agent_tasks_status_created", "status", "created_at"),
+        Index("idx_agent_tasks_project_created", "project_id", "created_at"),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(Integer, primary_key=True))
+    project_id: int = Field(sa_column=Column(
+        Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False))
+    user_id: int = Field(sa_column=Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False))
+
+    prompt: str = Field(sa_column=Column(Text, nullable=False))
+    mode: str = Field(sa_column=Column(String(20), nullable=False))
+    status: str = Field(default=TASK_QUEUED, sa_column=Column(
+        String(20), nullable=False, server_default=TASK_QUEUED))
+
+    # DBOS handles, unused until Phase 4. Nullable so this phase never sets them.
+    workflow_id: str | None = Field(default=None, sa_column=Column(String(128), nullable=True))
+    workflow_version: str | None = Field(default=None, sa_column=Column(String(64), nullable=True))
+
+    # Snapshotted at submit so the limits a run started under cannot move.
+    max_iterations: int = Field(sa_column=Column(Integer, nullable=False))
+    max_compiles: int = Field(sa_column=Column(Integer, nullable=False))
+    max_tokens: int = Field(sa_column=Column(Integer, nullable=False))
+    deadline_at: datetime | None = Field(default=None, sa_column=Column(
+        DateTime(timezone=True), nullable=True))
+    review_expires_at: datetime | None = Field(default=None, sa_column=Column(
+        DateTime(timezone=True), nullable=True))
+
+    iterations_used: int = Field(default=0, sa_column=Column(
+        Integer, nullable=False, server_default="0"))
+    compiles_used: int = Field(default=0, sa_column=Column(
+        Integer, nullable=False, server_default="0"))
+
+    # Four counters, not two: `input_tokens` from the API is the uncached
+    # remainder only, and a cached run is mostly reads at 0.1x.
+    input_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    cache_creation_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    cache_read_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    output_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    cost_microdollars: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+
+    # The instrument behind the cost/benefit rule in the spec.
+    retrieval_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    # sa.false() rather than the string "false": the migration renders it that
+    # way, and a textual difference is drift as far as autogenerate is concerned.
+    retrieval_missed: bool = Field(default=False, sa_column=Column(
+        Boolean, nullable=False, server_default=false()))
+
+    halt_reason: str | None = Field(default=None, sa_column=Column(String(500), nullable=True))
+    summary: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+
+    created_at: datetime = Field(default_factory=utc_now, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()))
+    started_at: datetime | None = Field(default=None, sa_column=Column(
+        DateTime(timezone=True), nullable=True))
+    finished_at: datetime | None = Field(default=None, sa_column=Column(
+        DateTime(timezone=True), nullable=True))
+
+
+class AgentStep(SQLModel, table=True):
+    """Append-only transcript. The system of record for what a run did.
+
+    Nothing updates or deletes a row here. A failed step is a row with `error`
+    set, not a missing row.
+    """
+
+    __tablename__ = "agent_steps"
+    __table_args__ = (
+        # The idempotency key. A replayed step is a no-op, not a second row.
+        Index("uq_agent_steps_task_seq", "task_id", "seq", unique=True),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(Integer, primary_key=True))
+    task_id: int = Field(sa_column=Column(
+        Integer, ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False))
+    seq: int = Field(sa_column=Column(Integer, nullable=False))
+    node: str = Field(sa_column=Column(String(64), nullable=False))
+    iteration: int = Field(sa_column=Column(Integer, nullable=False))
+
+    tool_name: str | None = Field(default=None, sa_column=Column(String(64), nullable=True))
+    tool_args_sha256: str | None = Field(default=None, sa_column=Column(String(64), nullable=True))
+    result_sha256: str | None = Field(default=None, sa_column=Column(String(64), nullable=True))
+    tool_input: dict | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    tool_output: dict | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    message: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+
+    input_tokens: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    cache_creation_tokens: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    cache_read_tokens: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    output_tokens: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    cost_microdollars: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    duration_ms: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    error: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+
+    created_at: datetime = Field(default_factory=utc_now, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()))
+
+
+class AgentFileEdit(SQLModel, table=True):
+    """The overlay. Pending edits live here, never in the project, until accepted.
+
+    `edits` stores the *operations*, not just the result, because accept
+    re-applies them to the file's current content: a replacement that still
+    matches uniquely is unambiguous however the rest of the file moved.
+    """
+
+    __tablename__ = "agent_file_edits"
+    __table_args__ = (
+        CheckConstraint("op IN ('edit','create')", name="ck_agent_file_edits_op"),
+        CheckConstraint(
+            "status IN ('pending','applied','conflicted','rejected')",
+            name="ck_agent_file_edits_status",
+        ),
+        Index("uq_agent_file_edits_task_path", "task_id", "path", unique=True),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(Integer, primary_key=True))
+    task_id: int = Field(sa_column=Column(
+        Integer, ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False))
+    file_entry_id: int | None = Field(default=None, sa_column=Column(
+        Integer, ForeignKey("file_entries.id", ondelete="SET NULL"), nullable=True))
+    path: str = Field(sa_column=Column(String(1024), nullable=False))
+    op: str = Field(sa_column=Column(String(16), nullable=False))
+
+    # For op=edit: [{"old_string": ..., "new_string": ..., "replace_all": bool}]
+    edits: list | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    # For op=create: the whole new file.
+    content: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    preview_content: str = Field(sa_column=Column(Text, nullable=False))
+
+    base_snapshot_id: int | None = Field(default=None, sa_column=Column(
+        Integer, ForeignKey("file_snapshots.id", ondelete="SET NULL"), nullable=True))
+    base_content_sha256: str | None = Field(default=None, sa_column=Column(String(64), nullable=True))
+    applied_snapshot_id: int | None = Field(default=None, sa_column=Column(
+        Integer, ForeignKey("file_snapshots.id", ondelete="SET NULL"), nullable=True))
+
+    status: str = Field(default=EDIT_PENDING, sa_column=Column(
+        String(16), nullable=False, server_default=EDIT_PENDING))
+
+    created_at: datetime = Field(default_factory=utc_now, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()))
+    applied_at: datetime | None = Field(default=None, sa_column=Column(
+        DateTime(timezone=True), nullable=True))

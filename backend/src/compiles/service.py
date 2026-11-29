@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from datetime import datetime
@@ -24,6 +25,7 @@ from src.shared.project_files import (
     ProjectFilesError,
     fetch_uploaded_bytes,
     project_source_paths,
+    safe_component,
 )
 
 MANIFEST_NAME = ".lumen-manifest"
@@ -37,12 +39,27 @@ def materialise_project(
     project: Project,
     settings: Settings,
     work_dir: Path,
+    content_resolver: Callable[[FileEntry], str | None] | None = None,
+    extra_files: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Write the project's current files into work_dir, and return their paths.
 
     work_dir is reused across compiles so latexmk's .aux and .fdb_latexmk survive;
     anything materialised by a previous run and since deleted is pruned, while
     latexmk's own artifacts are left alone.
+
+    `extra_files` maps a project-relative path to content for files that have no
+    `FileEntry` at all, which `content_resolver` cannot reach because it is keyed
+    on one. The agent stages new files that way. A path already written from the
+    project wins: the project is the thing being compiled, and accept conflicts
+    such a row anyway, so preferring the staged content would show a file
+    replaced by text that is certain never to be applied.
+
+    `content_resolver` lets a caller substitute the text of a file without this
+    module knowing why. The agent uses it to compile staged edits that are not in
+    the project yet; returning None means "no opinion, use the latest snapshot".
+    Consulted only for snapshot-backed files -- an S3-backed asset has no
+    snapshot to override, which is also why the agent cannot edit one.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
@@ -55,13 +72,31 @@ def materialise_project(
             if not target.exists() or target.read_bytes() != data:
                 target.write_bytes(data)
         else:
-            snapshot = get_latest_file_snapshot(session, entry.id)
-            content = "" if snapshot is None else snapshot.content
+            content = content_resolver(entry) if content_resolver else None
+            if content is None:
+                snapshot = get_latest_file_snapshot(session, entry.id)
+                content = "" if snapshot is None else snapshot.content
             # Only rewrite changed files: an unchanged mtime keeps latexmk from
             # redoing work it has already done.
             if not target.exists() or target.read_text(encoding="utf-8", errors="replace") != content:
                 target.write_text(content, encoding="utf-8")
         written.append(rel_path)
+
+    for rel_path, content in (extra_files or {}).items():
+        # These never went through the entry walk, and the paths ultimately came
+        # from a model, so they get the same per-segment validation: without it
+        # '../escape.tex' would write outside the work directory.
+        for segment in rel_path.split("/"):
+            safe_component(segment)
+        # The project wins. Listed in the manifest either way, so a later compile
+        # without the create prunes the file instead of leaving it behind to be
+        # found by an \input that is no longer staged.
+        if rel_path not in written:
+            target = work_dir / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists() or target.read_text(encoding="utf-8", errors="replace") != content:
+                target.write_text(content, encoding="utf-8")
+            written.append(rel_path)
 
     _prune_removed(work_dir, written)
     return written

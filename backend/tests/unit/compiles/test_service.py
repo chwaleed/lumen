@@ -28,6 +28,35 @@ from src.file_snapshots.models import FileSnapshot
 from src.projects.models import Project
 
 
+def _project_with_file(session: Session, name: str, content: str):
+    """A one-file project whose single file has one snapshot."""
+    from src.auth.models import User
+    from src.auth.utils import hash_password
+    from src.file_entries.models import FileEntry
+    from src.file_snapshots.service import create_file_snapshot
+    from src.projects.models import Project
+
+    user = User(name="O", email=f"{name}@example.com",
+                password_hash=hash_password("password123"))
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+
+    project = Project(name="P", user_id=user.id)
+    session.add(project)
+    session.commit()
+    session.refresh(project)
+
+    entry = FileEntry(project_id=project.id, name=name, type="file")
+    session.add(entry)
+    session.commit()
+    session.refresh(entry)
+
+    create_file_snapshot(session, entry.id, content)
+    session.commit()
+    return project, entry
+
+
 @pytest.fixture()
 def compile_session(tmp_path: Path):
     database_url = f"sqlite:///{(tmp_path / 'compiles.db').as_posix()}"
@@ -169,6 +198,141 @@ class TestMaterialise:
 
         assert not (work / "old.tex").exists()
         assert (work / "main.tex").exists()
+
+
+class TestMaterialiseContentResolver:
+    """The agent compiles its staged edits without `compiles` knowing about it.
+
+    An injected callable rather than a query into the agent's overlay: `compiles`
+    is the older module and must not depend on the newer one.
+    """
+
+    @pytest.fixture()
+    def settings(self, tmp_path: Path) -> Settings:
+        """Overrides the module-level `settings` fixture above.
+
+        That fixture points at `sqlite:///:memory:`, which is fine for
+        `compile_session` (its own engine, created with `create_all`) but not for
+        `session` (from conftest): that fixture runs migrations through a
+        *different* engine than the one it then queries, so an in-memory
+        database never sees its own tables. `_project_with_file` needs real
+        migrated tables (users, projects, ...), so this gives it a file-backed
+        database under tmp_path -- the same shape conftest's own fixture uses.
+        """
+        database_url = f"sqlite:///{(tmp_path / 'resolver.db').as_posix()}"
+        return Settings(
+            database_url=database_url,
+            compile_work_dir=str(tmp_path / "work"),
+            compile_output_dir=str(tmp_path / "out"),
+            s3_bucket_name="test-bucket",
+            s3_region="us-east-1",
+        )
+
+    def test_resolver_content_is_written_instead_of_the_snapshot(
+        self, session: Session, settings: Settings
+    ) -> None:
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-1"
+
+        materialise_project(
+            session, project, settings, work,
+            content_resolver=lambda e: "from resolver",
+        )
+
+        assert (work / "main.tex").read_text(encoding="utf-8") == "from resolver"
+
+    def test_returning_none_falls_back_to_the_snapshot(
+        self, session: Session, settings: Settings
+    ) -> None:
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-2"
+
+        materialise_project(
+            session, project, settings, work, content_resolver=lambda e: None
+        )
+
+        assert (work / "main.tex").read_text(encoding="utf-8") == "from snapshot"
+
+    def test_omitting_the_resolver_is_unchanged_behaviour(
+        self, session: Session, settings: Settings
+    ) -> None:
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-3"
+
+        materialise_project(session, project, settings, work)
+
+        assert (work / "main.tex").read_text(encoding="utf-8") == "from snapshot"
+
+    def test_an_empty_string_from_the_resolver_is_not_none(
+        self, session: Session, settings: Settings
+    ) -> None:
+        # The contract is `is None`, not falsiness: an agent that empties a file
+        # has an opinion, and treating "" as "no opinion" would silently
+        # resurrect the snapshot it just cleared.
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-5"
+
+        materialise_project(
+            session, project, settings, work, content_resolver=lambda e: ""
+        )
+
+        assert (work / "main.tex").read_text(encoding="utf-8") == ""
+
+    def test_extra_files_are_written_for_paths_with_no_entry(
+        self, session: Session, settings: Settings
+    ) -> None:
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-6"
+
+        written = materialise_project(
+            session, project, settings, work,
+            extra_files={"chapters/new.tex": "staged create"},
+        )
+
+        assert (work / "chapters" / "new.tex").read_text(encoding="utf-8") == "staged create"
+        # In the manifest, so a later compile without the create prunes it.
+        assert "chapters/new.tex" in written
+
+    def test_an_extra_file_never_overwrites_a_real_project_file(
+        self, session: Session, settings: Settings
+    ) -> None:
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-7"
+
+        materialise_project(
+            session, project, settings, work,
+            extra_files={"main.tex": "from an extra file"},
+        )
+
+        assert (work / "main.tex").read_text(encoding="utf-8") == "from snapshot"
+
+    def test_an_unsafe_extra_path_is_refused(
+        self, session: Session, settings: Settings
+    ) -> None:
+        project, entry = _project_with_file(session, "main.tex", "from snapshot")
+        work = Path(settings.compile_work_dir) / "resolver-8"
+
+        with pytest.raises(ProjectFilesError):
+            materialise_project(
+                session, project, settings, work,
+                extra_files={"../escape.tex": "out of the work directory"},
+            )
+
+    def test_the_rewrite_only_if_changed_check_survives(
+        self, session: Session, settings: Settings
+    ) -> None:
+        # An unchanged mtime is what stops latexmk redoing finished work, so the
+        # resolver must not defeat it.
+        project, entry = _project_with_file(session, "main.tex", "same")
+        work = Path(settings.compile_work_dir) / "resolver-4"
+        materialise_project(session, project, settings, work,
+                            content_resolver=lambda e: "same")
+        first_mtime = (work / "main.tex").stat().st_mtime_ns
+
+        materialise_project(session, project, settings, work,
+                            content_resolver=lambda e: "same")
+
+        assert (work / "main.tex").stat().st_mtime_ns == first_mtime
 
 
 class TestQueue:

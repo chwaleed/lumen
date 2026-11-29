@@ -12,6 +12,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from src.agent import models as _agent_models
 from src.auth import models as _auth_models
 from src.compiles import models as _compile_models
 from src.core.config import Settings, get_settings
@@ -25,6 +26,22 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = SQLModel.metadata
+
+# Indexes that exist in the database on purpose and are deliberately absent from
+# the models, so autogenerate must not offer to drop them.
+#
+# uq_agent_tasks_active_project is a PARTIAL unique index on agent_tasks
+# (project_id) WHERE status IS ACTIVE -- the agent's one-run-per-project
+# guarantee. It cannot live in SQLModel.metadata: unconditional there, it would
+# forbid a project from ever having two runs, including the finished ones tests
+# create, and the suite builds some schemas with create_all rather than
+# migrations. So it is created by 20261129_0003 on Postgres only, and excluded
+# from comparison here.
+UNMANAGED_INDEXES = frozenset({"uq_agent_tasks_active_project"})
+
+
+def include_object(obj, name, type_, reflected, compare_to) -> bool:
+    return not (type_ == "index" and name in UNMANAGED_INDEXES)
 
 
 def _get_settings() -> Settings:
@@ -47,6 +64,7 @@ def run_migrations_offline() -> None:
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
         compare_server_default=True,
+        include_object=include_object,
         render_as_batch=url.startswith("sqlite"),
     )
 
@@ -70,6 +88,7 @@ def run_migrations_online() -> None:
             target_metadata=target_metadata,
             compare_type=True,
             compare_server_default=True,
+            include_object=include_object,
             render_as_batch=configuration["sqlalchemy.url"].startswith("sqlite"),
         )
 

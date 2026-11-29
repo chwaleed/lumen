@@ -1215,7 +1215,7 @@ def from_dicts(raw: Sequence[dict]) -> list[Replacement]:
 - [ ] **Step 4: Run them to verify they pass**
 
 Run: `cd backend && python -m pytest tests/unit/agent/test_replacements.py -q`
-Expected: PASS, 17 tests.
+Expected: PASS, 16 tests.
 
 - [ ] **Step 5: Commit**
 
@@ -1261,6 +1261,17 @@ would otherwise corrupt a file quietly."
   - `overlay_resolver(session, task_id) -> Callable[[FileEntry], str | None]`
   - `overlay_rows(session, task_id) -> list[AgentFileEdit]`
 
+**`path` means the project-relative path, not the basename.** `AgentFileEdit.path`
+holds `chapters/intro.tex`, the same string `project_source_paths` yields for that
+entry, and the two must agree exactly — the compile resolver matches staged content
+to files by this value, so a disagreement writes one file's staged edit into
+another file. A basename would collapse `chapters/intro.tex` and
+`appendix/intro.tex` into one row, because `file_entries` has no unique constraint
+on `(project_id, parent_id, name)` and a thesis routinely has both. The signatures
+above are unchanged by this: every one of them takes the `FileEntry` (or, for
+`stage_create`, the path itself), so the path is derived inside this module and no
+caller in Tasks 5–7 has to pass it.
+
 - [ ] **Step 1: Write the failing tests**
 
 Create `backend/tests/unit/agent/test_overlay.py`:
@@ -1280,6 +1291,7 @@ from sqlmodel import Session, select
 from src.agent.models import AgentFileEdit, EDIT_PENDING, OP_CREATE, OP_EDIT
 from src.agent.overlay import (
     OverlayError,
+    entry_path,
     overlay_content,
     overlay_resolver,
     overlay_rows,
@@ -1441,15 +1453,28 @@ class TestReadThrough:
             assert overlay_content(session, task_id, entry) is None
 
     def test_one_task_cannot_see_another_task_overlay(self, fixture) -> None:
-        from src.agent.models import AgentTask
+        """A finished run's overlay must not leak into the next run.
+
+        The two tasks cannot both be active: the partial unique index of §3.1
+        allows one active task per project, so the realistic shape is a
+        completed run followed by a new one. An earlier draft of this test gave
+        both tasks the default `queued` status, which passed on SQLite only
+        because the partial index is Postgres-only -- and would have failed the
+        moment it ran against Postgres.
+        """
+        from src.agent.models import AgentTask, TASK_COMPLETED
 
         _, engine, project_id, entry_id, task_id = fixture
         with Session(engine) as session:
             entry = session.get(FileEntry, entry_id)
             stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
-            other = AgentTask(project_id=project_id, user_id=1, prompt="p",
-                              mode="review", max_iterations=1, max_compiles=1,
-                              max_tokens=1000)
+            first = session.get(AgentTask, task_id)
+            first.status = TASK_COMPLETED
+            session.add(first)
+
+            other = AgentTask(project_id=project_id, user_id=first.user_id,
+                              prompt="p", mode="review", max_iterations=1,
+                              max_compiles=1, max_tokens=1000)
             session.add(other)
             session.commit()
             session.refresh(other)
@@ -1465,6 +1490,182 @@ class TestReadThrough:
 
             resolve = overlay_resolver(session, task_id)
             assert resolve(entry) == "Goodbye world"
+
+
+def _nest(session, project_id: int, folder: str, name: str, content: str):
+    """Create project_id:/folder/name holding `content`, and return the entry."""
+    parent = session.exec(
+        select(FileEntry).where(
+            FileEntry.project_id == project_id,
+            FileEntry.name == folder,
+            FileEntry.type == "folder",
+        )
+    ).first()
+    if parent is None:
+        parent = FileEntry(project_id=project_id, name=folder, type="folder")
+        session.add(parent)
+        session.commit()
+        session.refresh(parent)
+    entry = FileEntry(project_id=project_id, name=name, type="file",
+                      parent_id=parent.id)
+    session.add(entry)
+    session.commit()
+    session.refresh(entry)
+    create_file_snapshot(session, entry.id, content)
+    session.commit()
+    return entry
+
+
+class TestNestedPaths:
+    """Two files can share a basename. The overlay must not conflate them.
+
+    `file_entries` has no unique constraint on (project_id, parent_id, name), so
+    chapters/intro.tex and appendix/intro.tex both exist in a normal thesis. An
+    overlay keyed on the basename gave them one row: an edit staged against one
+    was served to the other by the compile resolver, which silently writes the
+    wrong text into a real file.
+    """
+
+    def test_entry_path_agrees_with_project_source_paths(self, fixture) -> None:
+        _, engine, project_id, _, _ = fixture
+        with Session(engine) as session:
+            from src.projects.models import Project
+            from src.shared.project_files import project_source_paths
+
+            entry = _nest(session, project_id, "chapters", "intro.tex", "One.")
+            project = session.get(Project, project_id)
+            expected = {
+                e.id: rel for e, rel in project_source_paths(session, project)
+            }
+
+            assert entry_path(session, entry) == "chapters/intro.tex"
+            assert entry_path(session, entry) == expected[entry.id]
+
+    def test_same_basename_in_two_folders_stays_two_overlays(self, fixture) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            chapter = _nest(session, project_id, "chapters", "intro.tex", "One.")
+            appendix = _nest(session, project_id, "appendix", "intro.tex", "Two.")
+
+            stage_edit(session, task_id, chapter, Replacement("One.", "Edited."))
+            session.commit()
+
+            assert overlay_content(session, task_id, chapter) == "Edited."
+            # The bug: this returned "Edited." and the compile wrote it to
+            # appendix/intro.tex, destroying content nobody asked to change.
+            assert overlay_content(session, task_id, appendix) is None
+
+            rows = overlay_rows(session, task_id)
+            assert [r.path for r in rows] == ["chapters/intro.tex"]
+
+    def test_both_can_be_staged_independently(self, fixture) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            chapter = _nest(session, project_id, "chapters", "intro.tex", "One.")
+            appendix = _nest(session, project_id, "appendix", "intro.tex", "Two.")
+
+            stage_edit(session, task_id, chapter, Replacement("One.", "A."))
+            stage_edit(session, task_id, appendix, Replacement("Two.", "B."))
+            session.commit()
+
+            assert overlay_content(session, task_id, chapter) == "A."
+            assert overlay_content(session, task_id, appendix) == "B."
+            assert sorted(r.path for r in overlay_rows(session, task_id)) == [
+                "appendix/intro.tex",
+                "chapters/intro.tex",
+            ]
+
+    def test_the_resolver_serves_nested_files_by_path(self, fixture) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            chapter = _nest(session, project_id, "chapters", "intro.tex", "One.")
+            appendix = _nest(session, project_id, "appendix", "intro.tex", "Two.")
+            stage_edit(session, task_id, chapter, Replacement("One.", "Edited."))
+            session.commit()
+
+            resolve = overlay_resolver(session, task_id)
+            assert resolve(chapter) == "Edited."
+            assert resolve(appendix) is None
+
+
+class TestStageCreatePaths:
+    def test_a_root_create_is_allowed_when_a_subfolder_has_that_name(
+        self, fixture
+    ) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            _nest(session, project_id, "chapters", "appendix.tex", "One.")
+
+            # The basename check refused this: a legitimate root-level create was
+            # blocked by an unrelated file two folders down.
+            row = stage_create(session, task_id, project_id, "appendix.tex", "New.")
+            session.commit()
+
+            assert row.op == OP_CREATE
+            assert row.path == "appendix.tex"
+
+    def test_refuses_a_nested_path_that_already_exists(self, fixture) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            _nest(session, project_id, "chapters", "intro.tex", "One.")
+
+            # The basename check never refused this, so a create silently
+            # overwrote a real file's content at accept time.
+            with pytest.raises(OverlayError, match="already exists"):
+                stage_create(session, task_id, project_id,
+                             "chapters/intro.tex", "clobber")
+
+    def test_stages_a_nested_create(self, fixture) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            row = stage_create(session, task_id, project_id,
+                               "chapters/new.tex", "New chapter.")
+            session.commit()
+
+            assert row.path == "chapters/new.tex"
+            assert row.preview_content == "New chapter."
+
+    @pytest.mark.parametrize(
+        "bad",
+        ["../escape.tex", "chapters/../../escape.tex", "/abs.tex", "chapters/",
+         "", "chapters/latexmkrc"],
+    )
+    def test_refuses_an_unsafe_path(self, fixture, bad: str) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            # `path` comes from the model, so this is a trust boundary. Before,
+            # a traversal was only caught at materialise time, by which point it
+            # had already been accepted into the project.
+            with pytest.raises(OverlayError):
+                stage_create(session, task_id, project_id, bad, "x")
+
+
+class TestAppendRefusal:
+    def test_a_refused_second_edit_leaves_the_row_untouched(self, fixture) -> None:
+        """A refusal on the append path must not half-update an existing row."""
+        _, engine, _, entry_id, task_id = fixture
+        with Session(engine) as session:
+            entry = session.get(FileEntry, entry_id)
+            row = stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
+            session.commit()
+            before_edits = len(row.edits)
+
+            with pytest.raises(NoMatch):
+                stage_edit(session, task_id, entry, Replacement("absent", "x"))
+
+            assert row.preview_content == "Goodbye world"
+            assert len(row.edits) == before_edits
+
+    def test_an_emptied_file_is_not_a_missing_overlay(self, fixture) -> None:
+        """'' and None are different answers: one is empty, one is absent."""
+        _, engine, _, entry_id, task_id = fixture
+        with Session(engine) as session:
+            entry = session.get(FileEntry, entry_id)
+            stage_edit(session, task_id, entry, Replacement("Hello world", ""))
+            session.commit()
+
+            assert overlay_content(session, task_id, entry) == ""
+            assert overlay_content(session, task_id, entry) is not None
 ```
 
 - [ ] **Step 2: Run them to verify they fail**
@@ -1509,7 +1710,13 @@ from src.agent.replacements import (
 from src.core.config import Settings, get_settings
 from src.file_entries.models import FileEntry
 from src.file_snapshots.service import content_hash, get_latest_file_snapshot
-from src.shared.project_files import is_executed_by_toolchain
+from src.projects.models import Project
+from src.shared.project_files import (
+    ProjectFilesError,
+    is_executed_by_toolchain,
+    project_source_paths,
+    safe_component,
+)
 
 
 class OverlayError(Exception):
@@ -1534,13 +1741,33 @@ def overlay_rows(session: Session, task_id: int) -> list[AgentFileEdit]:
     )
 
 
+def entry_path(session: Session, entry: FileEntry) -> str:
+    """The project-relative path of `entry`, e.g. 'chapters/intro.tex'.
+
+    Must agree with what `project_source_paths` yields for the same entry: the
+    compile resolver matches staged content to files by this string, so if the two
+    disagree the overlay writes one file's edit into another. `session.get` reads
+    the identity map, so walking a parent chain twice in one session is not two
+    round trips.
+    """
+    parts = [entry.name]
+    parent_id = entry.parent_id
+    while parent_id is not None:
+        parent = session.get(FileEntry, parent_id)
+        if parent is None:
+            break
+        parts.append(parent.name)
+        parent_id = parent.parent_id
+    return "/".join(reversed(parts))
+
+
 def overlay_content(session: Session, task_id: int, entry: FileEntry) -> str | None:
     """What this task should see for `entry`, or None to use the snapshot.
 
     Without this, the agent edits a file, reads it back, and sees its own change
     missing -- which looks like a silent failure rather than an error.
     """
-    row = _row(session, task_id, entry.name)
+    row = _row(session, task_id, entry_path(session, entry))
     return None if row is None else row.preview_content
 
 
@@ -1586,7 +1813,8 @@ def stage_edit(
             f"{entry.name!r} is run by the LaTeX toolchain rather than typeset."
         )
 
-    row = _row(session, task_id, entry.name)
+    path = entry_path(session, entry)
+    row = _row(session, task_id, path)
 
     if row is None:
         snapshot = get_latest_file_snapshot(session, entry.id)
@@ -1597,7 +1825,7 @@ def stage_edit(
         row = AgentFileEdit(
             task_id=task_id,
             file_entry_id=entry.id,
-            path=entry.name,
+            path=path,
             op=OP_EDIT,
             edits=to_dicts([replacement]),
             preview_content=preview,
@@ -1633,18 +1861,26 @@ def stage_create(
     """
     settings = settings or get_settings()
 
-    if is_executed_by_toolchain(path):
-        raise OverlayError(
-            f"{path!r} is run by the LaTeX toolchain rather than typeset."
-        )
+    # `path` arrives from the model, so it is validated here rather than at
+    # materialise time: safe_component rejects traversal and separators per
+    # segment, and rejects the toolchain-executed names on any segment.
+    if not path or path.startswith("/") or path.endswith("/"):
+        raise OverlayError(f"{path!r} is not a project-relative file path.")
+    try:
+        for segment in path.split("/"):
+            safe_component(segment)
+    except ProjectFilesError as exc:
+        raise OverlayError(str(exc)) from exc
     _check_size(content, settings)
 
-    existing = session.exec(
-        select(FileEntry).where(
-            FileEntry.project_id == project_id, FileEntry.name == path
-        )
-    ).first()
-    if existing is not None:
+    # Compare against real project-relative paths. `FileEntry.name == path` would
+    # match a basename living in any folder, so a legitimate root-level create got
+    # refused because an unrelated chapters/appendix.tex existed, and a nested
+    # create was never refused at all.
+    project = session.get(Project, project_id)
+    if project is None:
+        raise OverlayError("The project this edit targets no longer exists.")
+    if path in {rel_path for _, rel_path in project_source_paths(session, project)}:
         raise OverlayError(f"{path!r} already exists; edit it instead of creating it.")
 
     if _row(session, task_id, path) is not None:
@@ -1702,7 +1938,7 @@ path are all refused here rather than left to the scope section."
 **Interfaces:**
 - Consumes: everything from Tasks 2–4; `create_file_snapshot`, `content_hash`,
   `get_latest_file_snapshot`, `commit_snapshot` from `src.file_snapshots.service`;
-  `ensure_project_fits` from `src.compiles.service`; `create_file_entry` is **not**
+  `create_file_entry` is **not**
   used — a created file is inserted directly, because `create_file_entry` takes a
   `User` and does its own commit.
 - Produces:
@@ -1745,7 +1981,10 @@ from src.file_snapshots.models import FileSnapshot
 from src.file_snapshots.service import create_file_snapshot, get_latest_file_snapshot
 
 
-LONG = "\n".join(f"paragraph {n}" for n in range(1, 11))
+# Stops at 9 deliberately. With range(1, 11) the string "paragraph 1" is a
+# prefix of "paragraph 10", so it appears twice, `stage_edit` raises Ambiguous
+# during setup, and the tests never reach `accept_task` at all.
+LONG = "\n".join(f"paragraph {n}" for n in range(1, 10))
 
 
 @pytest.fixture()
@@ -2052,6 +2291,17 @@ from src.shared.project_files import project_source_paths
 
 
 def _project_bytes(session: Session, project_id: int) -> int:
+    """The project's current size in UTF-8 bytes.
+
+    Must measure the same quantity the accept loop credits back as
+    `existing_bytes`, or the delta is nonsense and compounds across rows. An
+    uploaded asset has no snapshot, so its bytes come from `size_bytes`; a text
+    entry has snapshots, so it must NOT use `size_bytes` -- that field is
+    client-supplied for any type == "file" and can disagree with reality.
+
+    Deliberately not `project_size_bytes`: that one counts characters, not UTF-8
+    bytes, and the two are not interchangeable for a ceiling.
+    """
     from src.projects.models import Project
 
     project = session.get(Project, project_id)
@@ -2091,6 +2341,40 @@ def _resolve(session: Session, row: AgentFileEdit) -> tuple[str, bool]:
     return applied, applied != row.preview_content
 
 
+def _source_paths(session: Session, project_id: int) -> list[tuple[FileEntry, str]]:
+    from src.projects.models import Project
+
+    project = session.get(Project, project_id)
+    return [] if project is None else project_source_paths(session, project)
+
+
+def _folder_id(
+    session: Session, project_id: int, parent_id: int | None, name: str
+) -> int:
+    """The id of folder `name` under `parent_id`, created if it is missing.
+
+    An overlay row stores a project-relative path, but a FileEntry stores one
+    name plus a parent. Flattening "chapters/new.tex" into the name would leave
+    a separator in it, and `project_source_paths` refuses a name like that for
+    the whole project -- so every later compile breaks, not just this file.
+    """
+    folder = session.exec(
+        select(FileEntry).where(
+            FileEntry.project_id == project_id,
+            FileEntry.parent_id == parent_id,
+            FileEntry.name == name,
+            FileEntry.type == "folder",
+        )
+    ).first()
+    if folder is None:
+        folder = FileEntry(
+            project_id=project_id, parent_id=parent_id, name=name, type="folder"
+        )
+        session.add(folder)
+        session.flush()
+    return folder.id
+
+
 def accept_task(
     session: Session,
     task: AgentTask,
@@ -2126,13 +2410,26 @@ def accept_task(
                                        reason=str(exc)))
             continue
 
-        # Charge the delta, so accepting several rows cannot creep past the
-        # ceiling one row at a time.
-        entry = (
-            session.get(FileEntry, row.file_entry_id)
-            if row.file_entry_id is not None
-            else None
-        )
+        # Re-check a create against the project. `stage_create` refused a path
+        # that already existed, but the human can add that file while the run
+        # waits for review, and there is no unique constraint on
+        # (project_id, parent_id, name) -- two entries sharing one path make the
+        # materialiser write whichever it reaches last, so the human's file loses.
+        if row.op == OP_CREATE and row.path in {
+            rel_path for _, rel_path in _source_paths(session, task.project_id)
+        }:
+            row.status = EDIT_CONFLICTED
+            session.add(row)
+            results.append(AppliedFile(
+                path=row.path, status=EDIT_CONFLICTED,
+                reason=f"{row.path!r} now exists; it was created while you reviewed.",
+            ))
+            continue
+
+        # Branch on `op`, not on a null file_entry_id: an edit row whose target
+        # was deleted mid-run has already conflicted in `_resolve`, and must
+        # never fall through to the create path and be resurrected as a new file.
+        entry = None if row.op == OP_CREATE else session.get(FileEntry, row.file_entry_id)
         existing_bytes = 0
         if entry is not None:
             snapshot = get_latest_file_snapshot(session, entry.id)
@@ -2153,9 +2450,14 @@ def accept_task(
             continue
 
         if entry is None:
+            *folders, name = row.path.split("/")
+            parent_id = None
+            for folder in folders:
+                parent_id = _folder_id(session, task.project_id, parent_id, folder)
             entry = FileEntry(
-                project_id=task.project_id, name=row.path, type="file",
-                mime_type="text/x-tex" if row.path.endswith(".tex") else "text/plain",
+                project_id=task.project_id, parent_id=parent_id, name=name,
+                type="file",
+                mime_type="text/x-tex" if name.endswith(".tex") else "text/plain",
             )
             session.add(entry)
             session.flush()
@@ -2174,7 +2476,10 @@ def accept_task(
             differs_from_preview=differs,
         ))
 
-    session.commit()
+    # Not session.commit(): two savers can plan the same version number, and
+    # the unique index on (file_id, version) is what stops the second landing.
+    # This turns that rejection into a 409 the client can act on.
+    commit_snapshot(session)
     return results
 ```
 
@@ -2345,11 +2650,41 @@ Expected: FAIL — `ImportError: cannot import name 'reject_task'`.
 - [ ] **Step 3: Write reject and undo**
 
 Append to `backend/src/agent/apply.py`, and add `EDIT_REJECTED` and
-`TASK_REJECTED`, `TASK_COMPLETED` to the imports from `src.agent.models`:
+`TASK_REJECTED`, `TASK_COMPLETED` to the imports from `src.agent.models`.
+
+**`task.status` is this task's responsibility, and the imports above are what
+settles it.** `accept_task` deliberately leaves it alone, but `awaiting_review`
+is in `TASK_ACTIVE_STATUSES` and `agent_tasks` carries a partial unique index
+allowing a project only ONE active task -- so a run left in review holds the
+slot and the user can never submit another. Every terminal path has to call
+`_settle`, and a path that only imports the constants without using them leaves
+the project permanently wedged.
 
 ```python
 class UndoError(Exception):
     """An accepted run cannot be undone safely."""
+
+
+def _settle(session: Session, task: AgentTask, status: str) -> None:
+    """End the run once no row is still waiting on a decision.
+
+    A row still pending means the review genuinely is not over -- accepting one
+    file of three is not the end of the run -- so only an empty pending set
+    settles it. Accepting every row settles the task even when all of them
+    conflicted: nothing is left to decide, and the slot has to be released.
+    """
+    pending = session.exec(
+        select(AgentFileEdit.id).where(
+            AgentFileEdit.task_id == task.id,
+            AgentFileEdit.status == EDIT_PENDING,
+        )
+    ).first()
+    if pending is not None:
+        return
+
+    task.status = status
+    task.finished_at = utc_now()
+    session.add(task)
 
 
 def reject_task(
@@ -2446,7 +2781,10 @@ def undo_task(session: Session, task: AgentTask) -> list[AppliedFile]:
         results.append(AppliedFile(path=row.path, status="undone",
                                    snapshot_id=snapshot.id))
 
-    session.commit()
+    # Not session.commit(): two savers can plan the same version number, and
+    # the unique index on (file_id, version) is what stops the second landing.
+    # This turns that rejection into a 409 the client can act on.
+    commit_snapshot(session)
     return results
 ```
 

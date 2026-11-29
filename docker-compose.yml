@@ -15,7 +15,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-    restart: unless-stopped
+    restart: "no"          # dev: never autostart on boot; bring up explicitly
     networks:
       - lumen-net
 
@@ -42,7 +42,7 @@ services:
       - s3-data:/data
     ports:
       - "9100:80"
-    restart: unless-stopped
+    restart: "no"          # dev: never autostart on boot; bring up explicitly
     networks:
       - lumen-net
 
@@ -86,7 +86,11 @@ services:
       # Ignored by s3proxy, but boto3 refuses to sign a request without them.
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-local}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-local-secret}
-    command: python -m uvicorn src.main:app --host 0.0.0.0 --port ${BACKEND_PORT:-9000} --reload
+    # --reload-dir src is load-bearing: watchfiles isn't installed, so uvicorn
+    # falls back to StatReload, which os.stat()s the whole tree in a loop. The
+    # bind mount brings .venv (11k files) and .compile (372M) along with it,
+    # which pinned a core at ~50% indefinitely. Watch only what we edit.
+    command: python -m uvicorn src.main:app --host 0.0.0.0 --port ${BACKEND_PORT:-9000} --reload --reload-dir src
     volumes:
       - ./backend:/app
     ports:
@@ -96,7 +100,7 @@ services:
         condition: service_healthy
       s3-init:
         condition: service_completed_successfully
-    restart: unless-stopped
+    restart: "no"          # dev: never autostart on boot; bring up explicitly
     networks:
       - lumen-net
 
@@ -110,7 +114,7 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    restart: unless-stopped
+    restart: "no"          # dev: never autostart on boot; bring up explicitly
     networks:
       - lumen-net
 

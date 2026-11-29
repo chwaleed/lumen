@@ -12,3 +12,11 @@ backend/.m2check.db
 /FYP PDFs /
 
 .dev-logs/
+
+# Scanned assignment pages and the regenerated versions -- large binaries,
+# and the source PDF is not ours to track.
+/handwritten/originals/
+/handwritten/generated/
+
+# Subagent-driven-development scratch: ledger, briefs, review packages.
+.superpowers/
