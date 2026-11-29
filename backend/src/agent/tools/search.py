@@ -22,8 +22,8 @@ from src.agent.models import AgentTask
 from src.agent.overlay import overlay_creates
 from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
 from src.agent.tools.files import _list_files, file_content, resolve_entry
-from src.agent.tools.outline import SECTION_LEVELS, Heading, parse_outline
-from src.core.config import Settings, get_settings
+from src.agent.tools.outline import HEADING, Heading, parse_outline
+from src.core.config import Settings
 
 # Long enough to orient, short enough that a minified bibliography line is not
 # most of a context window. The hit is a pointer; read_file is for reading.
@@ -34,10 +34,6 @@ LINE_CAP = 200
 # their own work out loud. An \index entry ranks with it, because an index is an
 # author-curated topic map already sitting in the source.
 WHERE_RANK = {"heading": 0, "label": 1, "index": 1, "first_para": 2, "body": 3}
-
-# Built from the same SECTION_LEVELS the outline parses, so "what is a heading"
-# cannot mean one thing in the outline and another in a search hit.
-_HEADING_ANY = re.compile(r"\\(" + "|".join(SECTION_LEVELS) + r")\*?\s*\{")
 
 # How far below a heading prose still counts as the section's opening paragraph.
 # Three lines, because a heading is conventionally followed by its \label and
@@ -61,7 +57,10 @@ class SearchResult:
 
 def classify_line(line: str, is_first_para: bool) -> str:
     """Which `WHERE_RANK` bucket this line is. Pure, and total: always a key."""
-    if _HEADING_ANY.search(line):
+    # The outline's own compiled regex, not a second copy of it: the two used
+    # to be built from the same SECTION_LEVELS, which shares the levels and not
+    # the pattern.
+    if HEADING.search(line):
         return "heading"
     if "\\label" in line:
         return "label"
@@ -101,9 +100,8 @@ def _search(
     max_results: int | None = None,
     *,
     iteration: int = 0,
-    settings: Settings | None = None,
+    settings: Settings,
 ) -> SearchResult:
-    settings = settings or get_settings()
     cap = max_results or settings.agent_search_max_results
 
     try:

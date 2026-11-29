@@ -24,7 +24,7 @@ from src.agent.replacements import (
 )
 from src.agent.tools.base import ToolContext, ToolError, record_step
 from src.agent.tools.files import file_content, resolve_entry, staged_create_content
-from src.core.config import Settings, get_settings
+from src.core.config import Settings
 
 
 @dataclass(frozen=True)
@@ -52,7 +52,7 @@ def _edit_file(
     replace_all: bool = False,
     *,
     iteration: int = 0,
-    settings: Settings | None = None,
+    settings: Settings,
 ) -> EditResult:
     """Stage one replacement. Refuses zero or several matches.
 
@@ -79,13 +79,12 @@ def _edit_file(
     occurrences = count_overlapping(current, old_string)
 
     replacement = Replacement(old_string, new_string, replace_all=replace_all)
-    resolved = settings or get_settings()
     try:
         if entry is None:
             row = stage_edit_on_create(session, task.id, path, replacement,
-                                       settings=resolved)
+                                       settings=settings)
         else:
-            row = stage_edit(session, task.id, entry, replacement, settings=resolved)
+            row = stage_edit(session, task.id, entry, replacement, settings=settings)
     except NoMatch as exc:
         # Name the string: the model's next move is to widen its context, and it
         # cannot do that without knowing what failed to match.
@@ -133,7 +132,7 @@ def _write_file(
     content: str,
     *,
     iteration: int = 0,
-    settings: Settings | None = None,
+    settings: Settings,
 ) -> EditResult:
     """Stage a new file. Refuses a path that already exists.
 
@@ -149,7 +148,7 @@ def _write_file(
     """
     try:
         row = stage_create(session, task.id, task.project_id, path, content,
-                           settings=settings or get_settings())
+                           settings=settings)
     except OverlayError as exc:
         message = str(exc)
         if "already exists" in message:

@@ -80,6 +80,27 @@ class TestRanking:
         assert classify_line("prose", True) == "first_para"
         assert classify_line("prose", False) == "body"
 
+    @pytest.mark.parametrize("line", [
+        r"\section{X}", r"\chapter*{X}", r"\subsection {X}", r"\part{X}",
+        r"\subsubsection{X}", r"prose then \section{X}",
+    ])
+    def test_a_heading_is_the_same_thing_to_both_tools(self, line: str) -> None:
+        """The test that was missing when `classify_line` and `parse_outline`
+        compiled the same pattern twice. Catches a divergence in either copy:
+        sharing SECTION_LEVELS shares the levels, not the `\\*?\\s*\\{` around
+        them, so changing one left a search hit classified `body` while the
+        outline listed the same line as a section -- and the hit then sorted
+        below prose about it, which is the opposite of the ranking's point."""
+        assert classify_line(line, False) == "heading"
+        assert len(parse_outline(line)) == 1
+
+    @pytest.mark.parametrize("line", [r"\sectionmark{X}", r"\sectioning", "prose"])
+    def test_and_a_non_heading_is_a_non_heading_to_both(self, line: str) -> None:
+        # `\sectionmark` is fancyhdr's running head, not a heading. The brace
+        # must follow the command name, and both tools have to agree it does not.
+        assert classify_line(line, False) == "body"
+        assert parse_outline(line) == []
+
 
 class TestSectionRange:
     def test_a_section_ends_at_the_next_same_level_heading(self) -> None:

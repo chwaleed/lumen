@@ -15,6 +15,7 @@ the reason its docstring gives; a *fixture* is a contract and is imported.
 """
 from __future__ import annotations
 
+import ast
 import re
 import shutil
 import subprocess
@@ -324,22 +325,67 @@ def test_the_write_loop_closes(ctx, settle_next_job) -> None:
 # B18: nothing in the agent package can reach a model or the network.
 # --------------------------------------------------------------------------
 
-def test_b18_the_agent_package_names_no_model_and_no_http_client() -> None:
-    """The grep from B18, as a test, because an invariant nobody runs decays.
+# Every way out of this process, by the top-level module that provides it.
+# `urllib` covers urllib.request, `http` covers http.client, and `importlib` is
+# in here because `import_module("httpx")` is the one bypass a module-name check
+# cannot otherwise see. Nothing under src/agent/ has a use for any of them.
+_NO_MODEL = ("anthropic", "openai", "cohere", "mistralai", "google", "transformers",
+             "tiktoken", "langchain", "litellm")
+_NO_NETWORK = ("httpx", "httpx2", "requests", "aiohttp", "urllib", "urllib3",
+               "http", "socket", "ssl", "ftplib", "smtplib", "telnetlib",
+               "websockets", "websocket", "xmlrpc", "boto3", "botocore",
+               "paramiko", "importlib")
+FORBIDDEN_IMPORTS = frozenset(_NO_MODEL + _NO_NETWORK)
 
-    Catches the obvious regression: a tenth tool that fetches something with
-    `httpx`, or a summarise step that imports `anthropic` into the tool layer
-    where the suite has no key and no network.
+
+def _imported_roots(source: str) -> set[str]:
+    """The top-level module of every import in `source`."""
+    roots: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".")[0] for alias in node.names)
+        # `level == 0` because a relative import cannot leave the package.
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            roots.add(node.module.split(".")[0])
+    return roots
+
+
+def test_b18_the_agent_package_names_no_model_and_no_http_client() -> None:
+    """B18 as a test, because an invariant nobody runs decays.
+
+    Matched on the IMPORT SURFACE rather than on text, and that is the fix for
+    a test that could not fail as named. It used to grep three literals,
+    `anthropic|httpx|requests`, so a tool reaching the network through
+    `urllib.request`, `http.client`, `aiohttp`, `socket` or a model through
+    `openai` passed clean -- while the word "requests" in a comment failed it.
+    An import is how a module gets into this package, so parsing the imports is
+    both wider and free of false positives.
     """
     root = Path(__file__).resolve().parents[3] / "src" / "agent"
-    forbidden = re.compile(r"anthropic|httpx|requests")
-    offenders = [
-        f"{path.relative_to(root)}:{number}"
-        for path in sorted(root.rglob("*.py"))
-        for number, line in enumerate(path.read_text().splitlines(), start=1)
-        if forbidden.search(line)
-    ]
+    offenders = sorted(
+        f"{path.relative_to(root)}: {name}"
+        for path in root.rglob("*.py")
+        for name in _imported_roots(path.read_text()) & FORBIDDEN_IMPORTS
+    )
     assert offenders == []
+
+
+def test_b18s_own_pattern_catches_what_it_claims_to() -> None:
+    """The test above asserts an empty list, so it is green when it is looking
+    at nothing at all -- a wrong `root`, a typo in the glob, a parser returning
+    the empty set. This drives the same two functions over source that MUST be
+    rejected, which is what makes the empty list above mean something."""
+    assert _imported_roots("import urllib.request\n") == {"urllib"}
+    assert _imported_roots("from http.client import HTTPSConnection\n") == {"http"}
+    assert _imported_roots("import anthropic as a, json\n") == {"anthropic", "json"}
+    # A relative import stays inside the package and must not be reported.
+    assert _imported_roots("from .overlay import stage_edit\n") == set()
+    # And the old pattern's false positive is now impossible.
+    assert _imported_roots("# requests are not made here\nimport json\n") == {"json"}
+
+    for bad in ("import httpx", "import socket", "from openai import OpenAI",
+                "import importlib", "from urllib.request import urlopen"):
+        assert _imported_roots(bad) & FORBIDDEN_IMPORTS, bad
 
 
 # --------------------------------------------------------------------------

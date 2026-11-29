@@ -8,7 +8,7 @@ from sqlmodel import Session
 from src.agent.models import AgentTask
 from src.agent.overlay import entry_path, overlay_content, overlay_creates
 from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
-from src.core.config import Settings, get_settings
+from src.core.config import Settings
 from src.file_entries.models import FileEntry
 from src.file_entries.service import list_project_files
 from src.file_snapshots.service import content_hash, get_latest_file_snapshot
@@ -165,7 +165,7 @@ def _read_file(
     limit: int | None = None,
     *,
     iteration: int = 0,
-    settings: Settings | None = None,
+    settings: Settings,
 ) -> FileRead:
     """Read `path` as this task sees it. `offset`/`limit` are 1-based lines.
 
@@ -176,8 +176,13 @@ def _read_file(
     A whole-file read over the ceiling is refused rather than truncated: a
     silent truncation makes the agent reason about a document whose end it
     cannot see, and a thesis chapter is exactly that file.
+
+    `settings` is required and there is no `get_settings()` fallback. The
+    wrapper always passes one, so a fallback was unreachable through the tool --
+    but live for Phase 3 or a test calling this half directly, and a tool
+    reaching for configuration behind its caller's back is the one thing
+    carrying `settings` on the context exists to prevent.
     """
-    settings = settings or get_settings()
     staged_create = staged_create_content(session, task, path)
     if staged_create is not None:
         # Version 0, which is what `file_content` already means by it: no

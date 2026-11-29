@@ -25,7 +25,13 @@ SECTION_LEVELS = ("part", "chapter", "section", "subsection", "subsubsection")
 # nests braces and a greedy or lazy regex gets one of the two cases wrong. The
 # brace must follow the command name (bar whitespace and the star), so
 # \sectionmark -- fancyhdr's running head, not a heading -- does not match.
-_HEADING = re.compile(r"\\(" + "|".join(SECTION_LEVELS) + r")\*?\s*\{")
+#
+# Public because `search.classify_line` needs this exact object. It used to
+# compile its own copy from SECTION_LEVELS, which looked safe and was not:
+# sharing the LEVELS does not share the PATTERN, so changing `\*?\s*\{` here
+# left a search hit and an outline entry disagreeing about what a heading is,
+# with no test spanning both.
+HEADING = re.compile(r"\\(" + "|".join(SECTION_LEVELS) + r")\*?\s*\{")
 _LABEL = re.compile(r"\\label\s*\{([^}]*)\}")
 
 # How far below a heading a \label may sit and still belong to it. Two lines,
@@ -107,7 +113,7 @@ def parse_outline(text: str) -> list[Heading]:
     found: list[Heading] = []
 
     for number, line in enumerate(clean, start=1):
-        for match in _HEADING.finditer(line):
+        for match in HEADING.finditer(line):
             title, after = _balanced(line, match.end() - 1)
             label = _label_for(clean, number, line[after:])
             found.append(Heading(line=number, level=SECTION_LEVELS.index(match.group(1)),
@@ -127,7 +133,7 @@ def _label_for(clean: list[str], number: int, rest_of_line: str) -> str | None:
     if same_line is not None:
         return same_line.group(1)
     for lookahead in clean[number:number + _LABEL_LOOKAHEAD]:
-        if _HEADING.search(lookahead):
+        if HEADING.search(lookahead):
             return None
         nearby = _LABEL.search(lookahead)
         if nearby is not None:
