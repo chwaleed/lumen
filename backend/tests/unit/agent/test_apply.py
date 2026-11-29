@@ -505,6 +505,70 @@ class TestUndo:
             after_ids = {r.id for r in s.exec(select(FileSnapshot)).all()}
             assert before_ids <= after_ids
 
+    def test_undo_skips_a_file_the_human_deleted_and_restores_the_rest(self, fx) -> None:
+        """`file_entry_id` is ON DELETE SET NULL, and `file_snapshots.file_id`
+        is NOT NULL.
+
+        Restoring a row whose target is gone raised IntegrityError from the
+        in-loop flush -- a 500 instead of the intended 409, a session left
+        mid-flush for a caller that does not know to roll back, and every other
+        row's restoration in the run lost with it. Retrying failed identically,
+        so undo was permanently dead for that task.
+        """
+        from src.agent.apply import undo_available, undo_task
+
+        _, engine, project_id, entry_id, task_id = fx
+        with Session(engine) as s:
+            other = FileEntry(project_id=project_id, name="ch2.tex", type="file")
+            s.add(other); s.commit(); s.refresh(other)
+            create_file_snapshot(s, other.id, "chapter two")
+            s.commit()
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            stage_edit(s, task_id, other, Replacement("two", "TWO"))
+            s.commit()
+            other_id = other.id
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+
+            s.delete(s.get(FileEntry, entry_id)); s.commit()
+            assert undo_available(s, task) is False
+
+            results = undo_task(s, task)
+
+            assert [r.path for r in results] == ["ch2.tex"]
+            assert get_latest_file_snapshot(s, other_id).content == "chapter two"
+
+    def test_a_second_undo_of_a_create_is_a_no_op(self, fx) -> None:
+        # The first undo deletes the entry, which nulls both ids on the row, so
+        # the staleness check has nothing left to compare and waves it through.
+        # Reporting "undone" a second time having done nothing is a false
+        # success; the row's own status is what settles it.
+        from src.agent.apply import undo_available, undo_task
+
+        _, engine, project_id, _, task_id = fx
+        with Session(engine) as s:
+            stage_create(s, task_id, project_id, "appendix.tex", "New appendix.")
+            s.commit()
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+
+            assert len(undo_task(s, task)) == 1
+
+            assert undo_available(s, task) is False
+            assert undo_task(s, task) == []
+
+    def test_undo_is_unavailable_with_nothing_applied(self, fx) -> None:
+        # Vacuously true over an empty row set showed a live Undo button on a
+        # run that had just been rejected.
+        from src.agent.apply import undo_available
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+
+            assert undo_available(s, task) is False
+
     def test_undo_ignores_a_row_that_was_never_applied(self, fx) -> None:
         # Pending and applied are different states. Undoing a pending row would
         # write a restoring snapshot for a change the project never saw.

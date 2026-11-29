@@ -297,9 +297,18 @@ def undo_available(session: Session, task: AgentTask) -> bool:
     Advisory only -- `undo_task` re-checks. This exists so the UI can hide a
     button that would fail.
     """
-    for row in _applied_rows(session, task):
+    rows = _applied_rows(session, task)
+    # Not vacuously true: a run with nothing applied -- never accepted, or
+    # already undone -- has nothing to undo, and a live Undo button on it
+    # promises a restoration that will not happen.
+    if not rows:
+        return False
+
+    for row in rows:
+        # ON DELETE SET NULL cleared this when the human deleted the file, so
+        # the content is unrecoverable and `undo_task` will skip the row.
         if row.file_entry_id is None:
-            continue
+            return False
         latest = get_latest_file_snapshot(session, row.file_entry_id)
         if latest is None or latest.id != row.applied_snapshot_id:
             return False
@@ -330,20 +339,44 @@ def undo_task(session: Session, task: AgentTask) -> list[AppliedFile]:
 
     results: list[AppliedFile] = []
     for row in rows:
+        # Nothing to restore, in either branch: the human deleted the file
+        # after accept and ON DELETE SET NULL cleared the ids. Skipping is not
+        # cosmetic -- `file_snapshots.file_id` is NOT NULL, so restoring a null
+        # one raised IntegrityError from the flush below, which is a 500 rather
+        # than the intended 409, leaves the caller holding a session it does
+        # not know to roll back, and takes every other row's restoration in
+        # this run down with it.
+        if row.file_entry_id is None:
+            continue
+
         if row.op == OP_CREATE:
-            # Guarded, not `session.get(FileEntry, row.file_entry_id)`: the
-            # column is ON DELETE SET NULL, so a file the human deleted after
-            # accept leaves a null here, and a null primary key makes
-            # `session.get` warn and query for nothing.
-            entry = (
-                session.get(FileEntry, row.file_entry_id)
-                if row.file_entry_id
-                else None
-            )
+            entry = session.get(FileEntry, row.file_entry_id)
             if entry is not None:
                 session.delete(entry)
             results.append(AppliedFile(path=row.path, status="undone"))
+            row.status = EDIT_REJECTED
+            session.add(row)
             continue
+
+        # `with_for_update`, and a re-read rather than reusing the check loop's:
+        # the check and the write are separate statements, so under READ
+        # COMMITTED a human's save can commit between them, and
+        # `create_file_snapshot` recomputes `version` from a fresh read -- so it
+        # plans N+2, the unique (file_id, version) index never fires, and their
+        # text survives only in history while the editor shows reverted
+        # content. Comparing here closes that window. SQLAlchemy omits FOR
+        # UPDATE on SQLite, where a write transaction is exclusive anyway.
+        latest = session.exec(
+            select(FileSnapshot)
+            .where(FileSnapshot.file_id == row.file_entry_id)
+            .order_by(FileSnapshot.version.desc(), FileSnapshot.id.desc())
+            .with_for_update()
+        ).first()
+        if latest is None or latest.id != row.applied_snapshot_id:
+            raise UndoError(
+                f"{row.path!r} has changed since this run was accepted. "
+                "Undoing now would discard that work; use version history instead."
+            )
 
         previous = session.exec(
             select(FileSnapshot)
@@ -358,6 +391,14 @@ def undo_task(session: Session, task: AgentTask) -> list[AppliedFile]:
         session.flush()
         results.append(AppliedFile(path=row.path, status="undone",
                                    snapshot_id=snapshot.id))
+
+        # Rejected, not left applied: the row is the record of what is in the
+        # project, and an undone row is not. It also makes a second undo a
+        # clean no-op instead of a second "undone" for work already reverted --
+        # which the staleness check cannot catch on a create row, whose ids are
+        # both null once its entry is gone.
+        row.status = EDIT_REJECTED
+        session.add(row)
 
     # Rejected, not completed: nothing this run wrote is in the project any
     # more, and a later reader of the history should not be told otherwise.
