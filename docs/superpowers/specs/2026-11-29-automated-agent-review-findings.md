@@ -70,12 +70,33 @@ Two errors in the rewrite, caught in the audit and fixed:
 sections being rewritten: C2, C3, C4, C5, C7, C9, C10 (the full-dedup-set half),
 C11, C12, C15, C16, C17, C20, D1, D2, D3, D4.
 
-**Group C/D remaining — 8 items:** C1 (per-user spend and concurrency cap),
-C6 (`awaiting_review` TTL), C8 (agent compile concurrency class), C10b
-(A/B-alternation detector, result-aware comparison, batch-phase exemption,
-stall-then-replan), C13 (enforce the tree-op and S3 exclusion rather than
-stating it), C14 (transcript retention), C18 (`read_file` offset/limit),
-C19 (`search` tool).
+**Group C: done.** The remaining eight applied to the design spec. Decisions
+worth recording, because several were open questions rather than mechanical
+edits:
+
+| | Decision |
+|---|---|
+| C1 | Concurrency enforced **at claim** (queued, not rejected — the existing compile pattern); spend enforced **at submit** with a rolling 24h cap. Critically, each run's snapshotted `max_tokens` is **clamped to the remaining budget**, priced at the output rate. Without the clamp a $5 cap admits an $18 run and is not a cap. |
+| C6 | Keep the lock, add a TTL, **auto-reject** on expiry. Asymmetric on purpose: rejecting discards an overlay and changes nothing, while auto-accepting unreviewed edits is the behaviour nobody asked for. |
+| C8 | Agent compiles get their own slot — 2 interactive + 1 agent per user. A deliberate capacity increase from 2 to 3; the alternative is an agent that starves the Compile button while it runs. A queue timeout becomes a retryable tool error, not a run failure. |
+| C10b | All four signals keyed on `(tool, args, **result**)`, not arguments alone. Exemption is **strictly decreasing error count** — measurable, rather than the hand-maintained "exempt batch operations" lists other harnesses carry. First stall **re-plans**; only the second halts. |
+| C13 | Enforced in a refusal table, including `write_file` over an existing path. Delete/move/rename are enforced *by absence of a tool*. |
+| C14 | Payload **redaction**, not row deletion: bodies nulled, row kept with tokens, cost and timing. The audit and cost trail survive; the bulk does not. |
+| C18 | Over-ceiling reads are **refused, not truncated** — a silent truncation makes the agent reason about a document whose end it cannot see. Recorded hash is of the whole file even for a partial read. |
+| C19 | `search` added as a seventh tool. The cheapest token win on the list. |
+
+C6, C14 and the checkpoint pruning collapsed into one sweeper (§7.1), since all
+three exist for the same reason: nothing in this design cleans up after itself.
+
+One contradiction introduced and fixed during the pass: a $5 daily cap beside an
+$18 per-run ceiling, which made the cap meaningless on the first run of the day.
+The clamp in §6.1 is the fix, and it falls out of the ceilings already being
+snapshotted per task. A dimensionally sloppy formula in that same paragraph was
+also replaced with one that states the units.
+
+**Nothing from the review is now outstanding.** Group A shipped as code, Groups
+B, C and D are in the design spec, and §16 of the spec lists what is
+deliberately out of v1 with the reason for each.
 
 ---
 

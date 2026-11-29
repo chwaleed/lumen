@@ -13,14 +13,15 @@ isolated, fully logged, bounded, and reversible.
 In scope for v1:
 
 - A new `src/agent/` package in the backend and a second worker process.
-- Six tools: `list_files`, `read_file`, `edit_file`, `write_file`, `compile`,
-  `read_log`.
+- Seven tools: `list_files`, `search`, `read_file`, `edit_file`, `write_file`,
+  `compile`, `read_log`.
 - Two modes: auto-approval (apply at the end without asking) and manual
   review (hold the edits, user accepts or rejects).
 - Accept per file or all at once.
 - Append-only per-node transcript, which is the system of record.
 - Undo for an accepted run.
-- Cost and token telemetry per step.
+- Cost and token telemetry per step, and a per-user spend ceiling on top of the
+  per-run ones.
 
 Out of scope for v1, deliberately:
 
@@ -98,6 +99,7 @@ totals.
 | `max_compiles` | int | snapshotted at submit |
 | `max_tokens` | int | snapshotted at submit |
 | `deadline_at` | timestamptz | submit time + wall-clock ceiling |
+| `review_expires_at` | timestamptz null | set when entering `awaiting_review`; see §7.1 |
 | `iterations_used` | int default 0 | |
 | `compiles_used` | int default 0 | |
 | `input_tokens` | int default 0 | uncached input only |
@@ -152,6 +154,7 @@ what a run did; LangSmith is a development convenience on top of it.
 | `iteration` | int | which loop pass |
 | `tool_name` | varchar(64) null | set on `act` |
 | `tool_args_sha256` | char(64) null | with `iteration`, the idempotency key |
+| `result_sha256` | char(64) null | so no-progress detection can compare results, not just arguments (§8) |
 | `tool_input` | jsonb null | redacted of file bodies over a size cap |
 | `tool_output` | jsonb null | same |
 | `message` | text null | model text for this step |
@@ -237,16 +240,33 @@ factory. A tool never receives a long-lived session; it opens and closes its
 own, because the compile tool blocks for minutes and must not hold a pooled
 connection while it does.
 
-The six v1 tools:
+The seven v1 tools:
 
 - **`list_files`** — the project's file tree. Reads `list_project_files`. Paths
   and sizes only, no content.
-- **`read_file(path)`** — the content the agent should see, which is the
-  overlay's `preview_content` if a row exists for this task, otherwise the
-  latest snapshot. Without the overlay read-through, the agent would edit a
-  file, read it back, and see its own change missing. Records
-  `(path, version, content_sha256)` in the step's `tool_output` — that is the
-  read set of §3.2.
+- **`search(pattern, path_glob=None, max_results=50)`** — regex across the
+  project, reading through the overlay the same way `read_file` does. Returns
+  `(path, line_number, line)` with each line truncated.
+
+  Without it, "where is this macro defined" costs twenty `read_file` calls and
+  the entire preamble in context. Anthropic's own harness ships `glob` and
+  `grep` as separate unprivileged tools for exactly this reason, and it is the
+  cheapest token win available here.
+- **`read_file(path, offset=None, limit=None)`** — the content the agent should
+  see, which is the overlay's `preview_content` if a row exists for this task,
+  otherwise the latest snapshot. Without the overlay read-through, the agent
+  would edit a file, read it back, and see its own change missing.
+
+  Paged, with a byte ceiling per call. A whole-file read over the ceiling is
+  **refused** with a message naming the ceiling and the file's length, rather
+  than truncated silently — a silent truncation makes the agent reason about a
+  document it cannot see the end of. A thesis chapter is precisely the file
+  where this matters.
+
+  Records `(path, version, content_sha256)` in the step's `tool_output` — that
+  is the read set of §3.2. The hash is of the **whole file at that version**
+  even when the read was partial, so drift detection in §9 does not care how
+  the agent chose to page.
 - **`edit_file(path, old_string, new_string, replace_all=False)`** — the primary
   write. Appends the replacement to the overlay row's `edits` and recomputes
   `preview_content`. **Refuses when `old_string` matches zero times or more than
@@ -259,15 +279,39 @@ The six v1 tools:
   content rather than on a version number. Claude Code's edit primitive works
   this way for the same three reasons.
 - **`write_file(path, content)`** — new files and genuine whole-document
-  rewrites only. Refuses a path outside the project, a path that normalises
-  outside the project root, a name the toolchain executes
-  (`is_executed_by_toolchain`, added for the compile path), and content over a
-  size cap.
+  rewrites only.
+
+Both write tools refuse, and these are enforced in the tool rather than left to
+the scope section:
+
+| Refused | Because |
+|---|---|
+| A path outside the project, or one that normalises outside its root | Trust boundary; the same rule `safe_component` applies at materialise time |
+| A name `is_executed_by_toolchain` returns true for | `latexmkrc`, `.latexmkrc`, `texmf.cnf` are run by the toolchain, not typeset. Added to `shared/project_files.py` for the compile path; the agent inherits it |
+| A file entry with `file_url` set | S3-backed asset. It has no snapshot, so no base to record and nothing for the resolver to override (§4.1). The agent edits text, not binaries |
+| Content over `AGENT_MAX_FILE_BYTES` | |
+| `write_file` to a path that already exists | That is an `edit_file`. Refusing it stops a whole-document overwrite masquerading as a create, which is the one shape that loses a human's work without appearing in a diff |
+| Any delete, move, or rename | No such tool exists. The exclusion is enforced by absence, not by a check |
 - **`compile()`** — inserts a `compile_jobs` row carrying `agent_task_id`, waits
   for it to settle, returns status, error count, and duration. Counts against
   `compiles`, not `iterations`. Refreshes the task lease while it waits (§7).
   Passes `--halt-on-error`, which `compile.sh` already supports for exactly this
   caller.
+
+  **Agent compiles get their own concurrency slot.** `claim_next_job` applies
+  `compile_max_concurrent_per_user = 2` today; if agent compiles shared that
+  pool, a running agent would starve the user's own Compile button — the one
+  thing they are most likely to press while watching the agent work. So the
+  claim query partitions on whether `agent_task_id` is set: 2 interactive plus
+  `AGENT_MAX_CONCURRENT_COMPILES_PER_USER` (default 1) agent compiles per user.
+  That is a deliberate capacity increase from 2 to 3, and the alternative is a
+  feature that makes the editor feel broken while it runs.
+
+  **A queue timeout is a tool error, not a run failure.** With its own slot an
+  agent compile should rarely wait, but `compile_queue_timeout_seconds` is 120s
+  and a stopped compile worker would otherwise kill the whole run. The tool
+  returns the timeout as a retryable error the model can see and react to; only
+  the ceilings end a run.
 - **`read_log(limit)`** — the parsed diagnostics from the **last compile of this
   task**, through the existing `parse_log`. Scoped by `agent_task_id`, or the
   agent reads a human's compile. Ranked and deduplicated, top `limit` only.
@@ -406,6 +450,60 @@ Four mechanisms, none of them "the code is careful":
 4. **`FOR UPDATE SKIP LOCKED` on claim**, exactly as `claim_next_job` does, so
    running two agent workers is safe and neither double-claims.
 
+### 6.1 Fair use, and the ceiling that actually bounds spend
+
+Every ceiling in §3.1 is **per run**, and the lock in §6 is **per project**. A
+user with ten projects therefore has ten concurrent runs and ten times the
+budget, which means the per-run ceilings bound nothing in aggregate. At the
+default of 2M tokens one run is roughly $18 on `claude-opus-5`.
+
+This is the cheapest attack on the system and it needs no authentication
+bypass: upload a project that always fails to compile with a large log, point
+the agent at it, and walk away. Cost grows roughly **quadratically in step
+count**, because every pass resends the accumulated context. Two ceilings, at
+different places, for different reasons:
+
+**Concurrency, enforced at claim.** `AGENT_MAX_CONCURRENT_PER_USER` (default 1),
+applied in the claim query the way `claim_next_job` already applies its
+per-user limit: candidates read, filtered in Python, then the chosen row locked.
+Tasks over the limit stay `queued` rather than being rejected, which is both
+better UX and the existing pattern.
+
+**Spend, enforced at submit.** `AGENT_USER_COST_CAP_MICRODOLLARS` over a rolling
+24 hours, summed from `agent_tasks.cost_microdollars` for that user. Checked in
+the request path before the task row is created, and returning 429 — a quota, not
+a validation error. At submit rather than at claim because a task rejected by
+budget should say so immediately; one left queued until a budget frees up is a
+task that looks broken.
+
+**The run's own ceiling is clamped to what is left of the budget**, and that is
+what makes the cap real rather than advisory. Admitting a run whose per-run
+ceiling exceeds the remaining budget would let a single run overshoot a $5 cap
+to $18, which is not a cap. §3.1 already snapshots ceilings onto the task row
+at submit, so this costs nothing extra:
+
+At $25 per million output tokens, one output token costs 25 microdollars, so:
+
+```python
+spent      = sum of cost_microdollars for this user over the window
+remaining  = max(0, AGENT_USER_COST_CAP_MICRODOLLARS - spent)
+affordable = remaining // round(AGENT_OUTPUT_COST_PER_MTOK)   # µ$ per token
+max_tokens = min(AGENT_MAX_TOKENS, affordable)
+```
+
+Priced at the **output** rate throughout, which is the conservative direction:
+output is the dearer of the two, so a run billed partly at input and cache-read
+rates can only under-spend the budget, never over-. A user with 20¢ left gets a
+short run that stops with a `halt_reason` naming the budget — not a refusal, and
+not a surprise invoice.
+
+Submit returns 429 only when `affordable` is below a floor worth starting
+(`AGENT_MIN_TOKENS`), because admitting a run that can afford four tokens is
+just a confusing way to fail.
+
+Both limits are per user, not per project, because per-project is the boundary
+the attack walks around.
+
 ## 7. Long-running tasks
 
 A run may take many minutes. It has to survive a worker restart without
@@ -474,6 +572,43 @@ on the agent run plus one deadline on the compile is coherent, and
 every pass. Separate from the iteration ceiling because a run can be slow
 without being long: twelve cold compiles is minutes at a low iteration count.
 
+### 7.1 The sweeper
+
+The agent worker runs one periodic sweep, doing three unrelated-looking jobs
+that are all the same job: nothing in this design cleans up after itself.
+
+**Expire abandoned reviews.** The partial unique index of §3.1 includes
+`awaiting_review`, so a user who starts a run, looks at the diff, and closes
+the tab leaves that project unable to run another agent task — forever.
+`review_expires_at` is set on entering `awaiting_review`
+(`AGENT_REVIEW_TTL_HOURS`, default 72), and the sweep auto-rejects past it with
+a `halt_reason` saying so.
+
+Auto-reject rather than auto-accept, and that asymmetry is the point: rejecting
+discards an overlay and changes nothing, while accepting unreviewed edits after
+a timeout is the behaviour nobody asked for. The expiry is shown in the panel so
+it is not a surprise.
+
+Keeping the lock and adding a TTL, rather than dropping `awaiting_review` from
+the index: without the lock a project could accumulate several pending overlays
+and the user would be choosing between competing diffs for the same files.
+
+**Prune step payloads.** `agent_steps` is append-only and holds truncated file
+bodies, so it grows without bound. After `AGENT_STEP_PAYLOAD_RETENTION_DAYS`
+(default 30) on a terminal task, the sweep nulls `tool_input`, `tool_output` and
+`message` while **keeping the row** — node, tool name, tokens, cost, duration
+and timestamps all stay. The audit trail and the cost history survive; the bulk
+does not. This is a redaction, not a delete, so the transcript still shows what
+a run did and what it cost.
+
+**Prune checkpoints.** `prune(thread_ids, strategy="keep_latest")` and
+`delete_thread()` for terminal tasks, per §7. This is the largest of the three
+by volume, because the `messages` channel is rewritten whole on every step.
+
+One sweep, one schedule, idempotent, and safe to run on several workers at once
+— each statement is a bounded `UPDATE ... WHERE` or a `DELETE`, not a
+read-modify-write.
+
 ## 8. Loop prevention
 
 Four independent brakes. Any one of them ends the run with a `halt_reason` the
@@ -496,17 +631,43 @@ user can read.
    max iterations, max compiles, max total tokens, wall-clock deadline. On the
    row and not in memory, so a resumed run cannot reset them.
 
-3. **No-progress detection.** Two cheap signals:
-   - Identical diagnostic signature across N consecutive compiles. The
-     signature hashes the **full deduplicated** `(file, line, message)` set from
-     `parse_log`, not the ranked top-N shown to the agent — otherwise genuine
-     progress below the display cut reads as stagnation. Default N = 3.
-   - The same replacement applied to the same path twice in a row, compared
-     against the previous write step for that path in `agent_steps`. The step
-     log rather than the overlay because it also records the attempts
-     `edit_file` *refused* — an agent retrying a replacement that matches
-     nothing is looping just as surely as one that keeps applying the same
-     change, and only the step log sees that.
+3. **No-progress detection**, ported from the shape OpenHands' `StuckDetector`
+   arrived at rather than invented here. A sliding window over `agent_steps`,
+   with three signals and one exemption.
+
+   **Compare results, not just arguments.** Each signal keys on
+   `(tool_name, tool_args_sha256, result_sha256)`. Identical arguments with
+   differing output is legitimate work — an agent reading a file that keeps
+   changing, or compiling after a real edit — and keying on arguments alone
+   flags it as a loop. That specific false positive is a bug that had to be
+   fixed in a shipped detector; no reason to reintroduce it.
+
+   | Signal | Threshold |
+   |---|---|
+   | Same tool, same args, same result, consecutively | 4 |
+   | Same tool, same args, same **error**, consecutively | 4 |
+   | A/B alternation — `[A,B,A,B,A,B]` by even/odd index | 6 |
+
+   Plus the diagnostic signature: identical across N consecutive compiles,
+   hashing the **full deduplicated** `(file, line, message)` set from
+   `parse_log` rather than the ranked top-N shown to the agent, or genuine
+   progress below the display cut reads as stagnation. Default N = 3.
+
+   **The exemption.** None of the above fires while the **error count is
+   strictly decreasing** across compiles. An agent clearing fifty errors one at
+   a time will repeat a near-identical diagnostic signature for many passes and
+   is making exactly the progress we asked for. A measurable exemption beats
+   the hand-maintained "exempt batch operations, incremental edits, retries
+   with variation" lists other harnesses carry, because it is the definition of
+   progress for this task rather than a guess at its shape.
+
+   **Stall, then re-plan — halt only on the second stall.** The first trip does
+   not end the run. It injects what the agent has already tried and an
+   instruction to change approach, and lets it continue; the counter resets on
+   progress and the run halts on the second trip. This is Magentic-One's
+   pattern, whose threshold is also 2, and it is strictly better than halting:
+   a stuck agent with budget left is usually one nudge away, and halting throws
+   that away along with the overlay it had built.
 
 4. **Token ceiling with real accounting.** `max_tokens` is only a brake if the
    tokens are actually counted, which is why all four counters of §3.1 are
@@ -679,14 +840,40 @@ AGENT_MAX_ITERATIONS           default 25
 AGENT_MAX_COMPILES             default 20
 AGENT_MAX_TOKENS               default 2_000_000
 AGENT_MAX_WALL_SECONDS         default 1800
-AGENT_NO_PROGRESS_LIMIT        default 3
 AGENT_LEASE_SECONDS            default 120
 AGENT_HEARTBEAT_SECONDS        default 45
 AGENT_POLL_SECONDS             default 2.0
 AGENT_MAX_FILE_BYTES           default 1_048_576
+AGENT_READ_MAX_BYTES           default 65_536      (per read_file call)
+AGENT_SEARCH_MAX_RESULTS       default 50
 AGENT_STEP_PAYLOAD_MAX_BYTES   default 8192
 AGENT_DEFAULT_MODE             default review
+
+# fair use, per USER -- the per-run ceilings above bound nothing in aggregate
+AGENT_MAX_CONCURRENT_PER_USER            default 1
+AGENT_MAX_CONCURRENT_COMPILES_PER_USER   default 1
+AGENT_USER_COST_CAP_MICRODOLLARS         default 5_000_000   ($5 / 24h)
+AGENT_MIN_TOKENS                         default 20_000      (below this, 429)
+
+# no-progress detection (§8)
+AGENT_REPEAT_LIMIT             default 4     same tool, args and result
+AGENT_REPEAT_ERROR_LIMIT       default 4     same tool, args and error
+AGENT_ALTERNATION_LIMIT        default 6     A/B/A/B/A/B
+AGENT_NO_PROGRESS_LIMIT        default 3     identical diagnostic signature
+AGENT_STALL_LIMIT              default 2     re-plan on the first, halt on this
+
+# the sweeper (§7.1)
+AGENT_REVIEW_TTL_HOURS                default 72
+AGENT_STEP_PAYLOAD_RETENTION_DAYS     default 30
+AGENT_SWEEP_INTERVAL_SECONDS          default 300
 ```
+
+`AGENT_USER_COST_CAP_MICRODOLLARS` defaults to $5 per day, below one run's
+`AGENT_MAX_TOKENS` ceiling of roughly $18. That is intentional and not a
+conflict: §6.1 clamps each run's snapshotted ceiling to the remaining budget,
+so the daily cap binds and `AGENT_MAX_TOKENS` is only the upper bound on a
+single run. The two defaults mean a fresh user gets one ~$5 run per day rather
+than one $18 one. Raise it per deployment, with evidence.
 
 No bare `os.getenv` outside the `__main__` entrypoint, per `CLAUDE.md`.
 `AGENT_MAX_COMPILES` defaults to 20, which is the order of magnitude
@@ -722,7 +909,13 @@ component conventions; the existing skills in `.claude/skills/` cover it.
 Backend (`cd backend && pytest`):
 
 - Tool unit tests: path traversal refused, toolchain-executed names refused,
+  an `file_url` entry refused, `write_file` over an existing path refused,
   oversized content refused, `read_file` returns the overlay not the snapshot.
+- `read_file` paging: a file over the per-call ceiling is **refused, not
+  truncated**; `offset`/`limit` return the right lines; the recorded hash is of
+  the whole file even for a partial read.
+- `search`: reads through the overlay, respects `max_results`, truncates long
+  lines.
 - `edit_file`: zero matches refused, two matches refused, `replace_all` honoured,
   operations compose across successive edits to one path.
 - Materialisation: a compile inside a task sees overlay content, and a compile
@@ -730,8 +923,21 @@ Backend (`cd backend && pytest`):
 - Ceiling tests: a stub model that never stops, asserted to halt on each brake
   with the right `halt_reason`; `RemainingSteps` exits before
   `GraphRecursionError` can.
-- No-progress tests: identical diagnostics three times halts; identical write
-  twice halts; progress below the display cut does **not** halt.
+- No-progress tests, one per signal: repeat, repeat-with-error, A/B
+  alternation, identical diagnostic signature. Plus the three that matter more
+  than the four that fire:
+  - identical arguments with **differing results** does **not** trip;
+  - a strictly decreasing error count does **not** trip, even with an
+    identical diagnostic signature;
+  - the first stall **re-plans and continues**; only the second halts.
+- Fair use: a second concurrent run for one user stays `queued` rather than
+  being rejected; submitting over the daily cap returns 429; a user with a
+  little budget left gets a run whose snapshotted `max_tokens` is clamped
+  below the configured ceiling.
+- Sweeper: an `awaiting_review` task past `review_expires_at` is auto-rejected
+  and the project becomes submittable again; payload pruning nulls the bodies
+  and **keeps** the row with its tokens and cost intact; running the sweep
+  twice changes nothing the second time.
 - Isolation: a second submit on an active project returns 409; two overlays on
   different tasks do not see each other; a stale `lease_epoch` write is refused.
 - Resume: a node interrupted mid-tool re-runs at most one tool; a replayed
@@ -762,9 +968,9 @@ commits, per the project's commit discipline.
    this does not work.
 2. **Migration and models.** Three tables, the partial unique index, the
    checkpointer tables, and `compile_jobs.agent_task_id`.
-3. **Tool registry and the file tools.** `list_files`, `read_file`, `edit_file`,
-   `write_file`, with overlay read-through and the match rules. Unit tested
-   without any model.
+3. **Tool registry and the file tools.** `list_files`, `search`, `read_file`,
+   `edit_file`, `write_file`, with overlay read-through, paging, the match
+   rules and the refusal table. Unit tested without any model.
 4. **Compile integration.** `compile` and `read_log`, per-task work directory,
    `agent_task_id` threading, task-scoped log reads. Still no model.
 5. **Accept, reject, undo.** The re-apply policy, per-file accept, conflict
@@ -775,8 +981,8 @@ commits, per the project's commit discipline.
    model.
 7. **The brakes.** Ceilings, `RemainingSteps` exit, no-progress detection.
    Tested with a stub model that refuses to stop.
-8. **The worker.** Claim with skip-locked, fencing epoch, off-thread heartbeat,
-   checkpointer, resume, retention job.
+8. **The worker.** Claim with skip-locked and the per-user limit, fencing epoch,
+   off-thread heartbeat, checkpointer, resume, and the §7.1 sweep.
 9. **The API.** Nine endpoints.
 10. **The panel.** Frontend wiring and e2e.
 11. **LangSmith.** Env-var only, off by default, documented with the privacy
@@ -788,12 +994,24 @@ correctness risk lives. If anything in this spec is wrong, it is most likely in
 
 ## 16. Open questions
 
-None blocking. Three to revisit after the first real runs:
+None blocking. Everything from the review findings is either applied or
+explicitly deferred below. Three things to revisit after the first real runs,
+all of them numbers rather than designs:
 
-- Whether `AGENT_MAX_ITERATIONS` of 25 is generous or stingy in practice. It is
-  a config value; measure before changing it.
-- Whether agent compiles should have their own concurrency class. They share
-  `compile_max_concurrent_per_user = 2` with the user's own Compile button
-  today, so an agent run can starve it. Tracked as C8 in the review findings.
-- Whether `review` stays the default once users trust it. It should, for
-  imported projects, for the reason in §10.
+- Whether `AGENT_MAX_ITERATIONS` of 25 is generous or stingy in practice.
+- Whether `AGENT_USER_COST_CAP_MICRODOLLARS` of $5/day is the right starting
+  point. It is low on purpose; the clamp in §6.1 means raising it is safe.
+- Whether the no-progress thresholds of §8 fire too eagerly. They are borrowed
+  from a harness solving a different problem, and the error-count exemption is
+  the part most likely to need tuning.
+
+Deliberately not in v1, with the reason rather than a shrug:
+
+- **Per-hunk accept.** Per-file is the granularity the overlay has. Finer is a
+  UI change on the same table.
+- **Streaming the transcript.** Polling already works for compiles; streaming
+  is one call site later and buys nothing now.
+- **A lease on `compile_jobs`.** §7 explains why one liveness lease plus one
+  deadline beats two nested liveness leases.
+- **Per-job rather than per-project TeX cache.** Measured: the cache must be
+  writable, and a project's own compiles sharing one is the same tenant.
