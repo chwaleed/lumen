@@ -1,7 +1,7 @@
 # ADR 0011: Postgres is the compile queue
 
 **Status:** Accepted
-**Supersedes the queue choice sketched in** [the Phase 1 plan](../plans/latex-compilation.md),
+**Supersedes the queue choice sketched in** [the Phase 1 plan](../features/compilation/plan.md),
 which proposed Redis with RQ.
 
 ## Context

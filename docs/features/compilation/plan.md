@@ -1,8 +1,8 @@
 # Implementation plan: LaTeX compilation
 
-**Roadmap:** [Phase 1](../product/roadmap.md#phase-1--compile), items 1.1–1.8
-**Decisions:** [ADR 0008](../decisions/0008-latex-compiler-stack.md)
-**Research:** [latex-compiler-selection.md](../research/latex-compiler-selection.md)
+**Roadmap:** [Phase 1](../../product/roadmap.md#phase-1--compile), items 1.1–1.8
+**Decisions:** [ADR 0008](../../decisions/0008-latex-compiler-stack.md)
+**Research:** [latex-compiler-selection.md](../compilation/compiler-selection.md)
 **Status:** Not started
 
 ## Goal
@@ -85,7 +85,7 @@ Measured after a converged full build, by appending a sentence to one section fi
 | Single-pass `-draftmode` rebuild after a one-file edit | 7.6–8.4 s |
 
 **The check profile is not faster warm — it is marginally slower.** This removed the
-two-profile design; see [ADR 0010](../decisions/0010-one-compile-profile.md). The 5× cold win
+two-profile design; see [ADR 0010](../../decisions/0010-one-compile-profile.md). The 5× cold win
 was latexmk doing 3–4 passes plus biber plus makeindex on unconverged references, not
 `-draftmode`.
 
@@ -141,7 +141,7 @@ host before sizing anything.
 > timeout — **our corpus cannot be compiled on Overleaf free at all.** The model still works,
 > but it depends on warm-cache rebuilds (~7 s, below) rather than cold ones, and on
 > fair-use concurrency mattering more than expected. Feed this into
-> [requirements.md §6](../product/requirements.md).
+> [requirements.md §6](../../product/requirements.md).
 
 ### Security findings — all three are real and reproducible
 
@@ -218,7 +218,7 @@ texosquery-jre8
 
 `\immediate\write18{...}` of an arbitrary command stays **blocked** under restricted mode.
 Combined with `\input` already being unrestricted (above), this reversed the decision — see
-[ADR 0009](../decisions/0009-use-restricted-shell-escape.md). **`minted` works; the `listings`
+[ADR 0009](../../decisions/0009-use-restricted-shell-escape.md). **`minted` works; the `listings`
 fallback is not needed.**
 
 Defaults as shipped, confirmed: `shell_escape = p`, **`openin_any = a`**, `openout_any = p`.
@@ -262,13 +262,13 @@ bibliography failure is exactly the kind of bug that reaches a user as "my citat
 
 ## ✅ M1 — Compile by hand, no application — **DONE (2026-10-07)**
 
-Lives in [`compile/`](../../compile/). Three files, no application code:
+Lives in [`compile/`](../../../compile/). Three files, no application code:
 
 | File | What it is |
 |---|---|
-| [`compile/Dockerfile`](../../compile/Dockerfile) | The image: pinned TeX Live, hardened `texmf.cnf`, caches baked |
-| [`compile/compile.sh`](../../compile/compile.sh) | **The exact command the M2 supervisor shells out to.** Nothing else should build a `docker run` for LaTeX |
-| [`compile/verify.sh`](../../compile/verify.sh) | The sandbox regression suite. Re-run after every TeX Live upgrade |
+| [`compile/Dockerfile`](../../../compile/Dockerfile) | The image: pinned TeX Live, hardened `texmf.cnf`, caches baked |
+| [`compile/compile.sh`](../../../compile/compile.sh) | **The exact command the M2 supervisor shells out to.** Nothing else should build a `docker run` for LaTeX |
+| [`compile/verify.sh`](../../../compile/verify.sh) | The sandbox regression suite. Re-run after every TeX Live upgrade |
 
 ```bash
 cd compile && docker build -t lumen-tex:latest . && ./verify.sh
@@ -298,7 +298,7 @@ re-running `verify.sh`.
 | ✅ | Runaway loop | killed by the deadline at 15 s, `rc=124` |
 | ✅ | Log bomb | **capped at 100 MB by `--ulimit fsize`** |
 | ✅ | Container after a kill | none survived |
-| ✅ | `minted` under restricted shell escape | **highlights correctly** — [ADR 0009](../decisions/0009-use-restricted-shell-escape.md) validated end to end |
+| ✅ | `minted` under restricted shell escape | **highlights correctly** — [ADR 0009](../../decisions/0009-use-restricted-shell-escape.md) validated end to end |
 | ✅ | A real document with TikZ, refs and equations | PDF produced |
 | ✅ | SyncTeX | `t.synctex.gz` written |
 
@@ -348,13 +348,13 @@ A seeded multi-file project (`main.tex` + `sections/intro.tex` + `sections/body.
 
 The warm figure is the thing to watch: it comes from `main.aux`, `main.bbl` and
 `main.fdb_latexmk` surviving in the per-project work directory, which is exactly the
-dependency [ADR 0010](../decisions/0010-one-compile-profile.md) flagged as load-bearing.
+dependency [ADR 0010](../../decisions/0010-one-compile-profile.md) flagged as load-bearing.
 
 ### Decisions taken here
 
 **The queue is Postgres, not Redis** — `SELECT ... FOR UPDATE SKIP LOCKED` against
 `compile_jobs`. This replaces the Redis/RQ sketch this plan originally carried; see
-[ADR 0011](../decisions/0011-postgres-as-the-compile-queue.md). `SKIP LOCKED` is applied only
+[ADR 0011](../../decisions/0011-postgres-as-the-compile-queue.md). `SKIP LOCKED` is applied only
 on Postgres, since the test suite runs on SQLite and is single-threaded.
 
 **The work directory is per project, not per job.** Reused across compiles so latexmk's
@@ -390,7 +390,7 @@ artifact survival, queue claiming, double-claim prevention, stale reaping, error
 
 Five endpoints in `src/compiles/router.py`, all ownership-scoped and returning **404, not
 403**, for another user's project or job
-([ADR 0003](../decisions/0003-return-404-for-another-users-resource.md)).
+([ADR 0003](../../decisions/0003-return-404-for-another-users-resource.md)).
 
 ```
 POST   /projects/{id}/compile[?root_file_id=]  → 202, the queued job
@@ -434,7 +434,7 @@ filesystem, so it is treated as a boundary.
 
 `pool_size=20`, `max_overflow=20` — 40 connections, matching the anyio threadpool, settable
 via `DB_POOL_SIZE` / `DB_MAX_OVERFLOW`, plus `pool_pre_ping`. SQLAlchemy's default of 15 was
-the real ceiling, and [ADR 0011](../decisions/0011-postgres-as-the-compile-queue.md) made
+the real ceiling, and [ADR 0011](../../decisions/0011-postgres-as-the-compile-queue.md) made
 fixing it mandatory rather than advisable, because workers now poll the same database. The
 sizing applies to Postgres only: SQLite does not use a `QueuePool`.
 
@@ -503,7 +503,7 @@ a stale status over the new one.
 ### What was removed
 
 **The "Auto-compile On" badge is gone.** It was a label for a feature that did not exist, and
-[ai-agent-vision.md §9](../product/ai-agent-vision.md) is right that shipping one trains users
+[ai-agent-vision.md §9](../agent/vision.md) is right that shipping one trains users
 not to believe the interface. The badge now reports what actually happened: queued,
 compiling, compiled in 1.4 s, 2 errors, timed out, cancelled.
 
@@ -719,8 +719,8 @@ still reads cancelled, and `compile.sh`'s deadline remains the backstop.
 the last minute, median duration, and snapshot volume.
 
 - **Queue depth backing up is the signal to add workers** — a far better signal than a user
-  count, per [ai-agent-vision.md §8](../product/ai-agent-vision.md).
-- **Snapshot volume** is the number [ADR 0007](../decisions/0007-append-only-full-content-snapshots.md)
+  count, per [ai-agent-vision.md §8](../agent/vision.md).
+- **Snapshot volume** is the number [ADR 0007](../../decisions/0007-append-only-full-content-snapshots.md)
   defers acting on until it matters. Exposing it is the honest version of "alert on snapshot
   growth": there is no alerting infrastructure to hook into yet, so the number is published
   for whatever eventually watches it.
@@ -737,7 +737,7 @@ and a *finished* job is what returns 409.
 
 ## One compile profile
 
-[ADR 0010](../decisions/0010-one-compile-profile.md) replaced the planned two profiles with
+[ADR 0010](../../decisions/0010-one-compile-profile.md) replaced the planned two profiles with
 one, because M0 measured the warm rebuild and the check profile was not faster.
 
 **`latexmk` for users and for the agent.** The agent varies *flags*, not profiles:
@@ -770,7 +770,7 @@ Every compile, without exception:
 ```
 
 Plus a supervisor-side wall-clock kill, and `texmf.cnf` with
-**`shell_escape=p`** ([ADR 0009](../decisions/0009-use-restricted-shell-escape.md)),
+**`shell_escape=p`** ([ADR 0009](../../decisions/0009-use-restricted-shell-escape.md)),
 `openin_any=p`, `openout_any=p`.
 
 Also required, from M0:
@@ -792,7 +792,7 @@ remains possible and **the container is the sole barrier against disclosure.**
 
 ## Testing
 
-Feature folders per [ADR 0004](../decisions/0004-feature-folders-for-tests.md):
+Feature folders per [ADR 0004](../../decisions/0004-feature-folders-for-tests.md):
 
 ```
 backend/tests/unit/compiles/     service logic, log parser, flag construction
@@ -807,7 +807,7 @@ frontend/tests/e2e/compile/      submit → PDF appears; broken doc → clickabl
   default**. CI cannot reasonably pull 2.5 GB per run; those run on a schedule or a tagged
   job
 - E2E specs capture screenshots via the `proof` fixture per
-  [ADR 0005](../decisions/0005-screenshots-as-e2e-proof.md)
+  [ADR 0005](../../decisions/0005-screenshots-as-e2e-proof.md)
 - Compiler tests must not use the SQLite fallback — schemas drift from Postgres
 
 ---

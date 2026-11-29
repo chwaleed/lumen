@@ -142,7 +142,7 @@ class Settings(BaseSettings):
     )
     # no-new-privileges is required in production but breaks exec on Snap-installed
     # Docker, which cannot run this service anyway. Set empty only for local work
-    # on such a host. See docs/plans/latex-compilation.md (M0).
+    # on such a host. See docs/features/compilation/plan.md (M0).
     compile_security_opt: str = Field(
         default="--security-opt=no-new-privileges",
         alias="COMPILE_SECURITY_OPT",

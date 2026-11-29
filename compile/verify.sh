@@ -2,7 +2,7 @@
 #
 # Sandbox regression suite. Run after building the image and after every
 # TeX Live upgrade. Each check corresponds to a measured M0 finding in
-# docs/plans/latex-compilation.md -- including the ones that FAIL by design.
+# docs/features/compilation/plan.md -- including the ones that FAIL by design.
 
 set -uo pipefail
 cd "$(dirname "$0")"

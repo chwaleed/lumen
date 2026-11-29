@@ -78,7 +78,7 @@ A compile is heavier than an API call: it needs the compile worker running **and
 through to a real PDF, and both `test:e2e` and `test:e2e:local` exclude them.
 
 ```bash
-bun run test:e2e:worker    # the real thing; see docs/plans/latex-compilation.md
+bun run test:e2e:worker    # the real thing; see docs/features/compilation/plan.md
 ```
 
 Everything else about compilation is tested with the compile endpoints stubbed via

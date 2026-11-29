@@ -128,6 +128,6 @@ task costs more than the subscription spread over it.
 
 - [feature-inventory.md](feature-inventory.md) — what exists today versus what is planned
 - [roadmap.md](roadmap.md) — the order of work
-- [ai-agent-vision.md](ai-agent-vision.md) — feasibility assessment of the agent, and the
+- [ai-agent-vision.md](../features/agent/vision.md) — feasibility assessment of the agent, and the
   hardest problems in building it
 - [../srs.md](../srs.md) — these requirements expressed as numbered, testable requirements

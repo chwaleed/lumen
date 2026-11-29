@@ -267,7 +267,7 @@ def queue_stats(session: Session) -> dict:
     """Depth, oldest wait and recent throughput.
 
     Queue depth backing up is the signal to add workers -- a far better one than
-    a user count. See docs/product/ai-agent-vision.md.
+    a user count. See docs/features/agent/vision.md.
     """
     from datetime import timedelta
 

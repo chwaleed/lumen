@@ -333,7 +333,7 @@ test.describe("compile preview @backend", () => {
 });
 
 test.describe("real compilation @backend @worker", () => {
-  // Needs a compile worker and the TeX image; see docs/plans/latex-compilation.md.
+  // Needs a compile worker and the TeX image; see docs/features/compilation/plan.md.
   // Excluded from `test:e2e` on purpose -- run it with `bun run test:e2e:worker`.
   test.setTimeout(180_000);
 

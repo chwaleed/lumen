@@ -37,7 +37,7 @@ const TERMINAL: CompileStatus[] = ["success", "failure", "timeout", "cancelled"]
 
 // Poll quickly while a build is plausibly nearly done, then back off. A cold
 // thesis build measured ~36s, so a fixed fast interval would be mostly wasted
-// requests. See docs/plans/latex-compilation.md.
+// requests. See docs/features/compilation/plan.md.
 // Exported so tests can shorten it; production never mutates it.
 export const POLL_BACKOFF_MS = [400, 600, 900, 1400, 2000, 3000];
 
