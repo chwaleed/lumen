@@ -11,6 +11,34 @@ feature ships · **P2** should change, not blocking.
 Items marked *verified* were confirmed against this repository's code, not
 inferred from the spec.
 
+## Status
+
+**Group A: done**, except A6. Each fix was reproduced as a failure first and
+re-run after, rather than reasoned about:
+
+| | Evidence |
+|---|---|
+| A1 | A project `.latexmkrc` wrote `/compile/PWNED-BY-LATEXMKRC.txt` with the log reading `Rc files read (in order): ./.latexmkrc`. After `-norc`: rc list empty, nothing written, `main.pdf` byte-identical at 11169 bytes. Regression test in `verify.sh` fails if `-norc` is removed. |
+| A2 | 24 unit + 5 API tests. `safe_component` and file-entry creation both refuse the name; `latexmkrc.tex` still allowed. |
+| A3 | Two sessions produced versions `[1, 2, 2]` before, `[1, 2]` after. Migration's repair path verified on **real Postgres 16.16**, not just the SQLite test fallback: `[1,2,2,3] → [1,2,3,4]`, all content kept, duplicate then rejected. |
+| A4 | Cache must be writable — luaotfload aborts `no writeable cache path, quiting` under three separate read-only configurations. Cannot be dropped either: lualatex 12.1s cold vs 0.8s seeded. Split per project; seed costs 0.6s and 251 MB once per project. Direct `\openout` into it was already blocked by `openout_any = p`. |
+| A5 | `LuaTeX 1.24.0 >= 1.17.0`, `TeX Live 2026 >= 2019`. Asserted now because the image is digest-pinned and a bump is a one-line change. |
+
+Two extra defects surfaced while verifying A4 and are fixed in the same group:
+the cache seed path was hardcoded to a TeX Live release the next upgrade would
+have silently broken, and a failed seed was completely silent — compiles keep
+working, 15× slower, with nothing saying why.
+
+Suites after Group A: **318 backend tests passed**, **`verify.sh` 15 passed / 0
+failed**.
+
+**A6 is deferred to B5, deliberately.** It wants a lease and heartbeat on
+`compile_jobs`, but the finding itself says wall-clock staleness is workable
+until a minutes-long agent run nests on top of it. Building a lease now means
+building one with no consumer and guessing its shape; B5 needs a fencing epoch
+and a heartbeat that runs off the blocking thread, and the two should be
+designed together.
+
 ---
 
 ## A. Pre-existing defects in the current codebase
