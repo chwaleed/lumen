@@ -219,8 +219,15 @@ means the fixture of that name here.
 | `other_ctx` | A `ToolContext` for a **second task on the SAME project with a terminal status**. It must be terminal: the partial unique index allows one active task per project, and a different-project task would make `resolve_entry` raise instead of returning the snapshot — which is not what the overlay-isolation tests mean to assert. |
 | `big_file` | A handle to `chapters/long.tex`, 100 lines of `line N`, with `.path` and `.size_bytes`. Over every ceiling any test sets. |
 | `ranked_ctx` | A `ctx` whose `main.tex` is `RANKED` from Task 5. |
-| `big_search_ctx` | Five chapters, `chapters/one.tex` … `chapters/five.tex`, **each ≥ 4 KB of filler prose**. `widget` appears ~40 times across four of them. `chapters/three.tex` begins at **line 1** with `\section{Widgets}` and contains **exactly three** occurrences of lowercase `widget` inside that section. The heading says `Widgets` so the lowercase pattern does not match it — deliberate, so the count is three and not four. |
+| `big_search_ctx` | Five chapters, `chapters/one.tex` … `chapters/five.tex`, **each ≥ 4 KB of filler prose in lines of ≤ 200 characters**. `widget` appears ~40 times across four of them. `chapters/three.tex` begins at **line 1** with `\section{Widgets}` and contains **exactly three** occurrences of lowercase `widget` inside that section. The heading says `Widgets` so the lowercase pattern does not match it — deliberate, so the count is three and not four. |
 | `flat_ctx` | One file, no sectioning commands at all. For B6. |
+| `repeated_ctx` | A `ctx` whose `main.tex` is exactly `a a a` — three non-overlapping matches, for the ambiguity and `replace_all` tests. |
+| `overlapping_ctx` | A `ctx` whose `main.tex` is exactly `aaa`. `count_overlapping("aaa", "aa")` is **2**, so `edit_file` must refuse; `str.count` would have said 1 and edited the leftmost. |
+| `compiled_ctx` | A `ctx` whose task already has one successful `compile_jobs` row with a real `synctex_path`, for `locate`. |
+| `_nest(session, project_id, folder, name, content)` | Creates `folder/name` with a snapshot and returns the entry, creating the folder entry if absent. Same helper Phase 1's `test_overlay.py` defines — copy it, do not import across test trees. |
+| `_settled_job(ctx, *, log, agent_task_id=...)` | Inserts a settled `compile_jobs` row with that log written to `output_path`. Defaults to this task; pass `agent_task_id=None` for a human compile. |
+| `settle_next_job(status, *, error_count=0)` | Drives the next queued job to `status`, so `run_compile` returns instead of blocking. There is no worker in the unit suite. |
+| `_running(session, project_id, *, count, agent_task_id)` / `_queued(...)` | Insert jobs in `running`/`queued` directly, for the claim-partition tests. Inserted rather than claimed, because claiming is the thing under test. |
 
 The byte sizes in `big_search_ctx` are load-bearing, not decoration: B17 asserts that
 two-stage retrieval costs a fraction of reading the chapters whole, and on a toy fixture
@@ -437,7 +444,8 @@ git commit -m "Materialise an agent compile through its overlay"
   `entry_path` from `src.agent.overlay`.
 - Produces:
   - `ToolContext` — frozen dataclass carrying `task_id`, `project_id`, `user_id`,
-    `session_factory: Callable[[], ContextManager[Session]]` and `iteration: int = 0`.
+    `session_factory: Callable[[], ContextManager[Session]]`, `settings: Settings` and
+    `iteration: int = 0`.
     `ctx.session()` is the context manager every tool opens.
   - `ToolError(Exception)` with `retryable: bool` — a retryable error is one the model can
     react to and try again (a queue timeout); a fatal one ends the step.
@@ -460,11 +468,19 @@ def read_file(ctx: ToolContext, path: str, offset: int | None = None,
         task = session.get(AgentTask, ctx.task_id)
         if task is None:
             raise ToolError("This agent task no longer exists.")
-        result = _read_file(ctx, path, offset, limit,
-                            iteration=ctx.iteration, settings=settings)
+        result = _read_file(session, task, path, offset, limit,
+                            iteration=ctx.iteration,
+                            settings=settings or ctx.settings)
         session.commit()
         return result
 ```
+
+**The private half always takes `(session, task, …)`, never `ctx`.** If it took `ctx` it
+would open a second session, so `stage_edit` would land outside the wrapper's transaction
+and the wrapper's `commit()` would commit nothing — destroying the single guarantee the
+split exists for. Every private implementation also takes `settings`, and the wrapper
+passes `settings or ctx.settings`, so no implementation reaches for `get_settings()`
+behind its caller's back.
 
 Two reasons for the split rather than converting the bodies. The transaction boundary
 lives in exactly one shape, so "when does a tool commit" has one answer instead of nine.
@@ -475,8 +491,9 @@ uncommitted state. Tests build a `ToolContext` from the fixture engine:
 @pytest.fixture()
 def ctx(fixture):
     _, engine, project_id, _, task_id = fixture
+    settings = fixture[0]
     return ToolContext(task_id=task_id, project_id=project_id, user_id=1,
-                       session_factory=lambda: Session(engine))
+                       session_factory=lambda: Session(engine), settings=settings)
 ```
 
 Why a `retryable` flag on the error type rather than a status string: the only caller that
@@ -516,7 +533,7 @@ class TestListFiles:
     def test_paths_are_project_relative_not_basenames(self, fixture) -> None:
         _, engine, _, _, task_id = fixture
         with Session(engine) as session:
-            paths = {i.path for i in list_files(session, session.get(AgentTask, task_id))}
+            paths = {i.path for i in list_files(ctx)}
             # A basename here would make two same-named files indistinguishable,
             # which is the defect Phase 1 fixed in the overlay.
             assert "chapters/intro.tex" in paths
@@ -525,7 +542,7 @@ class TestListFiles:
     def test_folders_are_not_listed_as_files(self, fixture) -> None:
         _, engine, _, _, task_id = fixture
         with Session(engine) as session:
-            paths = {i.path for i in list_files(session, session.get(AgentTask, task_id))}
+            paths = {i.path for i in list_files(ctx)}
             assert "chapters" not in paths
 ```
 
@@ -563,6 +580,7 @@ from dataclasses import dataclass
 from sqlmodel import Session, func, select
 
 from src.agent.models import AgentStep, AgentTask
+from src.core.config import Settings
 
 
 @dataclass(frozen=True)
@@ -579,6 +597,10 @@ class ToolContext:
     project_id: int
     user_id: int
     session_factory: Callable[[], ContextManager[Session]]
+    # Carried so no tool calls get_settings() behind its caller's back, and so a
+    # test can tighten one ceiling without a process-wide monkeypatch --
+    # get_settings is lru_cached, so a patched env would not even reach it.
+    settings: Settings
     iteration: int = 0
 
     def session(self) -> ContextManager[Session]:
@@ -654,8 +676,12 @@ from dataclasses import dataclass
 from sqlmodel import Session
 
 from src.agent.models import AgentTask
-from src.agent.overlay import entry_path, overlay_creates
+from src.agent.overlay import entry_path, overlay_content, overlay_creates
+from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.core.config import Settings
+from src.file_entries.models import FileEntry
 from src.file_entries.service import list_project_files
+from src.file_snapshots.service import content_hash, get_latest_file_snapshot
 from src.projects.models import Project
 
 
@@ -665,6 +691,24 @@ class FileInfo:
     size_bytes: int | None
     is_asset: bool
     staged_create: bool = False
+
+
+def file_content(session: Session, task: AgentTask, entry: FileEntry) -> tuple[str, int]:
+    """What the agent should see for `entry`, and the version it came from.
+
+    Defined here rather than with read_file because list_files needs it too: a
+    .tex entry's `size_bytes` column is null (it is set only for uploads), so the
+    only honest size is the length of what a read would return.
+
+    Version 0 means no snapshot yet. The overlay wins when it has an opinion,
+    which is what stops the agent reading back its own edit and finding it gone.
+    """
+    staged = overlay_content(session, task.id, entry)
+    snapshot = get_latest_file_snapshot(session, entry.id)
+    version = 0 if snapshot is None else snapshot.version
+    if staged is not None:
+        return staged, version
+    return ("" if snapshot is None else snapshot.content), version
 
 
 def _list_files(session: Session, task: AgentTask) -> list[FileInfo]:
@@ -734,7 +778,7 @@ git commit -m "Add the agent tool base and list_files"
 - Produces:
   - `resolve_entry(session, task, path) -> FileEntry` — path to entry, raising `ToolError`
     for an unknown path. Every tool that takes a path uses this one lookup.
-  - `read_file(ctx, path, offset=None, limit=None, settings=None) -> FileRead`, over `_read_file(ctx, …)`
+  - `read_file(ctx, path, offset=None, limit=None, settings=None) -> FileRead`, over `_read_file(session, task, …)`
     where `FileRead = (path, content, start_line, end_line, total_lines, version, content_sha256)`
 
 `offset`/`limit` are **1-based line numbers**, because every other thing the agent sees —
@@ -757,7 +801,7 @@ class TestReadFile:
             # The project is untouched; that is the whole point of the overlay.
             assert get_latest_file_snapshot(session, entry_id).content == "Hello world"
 
-    def test_another_task_does_not_see_this_overlay(self, fixture, other_task) -> None:
+    def test_another_task_does_not_see_this_overlay(self, fixture, other_ctx) -> None:
         _, engine, _, entry_id, task_id = fixture
         with Session(engine) as session:
             entry = session.get(FileEntry, entry_id)
@@ -854,21 +898,6 @@ def resolve_entry(session: Session, task: AgentTask, path: str) -> FileEntry:
     raise ToolError(f"No file at {path!r} in this project.")
 
 
-def file_content(session: Session, task: AgentTask, entry: FileEntry) -> tuple[str, int]:
-    """What the agent should see for `entry`, and the version it came from.
-
-    Version 0 means no snapshot exists yet. The overlay wins when it has an
-    opinion, which is what stops the agent reading back its own edit and finding
-    it missing.
-    """
-    staged = overlay_content(session, task.id, entry)
-    snapshot = get_latest_file_snapshot(session, entry.id)
-    version = 0 if snapshot is None else snapshot.version
-    if staged is not None:
-        return staged, version
-    return ("" if snapshot is None else snapshot.content), version
-
-
 def _read_file(
     session: Session,
     task: AgentTask,
@@ -920,7 +949,10 @@ def _read_file(
         tool_input={"path": path, "offset": offset, "limit": limit},
         # The read set of the conflict policy: hash of the WHOLE file at this
         # version, so drift detection does not care how the agent paged.
-        tool_output={"path": path, "version": version, "content_sha256": whole_hash},
+        tool_output={"path": path, "version": version, "content_sha256": whole_hash,
+                     # §1.1 needs the COST of retrieval, and a row count cannot be
+                     # turned back into bytes after the fact.
+                     "result_bytes": len(slice_text.encode("utf-8"))},
     )
     return FileRead(path=path, content=slice_text, start_line=start, end_line=end,
                     total_lines=len(lines), version=version, content_sha256=whole_hash)
@@ -947,7 +979,7 @@ git commit -m "Add read_file, reading through the agent overlay"
   - `parse_outline(text) -> list[Heading]` — **pure, no DB**, so the parser is testable
     against strings. `Heading = (line, level, title, label)`.
   - `SECTION_LEVELS: tuple[str, ...]` — `("part", "chapter", "section", "subsection", "subsubsection")`
-  - `outline(ctx) -> Outline`, over `_outline(ctx, …)`, where
+  - `outline(ctx) -> Outline`, over `_outline(session, task, …)`, where
     `Outline = (headings: list[tuple[str, int, int, str, str | None]], has_sectioning: bool)`
 
 `has_sectioning` is the whole point of B6. An empty `headings` list with
@@ -1022,10 +1054,10 @@ class TestParseOutline:
 
 
 class TestOutlineTool:
-    def test_reports_no_sectioning_rather_than_no_match(self, flat_fixture) -> None:
-        _, engine, task_id = flat_fixture
+    def test_reports_no_sectioning_rather_than_no_match(self, flat_ctx) -> None:
+        _, engine, task_id = flat_ctx
         with Session(engine) as session:
-            got = outline(session, session.get(AgentTask, task_id))
+            got = outline(ctx)
             assert got.headings == []
             # The distinction B6 exists for: an agent that reads emptiness as
             # "not found" stops looking instead of falling back to flat search.
@@ -1034,7 +1066,7 @@ class TestOutlineTool:
     def test_spans_several_files_with_project_relative_paths(self, fixture) -> None:
         _, engine, _, _, task_id = fixture
         with Session(engine) as session:
-            got = outline(session, session.get(AgentTask, task_id))
+            got = outline(ctx)
             assert got.has_sectioning is True
             assert {h[0] for h in got.headings} >= {"main.tex", "chapters/intro.tex"}
 
@@ -1045,7 +1077,7 @@ class TestOutlineTool:
             stage_edit(session, task_id, entry,
                        Replacement("Hello world", "\\section{Staged}\nHello world"))
             session.commit()
-            titles = [h[3] for h in outline(session, session.get(AgentTask, task_id)).headings]
+            titles = [h[3] for h in outline(ctx).headings]
             assert "Staged" in titles
 ```
 
@@ -1065,6 +1097,14 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+
+from sqlmodel import Session
+
+from src.agent.models import AgentTask
+from src.agent.overlay import overlay_creates
+from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.agent.tools.files import _list_files, file_content, resolve_entry
+from src.core.config import Settings
 
 SECTION_LEVELS = ("part", "chapter", "section", "subsection", "subsubsection")
 
@@ -1173,7 +1213,7 @@ def _outline(session: Session, task: AgentTask, *, iteration: int = 0) -> Outlin
     falls back to flat search instead of concluding the topic is absent.
     """
     rows: list[tuple[str, int, int, str, str | None]] = []
-    for info in _list_files(ctx):
+    for info in _list_files(session, task):
         if info.is_asset or not info.path.endswith((".tex", ".ltx")):
             continue
         entry = resolve_entry(session, task, info.path) if not info.staged_create else None
@@ -1183,7 +1223,8 @@ def _outline(session: Session, task: AgentTask, *, iteration: int = 0) -> Outlin
             rows.append((info.path, heading.line, heading.level, heading.title, heading.label))
 
     record_step(session, task, node="tool", iteration=iteration, tool_name="outline",
-                tool_input={}, tool_output={"headings": len(rows)})
+                tool_input={}, tool_output={"headings": len(rows),
+                             "result_bytes": len(repr(rows).encode("utf-8"))})
     return Outline(headings=rows, has_sectioning=bool(rows))
 ```
 
@@ -1212,7 +1253,7 @@ git commit -m "Add outline, the document's sectioning skeleton"
     span a heading owns, ending where the next heading of the same or higher level starts,
     or at `total_lines` for the last one. Takes `total_lines` rather than returning a
     sentinel, because this range is also handed to `read_file` as `offset`/`limit`.
-  - `search(ctx, pattern, scope=None, path_glob=None, max_results=None, settings=None) -> SearchResult`, over `_search(ctx, …)`
+  - `search(ctx, pattern, scope=None, path_glob=None, max_results=None, settings=None) -> SearchResult`, over `_search(session, task, …)`
     where `SearchResult = (hits: list[Hit], capped: bool)` and
     `Hit = (path, line_number, line, where)`
 
@@ -1286,7 +1327,7 @@ class TestSectionRange:
 
 
 class TestScoping:
-    def test_scoped_search_collapses_a_wide_result_set(self, big_fixture) -> None:
+    def test_scoped_search_collapses_a_wide_result_set(self, big_search_ctx) -> None:
         wide = search(ctx, "widget")
         narrow = search(ctx, "widget", scope=("chapters/three.tex", 1))
         assert len(narrow.hits) == 3
@@ -1295,16 +1336,16 @@ class TestScoping:
         # are still being paid for on iteration 25.
         assert len(wide.hits) >= 20 and len(narrow.hits) < len(wide.hits) / 5
 
-    def test_an_uncapped_search_reports_that_it_was_capped(self, big_fixture) -> None:
+    def test_an_uncapped_search_reports_that_it_was_capped(self, big_search_ctx) -> None:
         got = search(ctx, "widget", max_results=5)
         assert len(got.hits) == 5
         assert got.capped is True
 
-    def test_a_locate_style_line_range_scope_works_too(self, big_fixture) -> None:
+    def test_a_locate_style_line_range_scope_works_too(self, big_search_ctx) -> None:
         got = search(ctx, "widget", scope=("chapters/three.tex", (1, 4)))
         assert all(h.path == "chapters/three.tex" and h.line_number <= 4 for h in got.hits)
 
-    def test_path_glob_filters_by_path(self, big_fixture) -> None:
+    def test_path_glob_filters_by_path(self, big_search_ctx) -> None:
         got = search(ctx, "widget", path_glob="chapters/*.tex")
         assert got.hits and all(h.path.startswith("chapters/") for h in got.hits)
 
@@ -1341,8 +1382,9 @@ from dataclasses import dataclass
 from sqlmodel import Session
 
 from src.agent.models import AgentTask
-from src.agent.tools.base import ToolError, record_step
-from src.agent.tools.files import file_content, list_files, resolve_entry
+from src.agent.overlay import overlay_creates
+from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.agent.tools.files import _list_files, file_content, resolve_entry
 from src.agent.tools.outline import SECTION_LEVELS, Heading, parse_outline
 from src.core.config import Settings, get_settings
 
@@ -1424,7 +1466,7 @@ def _search(
         scope_span = second if isinstance(second, tuple) else None
 
     hits: list[Hit] = []
-    for info in _list_files(ctx):
+    for info in _list_files(session, task):
         if info.is_asset:
             continue
         if path_glob and not fnmatch.fnmatch(info.path, path_glob):
@@ -1461,7 +1503,8 @@ def _search(
     record_step(session, task, node="tool", iteration=iteration, tool_name="search",
                 tool_input={"pattern": pattern, "scope": list(scope) if scope else None,
                             "path_glob": path_glob, "max_results": cap},
-                tool_output={"hits": len(hits), "capped": capped})
+                tool_output={"hits": len(hits), "capped": capped,
+                            "result_bytes": sum(len(h.line.encode("utf-8")) for h in hits)})
     return SearchResult(hits=hits, capped=capped)
 ```
 
@@ -1488,7 +1531,10 @@ git commit -m "Add search, ranked by where the match landed"
   - `parse_synctex(raw: bytes, page: int) -> list[tuple[str, int]]` — **pure**, takes the
     decompressed bytes and returns `(workdir_path, line)` pairs. Testable against a fixture
     file with no Docker.
-  - `locate(ctx, page) -> Located`, over `_locate(ctx, …)`, where
+  - `locate(ctx, page, settings=None) -> Located`, over
+    `_locate(session, task, page, *, iteration, settings)` — `settings` is a parameter
+    because `output_path` needs it; a lookup here would be the one place a tool guessed
+    its own configuration. The result is
     `Located = (positions: list[tuple[str, tuple[int, int]]], stale: bool, reason: str | None)`
 
 `positions` are **project-relative** paths. SyncTeX records work-directory paths, mapped
@@ -1549,13 +1595,13 @@ class TestLocateTool:
         # source", and the agent acts differently on each.
         assert got.stale is True and "compile" in got.reason.lower()
 
-    def test_flags_stale_when_a_snapshot_is_newer_than_the_compile(self, compiled_fixture) -> None:
+    def test_flags_stale_when_a_snapshot_is_newer_than_the_compile(self, compiled_ctx) -> None:
         create_file_snapshot(session, entry_id, "edited after the compile")
         session.commit()
         got = locate(ctx, 1)
         assert got.stale is True and "changed" in got.reason.lower()
 
-    def test_uses_this_tasks_compile_not_a_humans(self, compiled_fixture) -> None:
+    def test_uses_this_tasks_compile_not_a_humans(self, compiled_ctx) -> None:
         # A human compile of the same project must not be read: its synctex
         # describes different source.
         assert locate(ctx, 1).positions
@@ -1590,11 +1636,14 @@ from pathlib import Path
 from sqlmodel import Session, select
 
 from src.agent.models import AgentTask
-from src.agent.tools.base import ToolError, record_step
+from src.agent.tools.base import ToolContext, ToolError, record_step
 from src.compiles.models import STATUS_SUCCESS, CompileJob
+from src.compiles.service import output_path
+from src.core.config import Settings
+from src.file_entries.models import FileEntry
 from src.file_snapshots.models import FileSnapshot
 from src.projects.models import Project
-from src.shared.project_files import project_source_paths
+from src.shared.project_files import ProjectFilesError, project_source_paths
 
 _INPUT = re.compile(rb"^Input:(\d+):(.*)$")
 _RECORD = re.compile(rb"^[hvxkg$\[\(]+(\d+),(\d+)")
@@ -1650,7 +1699,8 @@ def _last_agent_compile(session: Session, task: AgentTask) -> CompileJob | None:
     ).first()
 
 
-def _locate(session: Session, task: AgentTask, page: int, *, iteration: int = 0) -> Located:
+def _locate(session: Session, task: AgentTask, page: int, *,
+            iteration: int = 0, settings: Settings) -> Located:
     job = _last_agent_compile(session, task)
     if job is None or not job.synctex_path:
         return Located([], True, "This task has not compiled yet, so there is no "
@@ -1699,7 +1749,8 @@ def _locate(session: Session, task: AgentTask, page: int, *, iteration: int = 0)
 
     record_step(session, task, node="tool", iteration=iteration, tool_name="locate",
                 tool_input={"page": page},
-                tool_output={"positions": len(positions), "stale": stale})
+                tool_output={"positions": len(positions), "stale": stale,
+                             "result_bytes": len(repr(positions).encode("utf-8"))})
     return Located(
         positions=positions,
         stale=stale,
@@ -1729,8 +1780,8 @@ git commit -m "Add locate, mapping a PDF page to source through SyncTeX"
   `resolve_entry` from `.files`; `safe_component`, `ProjectFilesError`,
   `is_executed_by_toolchain` from `src.shared.project_files`.
 - Produces:
-  - `edit_file(ctx, path, old_string, new_string, replace_all=False, settings=None) -> EditResult`, over `_edit_file(ctx, …)`
-  - `write_file(ctx, path, content, settings=None) -> EditResult`, over `_write_file(ctx, …)`
+  - `edit_file(ctx, path, old_string, new_string, replace_all=False, settings=None) -> EditResult`, over `_edit_file(session, task, …)`
+  - `write_file(ctx, path, content, settings=None) -> EditResult`, over `_write_file(session, task, …)`
   - `EditResult = (path, op, preview_lines, replaced)`
 
 These are thin over Phase 1, which already enforces most of the refusal table. **The job
@@ -1750,7 +1801,6 @@ that is what tells the model how to fix the call — more context, or `replace_a
 class TestEditFile:
     def test_stages_an_edit_and_returns_what_changed(self, fixture) -> None:
         got = edit_file(ctx, "main.tex", "Hello", "Goodbye")
-        session.commit()
         assert got.op == OP_EDIT and got.replaced == 1
         assert read_file(ctx, "main.tex").content == "Goodbye world"
 
@@ -1761,19 +1811,18 @@ class TestEditFile:
         assert caught.value.retryable is False
         assert overlay_rows(session, task.id) == []
 
-    def test_several_matches_is_refused_naming_the_count(self, fixture_with("a a a")) -> None:
+    def test_several_matches_is_refused_naming_the_count(self, repeated_ctx) -> None:
         with pytest.raises(ToolError) as caught:
             edit_file(ctx, "main.tex", "a", "b")
         assert "3" in str(caught.value)
         assert overlay_rows(session, task.id) == []
 
-    def test_replace_all_rewrites_every_occurrence(self, fixture_with("a a a")) -> None:
+    def test_replace_all_rewrites_every_occurrence(self, repeated_ctx) -> None:
         got = edit_file(ctx, "main.tex", "a", "b", replace_all=True)
-        session.commit()
         assert got.replaced == 3
         assert read_file(ctx, "main.tex").content == "b b b"
 
-    def test_an_overlapping_needle_is_ambiguous(self, fixture_with("aaa")) -> None:
+    def test_an_overlapping_needle_is_ambiguous(self, overlapping_ctx) -> None:
         # Phase 1's _count_overlapping: "aaa" contains "aa" twice, so this must
         # refuse rather than silently edit the leftmost.
         with pytest.raises(ToolError, match="2"):
@@ -1793,7 +1842,6 @@ class TestEditFile:
 class TestWriteFile:
     def test_stages_a_create_visible_to_a_compile(self, fixture) -> None:
         write_file(ctx, "chapters/new.tex", "New chapter.")
-        session.commit()
         # extra_files is the channel a create reaches a compile through; an
         # entry-keyed resolver can never see it.
         assert overlay_creates(session, task.id)["chapters/new.tex"] == "New chapter."
@@ -2173,7 +2221,9 @@ git commit -m "Give agent compiles their own concurrency slot"
 **Interfaces:**
 - Consumes: `parse_log` from `src.compiles.log_parser` (signature
   `(log_text: str, source_dir: Path | None = None) -> list[Diagnostic]`).
-- Produces: `read_log(ctx, limit=20) -> list[Diagnostic]`, over `_read_log(ctx, …)`
+- Produces: `read_log(ctx, limit=20, settings=None) -> list[Diagnostic]`, over
+  `_read_log(session, task, limit, *, iteration, settings)` — `settings` carries both
+  `output_path`'s root and `compile_log_max_bytes`.
 
 **The agent never sees the raw log, and that is a security decision as much as a token
 one.** `\typeout`, `\message`, `\GenericWarning` and `\PackageError` put attacker-chosen
@@ -2308,7 +2358,7 @@ git commit -m "Prove the nine tools work together"
 Checked against the spec before execution:
 
 1. **Spec coverage** — all nine tools have a task; §4.2's two-stage path and all three
-   degradation rows are in Task 9; §1.1's two instruments (`retrieval_tokens`,
+   degradation rows are in Task 10; §1.1's two instruments (`retrieval_tokens`,
    `retrieval_missed`) are **deferred to Phase 3**, which owns the graph that can count
    them. Noted here so the omission is deliberate rather than forgotten.
 2. **§1.1's instruments are half-recorded here, deliberately** — `retrieval_tokens` and
@@ -2321,7 +2371,7 @@ Checked against the spec before execution:
 3. **Type consistency** — `FileInfo`, `FileRead`, `Heading`, `Outline`, `Hit`,
    `SearchResult`, `Located`, `EditResult`, `CompileOutcome` are each defined once, in the
    module that produces them, and consumed by name elsewhere.
-4. **Checked, not assumed** — Task 6 depends on `Replacement` carrying `replace_all`.
+4. **Checked, not assumed** — Task 7 depends on `Replacement` carrying `replace_all`.
    Verified before execution: `src/agent/replacements.py:37` already has
    `replace_all: bool = False`, and `apply_replacement` already branches on it at line 74.
    So Task 6 adds nothing to Phase 1's frozen dataclass.
