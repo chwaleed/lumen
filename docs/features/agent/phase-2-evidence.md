@@ -41,11 +41,11 @@ row and it says so.
 | **B11** | `locate` before any compile reports staleness, it does not guess | `test_locate.py::TestLocate::test_reports_no_compile_rather_than_an_empty_answer`, `::test_flags_stale_when_the_project_changed_after_the_compile`, `::test_an_absent_page_is_not_reported_as_uncompiled` | Green. No compile is a reason, not an empty list; a newer snapshot flags `stale`; another project's save does not. |
 | **B12** | Both write tools enforce the refusal table in the tool | `test_writes.py::TestEditFile` (11 tests, including `::test_an_uploaded_asset_is_refused` and `::test_content_over_the_write_ceiling_is_refused`), `::TestWriteFile::test_a_path_outside_the_project_or_run_by_the_toolchain_is_refused` | Green. Zero matches names the string, several name the count, a self-overlapping needle is ambiguous (`count_overlapping`, not `str.count`), and every refusal asserts `_rows(...) == []` — no overlay row left behind. |
 | **B13** | `write_file` refuses an existing path | `test_writes.py::TestWriteFile::test_an_existing_path_is_refused_and_told_to_edit`, `::test_stages_a_create_visible_to_a_compile` | Green. The refusal names `edit_file`; a nested new path stages and reaches a compile through `extra_files`. |
-| **B14** | An agent compile gets its own slot and cannot starve the user | `tests/unit/compiles/test_service.py::TestClaimPartition` (3 tests) | Green. An agent job is claimable at the interactive limit; a second agent job waits while an interactive one claims; nothing is claimed when both partitions are full. |
+| **B14** | An agent compile gets its own slot and cannot starve the user | `tests/unit/compiles/test_service.py::TestClaimPartition::test_an_agent_job_is_claimable_while_the_user_is_at_the_interactive_limit`, `::test_a_second_agent_job_waits_while_an_interactive_one_claims` | Green. Those are the two of the class's four that DISCRIMINATE: each fails against an unpartitioned claim (`claimed is not None`, and `2 == 3` — the agent job taken instead of the user's). The class's other two are named separately and deliberately not cited here: `::test_nothing_is_claimed_when_both_partitions_are_full` passes against an unpartitioned query too, because it pins the 2+1 ceiling rather than the partition, and `::test_running_jobs_per_user_still_returns_a_total` guards the summing wrapper, not the slot. |
 | **B15** | A queue timeout is a retryable tool error, not a run failure | `test_compiling.py::TestCompileTool::test_a_queue_timeout_is_retryable_and_does_not_end_the_run`, `::test_a_timed_out_compile_still_consumed_its_capacity` | Green. `ToolError.retryable is True`, the task is not terminal, and the compile budget was spent on insert. |
 | **B16** | `read_log` returns parsed diagnostics for this task only, never raw log text | `test_compiling.py::TestReadLog` (6 tests); `test_tools_roundtrip.py::test_the_write_loop_reaches_a_real_pdf_and_reads_its_own_diagnostics` | Green. Scoped on `agent_task_id`, capped, deduplicated, no raw text in `repr`. The roundtrip test reads a log a real container wrote and gets `Undefined control sequence` at **line 3** with the macro in `context` — actionable, and still records rather than log text. |
-| **B17** | The two-stage retrieval path works end to end on a long document | `test_tools_roundtrip.py::TestTwoStageRetrieval::test_b17_the_path_reaches_the_passage`, `::test_b17_and_costs_a_fraction_of_reading_the_chapters` | Green. `outline()` → `chapters/three.tex:1` → scoped `search` → 3 hits → `read_file(offset, limit)` brackets the hit. Measured: **1,188 bytes spent against 22,758** for the three chapters whole (a 19× reduction, well inside `spent < whole / 3`), and against **6,061 bytes** for the same path unscoped. |
-| **B18** | No model, no key, no network; suites green | `test_tools_roundtrip.py::test_b18_the_agent_package_names_no_model_and_no_http_client`; the two runs above | Green. The grep over `src/agent/**/*.py` for `anthropic\|httpx\|requests` returns nothing, asserted as a test so the invariant is re-checked on every run rather than by hand. |
+| **B17** | The two-stage retrieval path works end to end on a long document | `test_tools_roundtrip.py::TestTwoStageRetrieval::test_b17_the_path_reaches_the_passage` **and** `::test_b17_and_costs_a_fraction_of_reading_the_chapters` | Green, **as a pair** — see the note below, neither test proves it alone. Measured: **1,436 bytes scoped against 6,348 unscoped** on the same path, a 4.4× reduction against the thing scoping replaces. That is the ratio that discriminates. `outline()` → `chapters/three.tex:1` → scoped `search` → 3 hits → `read_file(offset, limit)` brackets the hit. For colour, the same 1,436 against **23,457** bytes for the three chapters read whole is 16×, but that comparison holds whether or not the second stage narrows anything. Every figure is the `result_bytes` the tools recorded, read back off the step rows, so B17 also checks the §1.1 instrument. |
+| **B18** | No model, no key, no network; suites green | `test_tools_roundtrip.py::test_b18_the_agent_package_names_no_model_and_no_http_client`, `::test_b18s_own_pattern_catches_what_it_claims_to`; the two runs above | Green. Every import in `src/agent/**/*.py` is parsed with `ast` and its top-level module checked against `FORBIDDEN_IMPORTS` — the model clients and every way out of the process, including `urllib`, `http`, `socket` and `importlib`. The companion test drives the same parser over source that must be rejected, because "the offender list is empty" is also green when the check is looking at nothing. This replaced a grep for three literals that a tool using `urllib.request` passed clean and that the word "requests" in a comment failed. |
 
 ## §4.2's degradation rows
 
@@ -97,21 +97,42 @@ being trusted. The mutant, and the test that failed:
 | an agent job materialises without the overlay (the Phase 1 defect) | the `texlive` roundtrip: the PDF reads `Hello world` |
 | an agent job compiles in `work/<project_id>` | the `texlive` roundtrip: that directory exists |
 | `locate` cannot map a work-directory path back to a project path | the `texlive` roundtrip: `positions` is empty |
+| `read_file`/`edit_file` resolve paths through `FileEntry` rows only (the shipped bug) | `test_writes.py::TestReadingBackAStagedCreate` (all 4) |
+| `edit_file` on a staged create stages a second row | `::test_editing_a_staged_create_appends_to_that_create` |
+| `run_compile` records no step, or records one only on the settled path | `test_compiling.py::TestCompileTool::test_the_compile_is_recorded_in_the_transcript`, `::test_a_timed_out_compile_is_still_in_the_transcript` |
+| `result_bytes` counts `repr`, or one field per record, or `Diagnostic.raw` | `test_base.py::TestResultBytes` (one named test each) |
+| a tool imports `urllib.request` — what the old B18 grep missed | `::test_b18_the_agent_package_names_no_model_and_no_http_client` |
+| the heading pattern loses `\*?` or `\s*` | `test_search.py::TestRanking::test_a_heading_is_the_same_thing_to_both_tools` and two `test_outline.py` tests, together |
 
 ### One threshold that did not discriminate, and what replaced it
 
 The brief's B17 assertion is `spent < whole / 3`. On this fixture it passes
-against a `search` that ignores `scope` completely: three chapters are 22,758
-bytes, so the budget is 7,586, and the same path with an unscoped search — 42
-hits instead of 3 — costs 6,061, under the budget. The reduction would have been "proven" by a number that holds
-whether or not the second stage narrows anything, which is the exact failure
-mode this project has now caught a dozen times.
+against a `search` that ignores `scope` completely: three chapters are 23,457
+bytes, so the budget is 7,819, and the same path with an unscoped search — 42
+hits instead of 3 — costs 6,348, under the budget. The reduction would have
+been "proven" by a number that holds whether or not the second stage narrows
+anything, which is the exact failure mode this project has now caught a dozen
+times.
 
 `spent < whole / 3` is kept, because it is the claim the design makes. The test
 also asserts `spent < flat_spent / 3` — the scoped path against the unscoped one
 on the same budget — which is the assertion that fails when `scope` is ignored.
 Both numbers are in the test, with the measurement in a comment, so the next
 reader does not have to re-derive why one alone was not enough.
+
+**And `spent < flat_spent / 3` is still weaker than it reads.** Both sides carry
+the same outline and passage bytes, so it reduces to a hit-count ratio wearing a
+byte-budget costume, and it would also hold for a `scope` implemented as a path
+filter that ignored `section_range` entirely. What pins the span to the section
+is `len(narrow.hits) == 3` in the sibling test. **B17 is proven by the two tests
+as a pair, and neither proves it alone** — so the table cites them as one row
+with an "and", not as two independent confirmations.
+
+Both tests now read `result_bytes` off the recorded step rows rather than
+computing `len(repr(...))` in the test body. §1.1 sums exactly those rows into
+`retrieval_tokens`, so a reduction measured any other way would be a reduction
+in a quantity that existed only inside the test. B17 now doubles as a check on
+the instrument.
 
 ## Deferred, deliberately
 
