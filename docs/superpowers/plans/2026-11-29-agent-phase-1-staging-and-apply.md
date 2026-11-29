@@ -1441,15 +1441,28 @@ class TestReadThrough:
             assert overlay_content(session, task_id, entry) is None
 
     def test_one_task_cannot_see_another_task_overlay(self, fixture) -> None:
-        from src.agent.models import AgentTask
+        """A finished run's overlay must not leak into the next run.
+
+        The two tasks cannot both be active: the partial unique index of §3.1
+        allows one active task per project, so the realistic shape is a
+        completed run followed by a new one. An earlier draft of this test gave
+        both tasks the default `queued` status, which passed on SQLite only
+        because the partial index is Postgres-only -- and would have failed the
+        moment it ran against Postgres.
+        """
+        from src.agent.models import AgentTask, TASK_COMPLETED
 
         _, engine, project_id, entry_id, task_id = fixture
         with Session(engine) as session:
             entry = session.get(FileEntry, entry_id)
             stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
-            other = AgentTask(project_id=project_id, user_id=1, prompt="p",
-                              mode="review", max_iterations=1, max_compiles=1,
-                              max_tokens=1000)
+            first = session.get(AgentTask, task_id)
+            first.status = TASK_COMPLETED
+            session.add(first)
+
+            other = AgentTask(project_id=project_id, user_id=first.user_id,
+                              prompt="p", mode="review", max_iterations=1,
+                              max_compiles=1, max_tokens=1000)
             session.add(other)
             session.commit()
             session.refresh(other)
