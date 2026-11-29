@@ -1215,7 +1215,7 @@ def from_dicts(raw: Sequence[dict]) -> list[Replacement]:
 - [ ] **Step 4: Run them to verify they pass**
 
 Run: `cd backend && python -m pytest tests/unit/agent/test_replacements.py -q`
-Expected: PASS, 17 tests.
+Expected: PASS, 16 tests.
 
 - [ ] **Step 5: Commit**
 
