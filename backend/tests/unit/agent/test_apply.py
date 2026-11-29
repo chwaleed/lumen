@@ -531,12 +531,18 @@ class TestUndo:
             accept_task(s, task)
 
             s.delete(s.get(FileEntry, entry_id)); s.commit()
-            assert undo_available(s, task) is False
+            # Availability has to agree with what undo actually does: this run
+            # restores ch2.tex, so a False here would hide a button that works.
+            # A null id is "nothing to restore for that row", not "the run
+            # would fail" -- only a stale snapshot is the second thing.
+            assert undo_available(s, task) is True
 
             results = undo_task(s, task)
 
             assert [r.path for r in results] == ["ch2.tex"]
             assert get_latest_file_snapshot(s, other_id).content == "chapter two"
+            # Nothing recoverable left, so the button goes away.
+            assert undo_available(s, task) is False
 
     def test_a_second_undo_of_a_create_is_a_no_op(self, fx) -> None:
         # The first undo deletes the entry, which nulls both ids on the row, so
@@ -556,6 +562,25 @@ class TestUndo:
 
             assert undo_available(s, task) is False
             assert undo_task(s, task) == []
+
+    def test_a_second_undo_of_an_edit_is_a_no_op(self, fx) -> None:
+        # The edit path is where marking the row rejected earns its keep: the
+        # entry still exists, so a row left applied reaches the staleness
+        # compare against the undo's own snapshot and refuses with a conflict
+        # message about work nobody did. A no-op is the honest answer.
+        from src.agent.apply import undo_available, undo_task
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+            assert len(undo_task(s, task)) == 1
+            restored = get_latest_file_snapshot(s, entry_id).version
+
+            assert undo_available(s, task) is False
+            assert undo_task(s, task) == []
+            assert get_latest_file_snapshot(s, entry_id).version == restored
 
     def test_undo_is_unavailable_with_nothing_applied(self, fx) -> None:
         # Vacuously true over an empty row set showed a live Undo button on a

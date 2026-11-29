@@ -297,22 +297,26 @@ def undo_available(session: Session, task: AgentTask) -> bool:
     Advisory only -- `undo_task` re-checks. This exists so the UI can hide a
     button that would fail.
     """
-    rows = _applied_rows(session, task)
-    # Not vacuously true: a run with nothing applied -- never accepted, or
-    # already undone -- has nothing to undo, and a live Undo button on it
-    # promises a restoration that will not happen.
-    if not rows:
-        return False
-
-    for row in rows:
-        # ON DELETE SET NULL cleared this when the human deleted the file, so
-        # the content is unrecoverable and `undo_task` will skip the row.
+    recoverable = False
+    for row in _applied_rows(session, task):
+        # Nothing to restore for *this row*: the human deleted the file and ON
+        # DELETE SET NULL cleared the id. `undo_task` skips it and restores the
+        # rest, so it must not sink the run -- saying False here would hide a
+        # button that works.
         if row.file_entry_id is None:
-            return False
+            continue
+
+        # Restoring would destroy work done since. `undo_task` refuses the
+        # whole run on this one, so the button genuinely would fail. Different
+        # condition, different consequence: only this one is fatal.
         latest = get_latest_file_snapshot(session, row.file_entry_id)
         if latest is None or latest.id != row.applied_snapshot_id:
             return False
-    return True
+        recoverable = True
+
+    # Not vacuously true: a run with nothing left to restore -- never accepted,
+    # already undone, or every target deleted -- has nothing to offer.
+    return recoverable
 
 
 def undo_task(session: Session, task: AgentTask) -> list[AppliedFile]:
@@ -369,10 +373,11 @@ def undo_task(session: Session, task: AgentTask) -> list[AppliedFile]:
         # reads unlocked and then inserts, so FOR UPDATE here only serialises
         # two concurrent undos -- a save landing between this re-read and our
         # insert still wins. Closing it means locking `file_entries` on both
-        # paths, SERIALIZABLE, or allocating `version` in the database, and all
-        # three change `create_file_snapshot`, which every save in the product
-        # routes through. SQLAlchemy omits FOR UPDATE on SQLite, where a write
-        # transaction is exclusive anyway.
+        # paths, allocating `version` in the database, or SERIALIZABLE plus
+        # code to retry the serialization failures it raises -- none of them
+        # local, each landing on `create_file_snapshot`, which every save in
+        # the product routes through. SQLAlchemy omits FOR UPDATE on SQLite,
+        # where a write transaction is exclusive anyway.
         latest = session.exec(
             select(FileSnapshot)
             .where(FileSnapshot.file_id == row.file_entry_id)
