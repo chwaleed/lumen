@@ -19,7 +19,13 @@ from src.agent.replacements import (
 from src.core.config import Settings, get_settings
 from src.file_entries.models import FileEntry
 from src.file_snapshots.service import content_hash, get_latest_file_snapshot
-from src.shared.project_files import is_executed_by_toolchain
+from src.projects.models import Project
+from src.shared.project_files import (
+    ProjectFilesError,
+    is_executed_by_toolchain,
+    project_source_paths,
+    safe_component,
+)
 
 
 class OverlayError(Exception):
@@ -44,13 +50,33 @@ def overlay_rows(session: Session, task_id: int) -> list[AgentFileEdit]:
     )
 
 
+def entry_path(session: Session, entry: FileEntry) -> str:
+    """The project-relative path of `entry`, e.g. 'chapters/intro.tex'.
+
+    Must agree with what `project_source_paths` yields for the same entry: the
+    compile resolver matches staged content to files by this string, so if the two
+    disagree the overlay writes one file's edit into another. `session.get` reads
+    the identity map, so walking a parent chain twice in one session is not two
+    round trips.
+    """
+    parts = [entry.name]
+    parent_id = entry.parent_id
+    while parent_id is not None:
+        parent = session.get(FileEntry, parent_id)
+        if parent is None:
+            break
+        parts.append(parent.name)
+        parent_id = parent.parent_id
+    return "/".join(reversed(parts))
+
+
 def overlay_content(session: Session, task_id: int, entry: FileEntry) -> str | None:
     """What this task should see for `entry`, or None to use the snapshot.
 
     Without this, the agent edits a file, reads it back, and sees its own change
     missing -- which looks like a silent failure rather than an error.
     """
-    row = _row(session, task_id, entry.name)
+    row = _row(session, task_id, entry_path(session, entry))
     return None if row is None else row.preview_content
 
 
@@ -96,7 +122,8 @@ def stage_edit(
             f"{entry.name!r} is run by the LaTeX toolchain rather than typeset."
         )
 
-    row = _row(session, task_id, entry.name)
+    path = entry_path(session, entry)
+    row = _row(session, task_id, path)
 
     if row is None:
         snapshot = get_latest_file_snapshot(session, entry.id)
@@ -107,7 +134,7 @@ def stage_edit(
         row = AgentFileEdit(
             task_id=task_id,
             file_entry_id=entry.id,
-            path=entry.name,
+            path=path,
             op=OP_EDIT,
             edits=to_dicts([replacement]),
             preview_content=preview,
@@ -143,18 +170,26 @@ def stage_create(
     """
     settings = settings or get_settings()
 
-    if is_executed_by_toolchain(path):
-        raise OverlayError(
-            f"{path!r} is run by the LaTeX toolchain rather than typeset."
-        )
+    # `path` arrives from the model, so it is validated here rather than at
+    # materialise time: safe_component rejects traversal and separators per
+    # segment, and rejects the toolchain-executed names on any segment.
+    if not path or path.startswith("/") or path.endswith("/"):
+        raise OverlayError(f"{path!r} is not a project-relative file path.")
+    try:
+        for segment in path.split("/"):
+            safe_component(segment)
+    except ProjectFilesError as exc:
+        raise OverlayError(str(exc)) from exc
     _check_size(content, settings)
 
-    existing = session.exec(
-        select(FileEntry).where(
-            FileEntry.project_id == project_id, FileEntry.name == path
-        )
-    ).first()
-    if existing is not None:
+    # Compare against real project-relative paths. `FileEntry.name == path` would
+    # match a basename living in any folder, so a legitimate root-level create got
+    # refused because an unrelated chapters/appendix.tex existed, and a nested
+    # create was never refused at all.
+    project = session.get(Project, project_id)
+    if project is None:
+        raise OverlayError("The project this edit targets no longer exists.")
+    if path in {rel_path for _, rel_path in project_source_paths(session, project)}:
         raise OverlayError(f"{path!r} already exists; edit it instead of creating it.")
 
     if _row(session, task_id, path) is not None:

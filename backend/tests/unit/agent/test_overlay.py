@@ -7,11 +7,12 @@ silently failed.
 from pathlib import Path
 
 import pytest
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from src.agent.models import EDIT_PENDING, OP_CREATE, OP_EDIT
 from src.agent.overlay import (
     OverlayError,
+    entry_path,
     overlay_content,
     overlay_resolver,
     overlay_rows,
@@ -210,3 +211,179 @@ class TestReadThrough:
 
             resolve = overlay_resolver(session, task_id)
             assert resolve(entry) == "Goodbye world"
+
+
+def _nest(session, project_id: int, folder: str, name: str, content: str):
+    """Create project_id:/folder/name holding `content`, and return the entry."""
+    parent = session.exec(
+        select(FileEntry).where(
+            FileEntry.project_id == project_id,
+            FileEntry.name == folder,
+            FileEntry.type == "folder",
+        )
+    ).first()
+    if parent is None:
+        parent = FileEntry(project_id=project_id, name=folder, type="folder")
+        session.add(parent)
+        session.commit()
+        session.refresh(parent)
+    entry = FileEntry(project_id=project_id, name=name, type="file",
+                      parent_id=parent.id)
+    session.add(entry)
+    session.commit()
+    session.refresh(entry)
+    create_file_snapshot(session, entry.id, content)
+    session.commit()
+    return entry
+
+
+class TestNestedPaths:
+    """Two files can share a basename. The overlay must not conflate them.
+
+    `file_entries` has no unique constraint on (project_id, parent_id, name), so
+    chapters/intro.tex and appendix/intro.tex both exist in a normal thesis. An
+    overlay keyed on the basename gave them one row: an edit staged against one
+    was served to the other by the compile resolver, which silently writes the
+    wrong text into a real file.
+    """
+
+    def test_entry_path_agrees_with_project_source_paths(self, fixture) -> None:
+        _, engine, project_id, _, _ = fixture
+        with Session(engine) as session:
+            from src.projects.models import Project
+            from src.shared.project_files import project_source_paths
+
+            entry = _nest(session, project_id, "chapters", "intro.tex", "One.")
+            project = session.get(Project, project_id)
+            expected = {
+                e.id: rel for e, rel in project_source_paths(session, project)
+            }
+
+            assert entry_path(session, entry) == "chapters/intro.tex"
+            assert entry_path(session, entry) == expected[entry.id]
+
+    def test_same_basename_in_two_folders_stays_two_overlays(self, fixture) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            chapter = _nest(session, project_id, "chapters", "intro.tex", "One.")
+            appendix = _nest(session, project_id, "appendix", "intro.tex", "Two.")
+
+            stage_edit(session, task_id, chapter, Replacement("One.", "Edited."))
+            session.commit()
+
+            assert overlay_content(session, task_id, chapter) == "Edited."
+            # The bug: this returned "Edited." and the compile wrote it to
+            # appendix/intro.tex, destroying content nobody asked to change.
+            assert overlay_content(session, task_id, appendix) is None
+
+            rows = overlay_rows(session, task_id)
+            assert [r.path for r in rows] == ["chapters/intro.tex"]
+
+    def test_both_can_be_staged_independently(self, fixture) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            chapter = _nest(session, project_id, "chapters", "intro.tex", "One.")
+            appendix = _nest(session, project_id, "appendix", "intro.tex", "Two.")
+
+            stage_edit(session, task_id, chapter, Replacement("One.", "A."))
+            stage_edit(session, task_id, appendix, Replacement("Two.", "B."))
+            session.commit()
+
+            assert overlay_content(session, task_id, chapter) == "A."
+            assert overlay_content(session, task_id, appendix) == "B."
+            assert sorted(r.path for r in overlay_rows(session, task_id)) == [
+                "appendix/intro.tex",
+                "chapters/intro.tex",
+            ]
+
+    def test_the_resolver_serves_nested_files_by_path(self, fixture) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            chapter = _nest(session, project_id, "chapters", "intro.tex", "One.")
+            appendix = _nest(session, project_id, "appendix", "intro.tex", "Two.")
+            stage_edit(session, task_id, chapter, Replacement("One.", "Edited."))
+            session.commit()
+
+            resolve = overlay_resolver(session, task_id)
+            assert resolve(chapter) == "Edited."
+            assert resolve(appendix) is None
+
+
+class TestStageCreatePaths:
+    def test_a_root_create_is_allowed_when_a_subfolder_has_that_name(
+        self, fixture
+    ) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            _nest(session, project_id, "chapters", "appendix.tex", "One.")
+
+            # The basename check refused this: a legitimate root-level create was
+            # blocked by an unrelated file two folders down.
+            row = stage_create(session, task_id, project_id, "appendix.tex", "New.")
+            session.commit()
+
+            assert row.op == OP_CREATE
+            assert row.path == "appendix.tex"
+
+    def test_refuses_a_nested_path_that_already_exists(self, fixture) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            _nest(session, project_id, "chapters", "intro.tex", "One.")
+
+            # The basename check never refused this, so a create silently
+            # overwrote a real file's content at accept time.
+            with pytest.raises(OverlayError, match="already exists"):
+                stage_create(session, task_id, project_id,
+                             "chapters/intro.tex", "clobber")
+
+    def test_stages_a_nested_create(self, fixture) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            row = stage_create(session, task_id, project_id,
+                               "chapters/new.tex", "New chapter.")
+            session.commit()
+
+            assert row.path == "chapters/new.tex"
+            assert row.preview_content == "New chapter."
+
+    @pytest.mark.parametrize(
+        "bad",
+        ["../escape.tex", "chapters/../../escape.tex", "/abs.tex", "chapters/",
+         "", "chapters/latexmkrc"],
+    )
+    def test_refuses_an_unsafe_path(self, fixture, bad: str) -> None:
+        _, engine, project_id, _, task_id = fixture
+        with Session(engine) as session:
+            # `path` comes from the model, so this is a trust boundary. Before,
+            # a traversal was only caught at materialise time, by which point it
+            # had already been accepted into the project.
+            with pytest.raises(OverlayError):
+                stage_create(session, task_id, project_id, bad, "x")
+
+
+class TestAppendRefusal:
+    def test_a_refused_second_edit_leaves_the_row_untouched(self, fixture) -> None:
+        """A refusal on the append path must not half-update an existing row."""
+        _, engine, _, entry_id, task_id = fixture
+        with Session(engine) as session:
+            entry = session.get(FileEntry, entry_id)
+            row = stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
+            session.commit()
+            before_edits = len(row.edits)
+
+            with pytest.raises(NoMatch):
+                stage_edit(session, task_id, entry, Replacement("absent", "x"))
+
+            assert row.preview_content == "Goodbye world"
+            assert len(row.edits) == before_edits
+
+    def test_an_emptied_file_is_not_a_missing_overlay(self, fixture) -> None:
+        """'' and None are different answers: one is empty, one is absent."""
+        _, engine, _, entry_id, task_id = fixture
+        with Session(engine) as session:
+            entry = session.get(FileEntry, entry_id)
+            stage_edit(session, task_id, entry, Replacement("Hello world", ""))
+            session.commit()
+
+            assert overlay_content(session, task_id, entry) == ""
+            assert overlay_content(session, task_id, entry) is not None
