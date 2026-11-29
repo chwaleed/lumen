@@ -14,7 +14,7 @@ from sqlmodel import Session
 
 from src.agent.models import AgentTask
 from src.agent.overlay import overlay_creates
-from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
 from src.agent.tools.files import _list_files, file_content, resolve_entry
 from src.core.config import Settings
 
@@ -164,13 +164,16 @@ def _outline(session: Session, task: AgentTask, *, iteration: int = 0,
             rows.append((info.path, heading.line, heading.level,
                          heading.title, heading.label))
 
+    skeleton = Outline(headings=rows, has_sectioning=bool(rows))
     record_step(session, task, node="tool", iteration=iteration, tool_name="outline",
                 tool_input={},
                 # §1.1 needs the COST of retrieval, and a row count cannot be
-                # turned back into tokens after the fact.
+                # turned back into tokens after the fact. Through the shared
+                # helper, not len(repr(...)): a repr counts Python's own quoting
+                # and tuple punctuation, which never reaches the model.
                 tool_output={"headings": len(rows),
-                             "result_bytes": len(repr(rows).encode("utf-8"))})
-    return Outline(headings=rows, has_sectioning=bool(rows))
+                             "result_bytes": result_bytes(skeleton)})
+    return skeleton
 
 
 def outline(ctx: ToolContext, *, settings: Settings | None = None) -> Outline:

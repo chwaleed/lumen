@@ -7,7 +7,7 @@ from sqlmodel import Session, select
 from src.agent.models import EDIT_REJECTED, AgentStep, AgentTask
 from src.agent.overlay import stage_create, stage_edit
 from src.agent.replacements import Replacement
-from src.agent.tools.base import ToolError
+from src.agent.tools.base import ToolError, result_bytes
 from src.agent.tools.files import FileInfo, list_files, read_file
 from src.file_entries.models import FileEntry
 from src.file_snapshots.service import create_file_snapshot, get_latest_file_snapshot
@@ -215,8 +215,14 @@ class TestReadFile:
         assert step.tool_name == "read_file"
         assert step.tool_output["content_sha256"] == got.content_sha256
         assert step.tool_output["version"] == got.version
-        # The COST of retrieval, which a line count cannot be turned back into.
-        assert step.tool_output["result_bytes"] == len(b"Hello world")
+        # The COST of retrieval, which a line count cannot be turned back into
+        # -- and the WHOLE result, through the one helper the other four
+        # recorders use, because §1.1 sums all five into `retrieval_tokens`.
+        # Catches a recorder that counts its own idea of the payload: this used
+        # to count the slice alone, so the path, version and hash the model is
+        # also handed were free.
+        assert step.tool_output["result_bytes"] == result_bytes(got)
+        assert step.tool_output["result_bytes"] > len(b"Hello world")
 
     def test_an_unknown_path_is_a_tool_error_naming_it(self, ctx) -> None:
         # Catches a lookup that returns None or raises a bare AttributeError,

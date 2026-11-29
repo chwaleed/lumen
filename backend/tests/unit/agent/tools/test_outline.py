@@ -12,7 +12,7 @@ from sqlmodel import Session, select
 from src.agent.models import AgentStep, AgentTask
 from src.agent.overlay import stage_create, stage_edit
 from src.agent.replacements import Replacement
-from src.agent.tools.base import ToolError
+from src.agent.tools.base import ToolError, result_bytes
 from src.agent.tools.files import resolve_entry
 from src.agent.tools.outline import Heading, outline, parse_outline
 from src.file_entries.models import FileEntry
@@ -202,6 +202,10 @@ class TestOutlineTool:
         assert step.tool_output["headings"] == len(got.headings) == 1
         # Bytes, not rows: a row count cannot be turned back into tokens after
         # the fact, so §1.1's cost/benefit rule is unmeasurable without this.
+        # Through the shared helper, because all five recorders are summed:
+        # this used to be len(repr(rows)), which charges for Python's quoting
+        # and tuple punctuation and so overcounted while `search` undercounted.
+        assert step.tool_output["result_bytes"] == result_bytes(got)
         assert step.tool_output["result_bytes"] >= len(b"main.tex") + len(b"Top")
 
     def test_refuses_when_the_task_is_gone(self, ctx) -> None:

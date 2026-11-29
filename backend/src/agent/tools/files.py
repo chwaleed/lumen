@@ -7,7 +7,7 @@ from sqlmodel import Session
 
 from src.agent.models import AgentTask
 from src.agent.overlay import entry_path, overlay_content, overlay_creates
-from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
 from src.core.config import Settings, get_settings
 from src.file_entries.models import FileEntry
 from src.file_entries.service import list_project_files
@@ -212,6 +212,8 @@ def _read_file(
                 f"{settings.agent_max_read_bytes} byte ceiling. Ask for fewer lines."
             )
 
+    read = FileRead(path=path, content=slice_text, start_line=start, end_line=end,
+                    total_lines=len(lines), version=version, content_sha256=whole_hash)
     record_step(
         session, task, node="tool", iteration=iteration, tool_name="read_file",
         tool_input={"path": path, "offset": offset, "limit": limit},
@@ -219,11 +221,12 @@ def _read_file(
         # version, so drift detection does not care how the agent paged.
         tool_output={"path": path, "version": version, "content_sha256": whole_hash,
                      # §1.1 needs the COST of retrieval, and a row count cannot be
-                     # turned back into bytes after the fact.
-                     "result_bytes": len(slice_text.encode("utf-8"))},
+                     # turned back into bytes after the fact. Over the whole
+                     # result, via the shared helper, because the five recorders
+                     # are summed together -- see `result_bytes`.
+                     "result_bytes": result_bytes(read)},
     )
-    return FileRead(path=path, content=slice_text, start_line=start, end_line=end,
-                    total_lines=len(lines), version=version, content_sha256=whole_hash)
+    return read
 
 
 def read_file(ctx: ToolContext, path: str, offset: int | None = None,

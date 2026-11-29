@@ -1,6 +1,8 @@
 """What every tool shares: its error type and how a call becomes a step row."""
 from __future__ import annotations
 
+import dataclasses
+import json
 from collections.abc import Callable
 from contextlib import AbstractContextManager as ContextManager
 from dataclasses import dataclass
@@ -46,6 +48,52 @@ class ToolError(Exception):
     def __init__(self, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+
+
+def _jsonable(value: object) -> object:
+    """A tool result as JSON. Honours `as_dict` before falling back to the fields.
+
+    `as_dict` first because `Diagnostic` defines one that deliberately OMITS
+    `raw` -- the verbatim log text `read_log`'s whole security argument keeps
+    away from the model. `dataclasses.asdict` would put it back and count bytes
+    the instrument exists to prove absent.
+    """
+    as_dict = getattr(value, "as_dict", None)
+    if callable(as_dict):
+        return as_dict()
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    raise TypeError(f"{type(value).__name__} is not a tool result shape.")
+
+
+def result_bytes(result: object) -> int:
+    """How many bytes of `result` will occupy the model's context.
+
+    ONE definition for all five recorders, because §1.1 SUMS their
+    `result_bytes` into `retrieval_tokens` to judge whether retrieval earns its
+    cost -- and until this existed the sum added up four different
+    measurements. `read_file` counted the slice it returned; `search` counted
+    hit TEXT and dropped the path, line number and bucket around it (~40 B a
+    hit, so a 200-hit search undercounted by ~8 KB); `outline`, `locate` and
+    `read_log` counted `len(repr(...))`, which is Python punctuation, quoting
+    and a repeated field name per record that the model never sees. The error
+    did not even have a consistent sign, so the instrument could not support
+    the one decision it exists for.
+
+    JSON is the serialisation, and compactly, because that is the form a tool
+    result crosses into context in: Phase 3 hands the model a tool_result
+    block, and `AgentStep.tool_output` is itself a JSON column. So the number
+    is the WHOLE result object, not the one field a tool happens to think of as
+    its payload -- a search hit's path is as much context as its text.
+
+    An approximation of tokens and not a count of them, deliberately: a
+    tokeniser would make every tool call depend on a model vocabulary, and
+    there is no model anywhere in this package by design. Bytes are monotone in
+    tokens, which is all a cost/benefit ratio needs.
+    """
+    return len(
+        json.dumps(result, default=_jsonable, separators=(",", ":")).encode("utf-8")
+    )
 
 
 def next_seq(session: Session, task_id: int) -> int:

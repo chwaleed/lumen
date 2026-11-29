@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 from sqlmodel import Session, select
 
-from src.agent.models import AgentTask, TASK_QUEUED
+from src.agent.models import AgentStep, AgentTask, TASK_QUEUED
 from src.agent.tools import (
     edit_file,
     locate,
@@ -85,6 +85,24 @@ def _hit_lines(hits) -> list[int]:
     return [hit.line_number for hit in hits]
 
 
+def _spent(ctx) -> int:
+    """`result_bytes` off the step the last tool call recorded.
+
+    Measured from the TRANSCRIPT rather than recomputed here, which is the
+    point: §1.1 sums these rows into `retrieval_tokens`, so a reduction proven
+    against a `len(repr(...))` in a test body would be a reduction in a
+    quantity that exists nowhere outside this file. Reading the recorded number
+    makes B17 double as a check on the instrument it claims to be about.
+    """
+    with ctx.session() as session:
+        last = session.exec(
+            select(AgentStep)
+            .where(AgentStep.task_id == ctx.task_id)
+            .order_by(AgentStep.seq.desc())
+        ).first()
+        return last.tool_output["result_bytes"]
+
+
 class TestTwoStageRetrieval:
     """§4.2's retrieval path, on the five-chapter fixture.
 
@@ -128,33 +146,40 @@ class TestTwoStageRetrieval:
         still saved on iteration 25.
         """
         skeleton = outline(big_search_ctx)
+        outline_bytes = _spent(big_search_ctx)
         target = next(h for h in skeleton.headings if "Widgets" in h[3])
         narrow = search(big_search_ctx, "widget", scope=(target[0], target[1]))
-        passage = read_file(big_search_ctx, narrow.hits[0].path,
-                            offset=max(1, narrow.hits[0].line_number - 2), limit=5)
+        narrow_bytes = _spent(big_search_ctx)
+        read_file(big_search_ctx, narrow.hits[0].path,
+                  offset=max(1, narrow.hits[0].line_number - 2), limit=5)
+        passage_bytes = _spent(big_search_ctx)
 
-        whole = sum(len(read_file(big_search_ctx, p).content.encode("utf-8"))
-                    for p in ("chapters/one.tex", "chapters/two.tex",
-                              "chapters/three.tex"))
-        outline_bytes = len(repr(skeleton.headings).encode("utf-8"))
-        passage_bytes = len(passage.content.encode("utf-8"))
-        spent = (outline_bytes
-                 + len(repr(narrow.hits).encode("utf-8"))
-                 + passage_bytes)
+        whole = 0
+        for p in ("chapters/one.tex", "chapters/two.tex", "chapters/three.tex"):
+            read_file(big_search_ctx, p)
+            whole += _spent(big_search_ctx)
+
+        # Measured: 1,436 bytes spent against a 7,819 budget (23,457 / 3).
+        spent = outline_bytes + narrow_bytes + passage_bytes
         assert spent < whole / 3
 
         # The same budget spent WITHOUT scoping, because `spent < whole / 3`
-        # does not discriminate on its own: measured here, an unscoped search
-        # costs ~6.1 KB against a ~7.6 KB budget, so an implementation that
-        # ignored `scope` entirely would pass the assertion above. That is the
-        # shape of test this project keeps catching -- green for a reason that
-        # is not the claim. The claim is the RATIO, so it is asserted directly:
-        # scoping is what makes the fine stage cheap, and it has to earn the
-        # same factor of three against the thing it replaces.
-        flat = search(big_search_ctx, "widget")
-        flat_spent = (outline_bytes
-                      + len(repr(flat.hits).encode("utf-8"))
-                      + passage_bytes)
+        # does not discriminate on its own: an unscoped search costs 6,348
+        # bytes against that 7,819, so an implementation that ignored `scope`
+        # entirely would pass the assertion above. That is the shape of test
+        # this project keeps catching -- green for a reason that is not the
+        # claim. The claim is the RATIO, so it is asserted directly: scoping is
+        # what makes the fine stage cheap, and it has to earn the same factor
+        # of three against the thing it replaces.
+        #
+        # IT STILL DOES NOT PIN THE SPAN. Both sides carry the same outline and
+        # passage bytes, so this reduces to a hit-count ratio in a byte-budget
+        # costume, and it would also hold for a `scope` that filtered by path
+        # and ignored `section_range` entirely. What pins the span is
+        # `len(narrow.hits) == 3` in the sibling test above. B17 is proven by
+        # the PAIR of tests; neither half proves it alone.
+        search(big_search_ctx, "widget")
+        flat_spent = outline_bytes + _spent(big_search_ctx) + passage_bytes
         assert spent < flat_spent / 3
 
 

@@ -5,7 +5,13 @@ import pytest
 from sqlmodel import Session, select
 
 from src.agent.models import AgentStep, AgentTask
-from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.agent.tools.base import (
+    ToolContext,
+    ToolError,
+    record_step,
+    result_bytes,
+)
+from src.compiles.log_parser import Diagnostic
 
 
 class TestRecordStep:
@@ -94,3 +100,51 @@ class TestToolContext:
                            session_factory=lambda: Session(engine),
                            settings=settings)
         assert bare.iteration == 0
+
+
+class TestResultBytes:
+    """The §1.1 instrument. Five recorders sum into it, so it has to mean one thing."""
+
+    def test_it_counts_json_and_not_a_python_repr(self) -> None:
+        """Catches the shipped implementations: three of the five recorders used
+        len(repr(...)), which counts Python's quoting, its `', '` separators and
+        a repeated field name per record -- none of which the model ever sees.
+        The repr of this value is 17 bytes against JSON's 11."""
+        assert result_bytes(("chapters/one.tex", 3)) == len(b'["chapters/one.tex",3]')
+        assert result_bytes(("a", 1)) < len(repr(("a", 1)).encode("utf-8"))
+
+    def test_a_dataclass_counts_every_field_the_model_is_handed(self) -> None:
+        """Catches a recorder counting its own idea of the payload: `search`
+        counted hit TEXT only, so the path, line number and bucket -- ~40 bytes
+        of context per hit -- were free. A 200-hit search undercounted ~8 KB."""
+        @dataclasses.dataclass(frozen=True)
+        class Hitish:
+            path: str
+            line_number: int
+            line: str
+
+        hit = Hitish(path="chapters/one.tex", line_number=42, line="a widget")
+        # Exact, not a lower bound: a bound loose enough to survive is also
+        # loose enough for a helper that serialises one field per record to
+        # clear, which was tried against this test and passed it.
+        assert result_bytes([hit]) == len(
+            b'[{"path":"chapters/one.tex","line_number":42,"line":"a widget"}]')
+
+    def test_a_diagnostic_does_not_charge_for_the_raw_log_it_withholds(self) -> None:
+        """Catches `dataclasses.asdict` without the `as_dict` preference.
+        `Diagnostic.raw` is verbatim log text, which read_log exists to keep
+        away from the model -- counting it would make the instrument report
+        context that is deliberately never sent."""
+        lean = Diagnostic(severity="error", message="Undefined control sequence.")
+        fat = dataclasses.replace(lean, raw="! Undefined control sequence." * 200)
+
+        assert result_bytes([fat]) == result_bytes([lean])
+        assert result_bytes([lean]) < len(fat.raw.encode("utf-8"))
+
+    def test_an_unserialisable_result_raises_rather_than_recording_a_wrong_number(
+            self) -> None:
+        """A silent fallback would let a new tool record a number that is not
+        the thing being summed, which is how the instrument broke the first
+        time. Loud is the only safe direction for a measurement."""
+        with pytest.raises(TypeError):
+            result_bytes(object())

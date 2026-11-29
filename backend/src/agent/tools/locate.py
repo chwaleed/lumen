@@ -16,7 +16,7 @@ from pathlib import Path
 from sqlmodel import Session, select
 
 from src.agent.models import AgentTask
-from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
 from src.compiles.models import STATUS_SUCCESS, CompileJob
 from src.compiles.service import output_path
 from src.core.config import Settings
@@ -144,16 +144,20 @@ def _locate(
     ).first()
     stale = bool(newest_snapshot and job.created_at and newest_snapshot > job.created_at)
 
-    record_step(session, task, node="tool", iteration=iteration, tool_name="locate",
-                tool_input={"page": page},
-                tool_output={"positions": len(positions), "stale": stale,
-                             "result_bytes": len(repr(positions).encode("utf-8"))})
-    return Located(
+    located = Located(
         positions=positions,
         stale=stale,
         reason=("The file has changed since this page index was built; line numbers "
                 "may have moved." if stale else None),
     )
+    record_step(session, task, node="tool", iteration=iteration, tool_name="locate",
+                tool_input={"page": page},
+                # Over the whole result through the shared helper: `reason` is
+                # prose the model reads and pays for, and a repr of the tuples
+                # alone counted neither it nor the Python punctuation honestly.
+                tool_output={"positions": len(positions), "stale": stale,
+                             "result_bytes": result_bytes(located)})
+    return located
 
 
 def locate(ctx: ToolContext, page: int, *, settings: Settings | None = None) -> Located:

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from sqlmodel import Session, select
 
 from src.agent.models import AgentTask
-from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
 from src.compiles.log_parser import Diagnostic, parse_log
 from src.compiles.models import TERMINAL_STATUSES, CompileJob
 from src.compiles.service import create_job, output_path, read_log_text
@@ -156,8 +156,11 @@ def _read_log(
         tool_output={"job_id": None if job is None else job.id,
                      "diagnostics": len(diagnostics),
                      # §1.1 needs the cost of retrieval, and a count cannot be
-                     # turned back into bytes after the fact.
-                     "result_bytes": len(repr(diagnostics).encode("utf-8"))},
+                     # turned back into bytes after the fact. The shared helper
+                     # serialises a Diagnostic through its own `as_dict`, which
+                     # omits `raw` -- so the number counts what the model is
+                     # given and not the log text this tool refuses to hand it.
+                     "result_bytes": result_bytes(diagnostics)},
     )
     return diagnostics
 

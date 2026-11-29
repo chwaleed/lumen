@@ -20,7 +20,7 @@ from sqlmodel import Session
 
 from src.agent.models import AgentTask
 from src.agent.overlay import overlay_creates
-from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
 from src.agent.tools.files import _list_files, file_content, resolve_entry
 from src.agent.tools.outline import SECTION_LEVELS, Heading, parse_outline
 from src.core.config import Settings, get_settings
@@ -172,17 +172,19 @@ def _search(
     capped = len(hits) > cap
     hits = hits[:cap]
 
+    found = SearchResult(hits=hits, capped=capped)
     record_step(
         session, task, node="tool", iteration=iteration, tool_name="search",
         tool_input={"pattern": pattern, "scope": list(scope) if scope else None,
                     "path_glob": path_glob, "max_results": cap},
         # §1.1 needs the COST of retrieval, and a row count cannot be turned
-        # back into tokens after the fact. Counted over what was returned,
-        # because that is what enters context.
+        # back into tokens after the fact. Over the whole result and not the hit
+        # text alone: a hit's path, line number and bucket are ~40 bytes of
+        # context each, which undercounted a 200-hit search by ~8 KB.
         tool_output={"hits": len(hits), "capped": capped,
-                     "result_bytes": sum(len(hit.line.encode("utf-8")) for hit in hits)},
+                     "result_bytes": result_bytes(found)},
     )
-    return SearchResult(hits=hits, capped=capped)
+    return found
 
 
 def search(

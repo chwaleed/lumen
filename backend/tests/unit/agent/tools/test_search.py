@@ -12,7 +12,7 @@ from sqlmodel import select
 from src.agent.models import AgentStep, AgentTask
 from src.agent.overlay import stage_edit
 from src.agent.replacements import Replacement
-from src.agent.tools.base import ToolError
+from src.agent.tools.base import ToolError, result_bytes
 from src.agent.tools.files import resolve_entry
 from src.agent.tools.outline import parse_outline
 from src.agent.tools.search import (
@@ -214,6 +214,12 @@ class TestScoping:
         # A row count cannot be turned back into tokens after the fact, so
         # §1.1's cost/benefit rule is unmeasurable without the byte count --
         # and it must count the hits RETURNED, not the ones found and dropped.
-        assert step.tool_output["result_bytes"] == sum(
+        assert step.tool_output["result_bytes"] == result_bytes(got)
+        # STRICTLY greater than the hit text, which is what this recorder used
+        # to count on its own: a hit's path, line number and bucket are ~40
+        # bytes of context each, so counting the text alone undercounted a
+        # 200-hit search by ~8 KB -- in the opposite direction to the other
+        # four recorders' error, which is why the sum meant nothing.
+        assert step.tool_output["result_bytes"] > sum(
             len(hit.line.encode("utf-8")) for hit in got.hits)
         assert step.tool_output["capped"] is True
