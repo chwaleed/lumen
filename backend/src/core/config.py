@@ -147,7 +147,12 @@ class Settings(BaseSettings):
         default="--security-opt=no-new-privileges",
         alias="COMPILE_SECURITY_OPT",
     )
-    
+
+    # Agent. A staged edit's result has to fit in a file a human will read; this
+    # is also the ceiling the overlay refuses rather than truncates.
+    agent_max_file_bytes: int = Field(default=1_048_576, alias="AGENT_MAX_FILE_BYTES")
+
+
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
