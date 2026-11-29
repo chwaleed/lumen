@@ -11,6 +11,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    false,
     func,
 )
 from sqlmodel import Field, SQLModel
@@ -99,8 +100,10 @@ class AgentTask(SQLModel, table=True):
 
     # The instrument behind the cost/benefit rule in the spec.
     retrieval_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    # sa.false() rather than the string "false": the migration renders it that
+    # way, and a textual difference is drift as far as autogenerate is concerned.
     retrieval_missed: bool = Field(default=False, sa_column=Column(
-        Boolean, nullable=False, server_default="false"))
+        Boolean, nullable=False, server_default=false()))
 
     halt_reason: str | None = Field(default=None, sa_column=Column(String(500), nullable=True))
     summary: str | None = Field(default=None, sa_column=Column(Text, nullable=True))

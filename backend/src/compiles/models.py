@@ -37,6 +37,8 @@ class CompileJob(SQLModel, table=True):
         Index("idx_compile_jobs_project_created", "project_id", "created_at"),
         # Claiming the next job scans queued rows oldest first.
         Index("idx_compile_jobs_status_created", "status", "created_at"),
+        # An agent run's builds, so the UI can separate them from a user's own.
+        Index("idx_compile_jobs_agent_task", "agent_task_id"),
     )
 
     id: int | None = Field(default=None, sa_column=Column(Integer, primary_key=True))
@@ -87,9 +89,15 @@ class CompileJob(SQLModel, table=True):
     )
 
     # Set when the agent submitted this build, so it is traceable to its run and
-    # the UI can tell an agent build from a user's own.
+    # the UI can tell an agent build from a user's own. SET NULL, not CASCADE:
+    # deleting a run must not delete the compile history it produced.
     agent_task_id: int | None = Field(
-        default=None, sa_column=Column(Integer, nullable=True)
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("agent_tasks.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
     )
 
     # Why a job ended the way it did, when the log cannot say.

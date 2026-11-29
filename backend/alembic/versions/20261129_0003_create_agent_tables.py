@@ -128,13 +128,30 @@ def upgrade() -> None:
 
     # compile_jobs gains the back-reference so an agent build is traceable to its
     # run and the UI can tell one from a user's own.
-    op.add_column("compile_jobs", sa.Column("agent_task_id", sa.Integer(), nullable=True))
+    #
+    # The foreign key goes in now, while the column is guaranteed all-NULL and
+    # the constraint is therefore free. Added in a later revision, ADD CONSTRAINT
+    # would have to validate existing rows, and one dangling id would make the
+    # revision fail -- which, with migrations running at startup, is a boot
+    # failure. SET NULL, not CASCADE: deleting a run must not delete the compile
+    # history it produced.
+    #
+    # Batch mode because SQLite cannot ALTER TABLE ADD CONSTRAINT; on Postgres
+    # batch_alter_table is a plain ALTER.
+    with op.batch_alter_table("compile_jobs") as batch_op:
+        batch_op.add_column(sa.Column("agent_task_id", sa.Integer(), nullable=True))
+        batch_op.create_foreign_key(
+            "fk_compile_jobs_agent_task_id", "agent_tasks",
+            ["agent_task_id"], ["id"], ondelete="SET NULL",
+        )
     op.create_index("idx_compile_jobs_agent_task", "compile_jobs", ["agent_task_id"])
 
 
 def downgrade() -> None:
     op.drop_index("idx_compile_jobs_agent_task", table_name="compile_jobs")
-    op.drop_column("compile_jobs", "agent_task_id")
+    with op.batch_alter_table("compile_jobs") as batch_op:
+        batch_op.drop_constraint("fk_compile_jobs_agent_task_id", type_="foreignkey")
+        batch_op.drop_column("agent_task_id")
     op.drop_index("uq_agent_file_edits_task_path", table_name="agent_file_edits")
     op.drop_table("agent_file_edits")
     op.drop_index("uq_agent_steps_task_seq", table_name="agent_steps")
