@@ -1925,6 +1925,52 @@ class TestProjectCeiling:
             assert get_latest_file_snapshot(s, entry_id).version == before
 
 
+class TestAtomicWithinTheSubset:
+    def test_nothing_persists_when_a_later_write_fails(self, fx, monkeypatch) -> None:
+        """A9. One transaction over the chosen subset.
+
+        This guards a regression rather than proving SQLAlchemy works. The
+        natural "fix" when debugging accept is to commit inside the loop, and
+        that would make a half-applied run reachable with nothing noticing --
+        which is the one state the overlay design exists to make unreachable.
+        """
+        from src.agent import apply as apply_module
+
+        _, engine, project_id, entry_id, task_id = fx
+        with Session(engine) as s:
+            other = FileEntry(project_id=project_id, name="ch2.tex", type="file")
+            s.add(other); s.commit(); s.refresh(other)
+            create_file_snapshot(s, other.id, "chapter two")
+            s.commit()
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            stage_edit(s, task_id, other, Replacement("two", "TWO"))
+            s.commit()
+            before = {r.id for r in s.exec(select(FileSnapshot)).all()}
+            task = s.get(AgentTask, task_id)
+
+            # accept_task orders by path, so ch2.tex is written first and
+            # main.tex is the one that blows up.
+            calls = {"n": 0}
+            real = apply_module.create_file_snapshot
+
+            def explode(session, file_id, content):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("simulated failure on the second write")
+                return real(session, file_id, content)
+
+            monkeypatch.setattr(apply_module, "create_file_snapshot", explode)
+
+            with pytest.raises(RuntimeError):
+                accept_task(s, task)
+            s.rollback()
+
+            after = {r.id for r in s.exec(select(FileSnapshot)).all()}
+            assert after == before, "a partial accept reached the database"
+            rows = {r.path: r.status for r in s.exec(select(AgentFileEdit)).all()}
+            assert rows == {"main.tex": EDIT_PENDING, "ch2.tex": EDIT_PENDING}
+
+
 class TestAppendOnly:
     def test_accept_never_mutates_or_deletes_a_snapshot(self, fx) -> None:
         _, engine, _, entry_id, task_id = fx
@@ -2608,7 +2654,7 @@ not met and Phase 2 does not start.
 | A6 | Human edit elsewhere is not a conflict | `test_applies_and_flags_that_it_differs...` | |
 | A7 | Same-region edit conflicts, writes nothing | `test_a_vanished_region_conflicts...` | |
 | A8 | Per-file accept survives one conflict | `test_one_conflict_does_not_sink_the_others` | |
-| A9 | Atomic within the subset | `test_refuses_to_exceed_the_project_byte_ceiling` + review of `accept_task` | |
+| A9 | Atomic within the subset | `test_nothing_persists_when_a_later_write_fails` | |
 | A10 | Project ceiling refused | `test_refuses_to_exceed_the_project_byte_ceiling` | |
 | A11 | Reject leaves no trace | `test_marks_rows_rejected_and_leaves...` | |
 | A12 | Undo restores by writing new rows | `test_restores_content_by_writing_a_new_snapshot`, `test_undo_never_deletes_a_snapshot` | |
@@ -2675,9 +2721,10 @@ defined in Task 5 and returned by `reject_task` and `undo_task` in Task 6.
 `content_hash` comes from `src.file_snapshots.service`, where it already
 exists. `EDIT_*`, `TASK_*`, `OP_*` constants are defined in Task 2.
 
-**One known gap, deliberate.** A9 (atomicity within a subset) is asserted by
-code review plus the ceiling test rather than by a fault-injection test, because
-forcing a mid-transaction failure cleanly needs a mock that would test SQLAlchemy
-rather than this code. If the reviewer wants it proven, the cheapest honest
-version is a test that patches `create_file_snapshot` to raise on its second
-call and asserts no snapshot survives — add it rather than waving at it.
+**No known gaps.** A9 (atomicity within a subset) is proven by fault
+injection in `test_nothing_persists_when_a_later_write_fails`. An earlier draft
+of this plan left it to code review on the grounds that the property is really
+SQLAlchemy's. That reasoning was wrong about what the test is for: its value is
+as a regression guard, because the natural "fix" when debugging accept is to
+commit inside the loop, and that would make a half-applied run reachable with
+nothing noticing.
