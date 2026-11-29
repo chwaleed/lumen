@@ -214,15 +214,37 @@ def materialise_for_job(
     )
 
 
-def running_jobs_per_user(session: Session) -> dict[int, int]:
-    """How many compiles each user currently has in flight."""
+def running_jobs_per_user_split(session: Session) -> dict[int, tuple[int, int]]:
+    """In-flight compiles per user, as (interactive, agent).
+
+    Counted in Python rather than with a CASE in the GROUP BY, because the same
+    query has to run on SQLite in the suite and Postgres in production, and a
+    two-column fold is cheaper to read than a dialect-safe CASE.
+    """
     rows = session.exec(
-        select(Project.user_id, func.count(CompileJob.id))
+        select(Project.user_id, CompileJob.agent_task_id)
         .join(CompileJob, CompileJob.project_id == Project.id)
         .where(CompileJob.status == STATUS_RUNNING)
-        .group_by(Project.user_id)
     ).all()
-    return {user_id: int(count) for user_id, count in rows}
+    out: dict[int, tuple[int, int]] = {}
+    for user_id, agent_task_id in rows:
+        interactive, agent = out.get(user_id, (0, 0))
+        if agent_task_id is None:
+            out[user_id] = (interactive + 1, agent)
+        else:
+            out[user_id] = (interactive, agent + 1)
+    return out
+
+
+def running_jobs_per_user(session: Session) -> dict[int, int]:
+    """How many compiles each user currently has in flight.
+
+    Kept as a wrapper over the split rather than changed in place: it has
+    existing consumers that want a plain count, and this way there is still
+    exactly one query behind both.
+    """
+    return {user: interactive + agent
+            for user, (interactive, agent) in running_jobs_per_user_split(session).items()}
 
 
 def claim_next_job(session: Session, settings: Settings | None = None) -> CompileJob | None:
@@ -237,11 +259,21 @@ def claim_next_job(session: Session, settings: Settings | None = None) -> Compil
     refuses `FOR UPDATE` against the nullable side of an outer join, and that
     path could not be covered by a suite that runs on SQLite -- so candidates are
     read first, filtered in Python, and only the chosen row is locked.
+
+    The limit is per partition: `compile_max_concurrent_per_user` interactive
+    compiles PLUS `agent_max_concurrent_compiles_per_user` agent ones, so a
+    user's ceiling is three rather than two. Deliberate. Sharing one pool would
+    let a running agent starve the user's own Compile button -- the one thing
+    they are most likely to press while watching the agent work -- and the
+    alternative to the extra slot is a feature that makes the editor feel broken
+    while it runs.
     """
-    limit = (settings or get_settings()).compile_max_concurrent_per_user
+    settings = settings or get_settings()
+    interactive_limit = settings.compile_max_concurrent_per_user
+    agent_limit = settings.agent_max_concurrent_compiles_per_user
 
     candidates = session.exec(
-        select(CompileJob.id, Project.user_id)
+        select(CompileJob.id, Project.user_id, CompileJob.agent_task_id)
         .join(Project, Project.id == CompileJob.project_id)
         .where(CompileJob.status == STATUS_QUEUED)
         .order_by(CompileJob.created_at, CompileJob.id)
@@ -250,10 +282,15 @@ def claim_next_job(session: Session, settings: Settings | None = None) -> Compil
     if not candidates:
         return None
 
-    in_flight = running_jobs_per_user(session)
+    in_flight = running_jobs_per_user_split(session)
     chosen_id: int | None = None
-    for job_id, user_id in candidates:
-        if in_flight.get(user_id, 0) < limit:
+    for job_id, user_id, agent_task_id in candidates:
+        interactive, agent = in_flight.get(user_id, (0, 0))
+        if agent_task_id is None:
+            if interactive < interactive_limit:
+                chosen_id = job_id
+                break
+        elif agent < agent_limit:
             chosen_id = job_id
             break
 

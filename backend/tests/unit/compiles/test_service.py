@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from sqlmodel import Session, SQLModel
 
+from src.agent.models import TASK_QUEUED, AgentTask
 from src.auth.models import User
 from src.compiles import models as _compile_models  # noqa: F401
 from src.compiles.models import STATUS_QUEUED, STATUS_RUNNING, CompileJob
@@ -19,6 +20,7 @@ from src.compiles.service import (
     reap_stale_jobs,
     resolve_root_tex,
     running_jobs_per_user,
+    running_jobs_per_user_split,
 )
 from src.core.config import Settings
 from src.core.security import utc_now
@@ -589,6 +591,100 @@ class TestPerUserConcurrency:
         claim_next_job(compile_session, settings)
 
         assert running_jobs_per_user(compile_session) == {user.id: 2}
+
+
+def _agent_task(session: Session, project: Project, user: User) -> AgentTask:
+    task = AgentTask(project_id=project.id, user_id=user.id, prompt="p", mode="review",
+                     status=TASK_QUEUED, max_iterations=25, max_compiles=20,
+                     max_tokens=2_000_000)
+    session.add(task)
+    session.commit()
+    session.refresh(task)
+    return task
+
+
+def _insert_jobs(session: Session, project: Project, status: str, *,
+                 count: int = 1, agent_task_id: int | None = None) -> list[int]:
+    """Jobs in `status`, inserted rather than claimed: claiming is under test."""
+    ids = []
+    for _ in range(count):
+        job = CompileJob(project_id=project.id, engine="pdflatex", status=status,
+                         agent_task_id=agent_task_id)
+        session.add(job)
+        session.commit()
+        session.refresh(job)
+        ids.append(job.id)
+    return ids
+
+
+class TestClaimPartition:
+    """Agent compiles get their own slot, so neither kind starves the other."""
+
+    def test_an_agent_job_is_claimable_while_the_user_is_at_the_interactive_limit(
+        self, compile_session: Session
+    ) -> None:
+        settings = Settings(database_url="sqlite:///:memory:")
+        user = _user(compile_session, "atlimit@example.com")
+        project = _project_for(compile_session, user)
+        task = _agent_task(compile_session, project, user)
+        # Two interactive running is the whole interactive allowance. An agent
+        # job must still claim, or watching the agent work and pressing Compile
+        # block each other.
+        _insert_jobs(compile_session, project, STATUS_RUNNING, count=2)
+        agent_job = _insert_jobs(
+            compile_session, project, STATUS_QUEUED, agent_task_id=task.id)[0]
+
+        claimed = claim_next_job(compile_session, settings)
+
+        assert claimed is not None
+        assert claimed.id == agent_job
+
+    def test_a_second_agent_job_waits_while_an_interactive_one_claims(
+        self, compile_session: Session
+    ) -> None:
+        settings = Settings(database_url="sqlite:///:memory:")
+        user = _user(compile_session, "agentbusy@example.com")
+        project = _project_for(compile_session, user)
+        task = _agent_task(compile_session, project, user)
+        _insert_jobs(compile_session, project, STATUS_RUNNING, agent_task_id=task.id)
+        # Queued first, so an unpartitioned claim -- which sees one job in
+        # flight and a limit of two -- would take this one.
+        _insert_jobs(compile_session, project, STATUS_QUEUED, agent_task_id=task.id)
+        interactive = _insert_jobs(compile_session, project, STATUS_QUEUED)[0]
+
+        claimed = claim_next_job(compile_session, settings)
+
+        # The agent is at its limit of one; the user is nowhere near theirs.
+        assert claimed is not None
+        assert claimed.id == interactive
+
+    def test_nothing_is_claimed_when_both_partitions_are_full(
+        self, compile_session: Session
+    ) -> None:
+        settings = Settings(database_url="sqlite:///:memory:")
+        user = _user(compile_session, "bothfull@example.com")
+        project = _project_for(compile_session, user)
+        task = _agent_task(compile_session, project, user)
+        _insert_jobs(compile_session, project, STATUS_RUNNING, count=2)
+        _insert_jobs(compile_session, project, STATUS_RUNNING, agent_task_id=task.id)
+        _insert_jobs(compile_session, project, STATUS_QUEUED)
+        _insert_jobs(compile_session, project, STATUS_QUEUED, agent_task_id=task.id)
+
+        # Three is the ceiling, not two: 2 interactive plus 1 agent.
+        assert claim_next_job(compile_session, settings) is None
+
+    def test_running_jobs_per_user_still_returns_a_total(
+        self, compile_session: Session
+    ) -> None:
+        user = _user(compile_session, "split@example.com")
+        project = _project_for(compile_session, user)
+        task = _agent_task(compile_session, project, user)
+        _insert_jobs(compile_session, project, STATUS_RUNNING)
+        _insert_jobs(compile_session, project, STATUS_RUNNING, agent_task_id=task.id)
+
+        # The wrapper keeps existing consumers working.
+        assert running_jobs_per_user(compile_session)[user.id] == 2
+        assert running_jobs_per_user_split(compile_session)[user.id] == (1, 1)
 
 
 class TestProjectSize:
