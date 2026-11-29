@@ -7,6 +7,7 @@ from datetime import datetime
 
 from sqlmodel import Session, func, select
 
+from src.agent.overlay import overlay_creates, overlay_resolver
 from src.compiles.models import (
     DEFAULT_ENGINE,
     ENGINES,
@@ -138,17 +139,54 @@ def create_job(
     project: Project,
     *,
     root_file_id: int | None = None,
+    agent_task_id: int | None = None,
 ) -> CompileJob:
     job = CompileJob(
         project_id=project.id,
         root_file_id=root_file_id,
         engine=project_engine(project),
         status=STATUS_QUEUED,
+        # Set here rather than by the caller after the fact, so a job can never
+        # exist briefly without the id that decides whether it sees the overlay.
+        agent_task_id=agent_task_id,
     )
     session.add(job)
     session.commit()
     session.refresh(job)
     return job
+
+
+def halt_on_error_for(job: CompileJob) -> bool:
+    """Whether this job wants latexmk to stop at the first error.
+
+    Derived from `agent_task_id` rather than stored, because the spec asks for
+    --halt-on-error on agent compiles specifically and a column would be a
+    second way to say the same thing -- one that could disagree with the first.
+    An agent reads the first error and fixes it; a human wants the whole list.
+    """
+    return job.agent_task_id is not None
+
+
+def materialise_for_job(
+    session: Session,
+    job: CompileJob,
+    project: Project,
+    settings: Settings,
+    work_dir: Path,
+) -> list[str]:
+    """Materialise for one job, through the overlay when the job is an agent's.
+
+    The resolver and extra_files existed from Phase 1 and nothing passed them, so
+    an agent compile typeset the project without the staged edits -- the function
+    worked and the path did not exist.
+    """
+    if job.agent_task_id is None:
+        return materialise_project(session, project, settings, work_dir)
+    return materialise_project(
+        session, project, settings, work_dir,
+        content_resolver=overlay_resolver(session, job.agent_task_id),
+        extra_files=overlay_creates(session, job.agent_task_id),
+    )
 
 
 def running_jobs_per_user(session: Session) -> dict[int, int]:
