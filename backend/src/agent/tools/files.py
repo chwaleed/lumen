@@ -138,6 +138,25 @@ def resolve_entry(session: Session, task: AgentTask, path: str) -> FileEntry:
     raise ToolError(f"No file at {path!r} in this project.")
 
 
+def staged_create_content(session: Session, task: AgentTask, path: str) -> str | None:
+    """This task's staged create at `path`, or None if there is not one.
+
+    The path-keyed companion to `resolve_entry`, and deliberately a SIBLING
+    rather than folded into it: a staged create has no `FileEntry` at all --
+    that is the whole reason the create channel exists -- so `resolve_entry`
+    could only serve one by returning a union that each of its callers then has
+    to branch on. One accessor beside it, consulted first by the two tools that
+    take a path to content, is two lines in each.
+
+    It has to be consulted first, because `list_files`, `outline` and `search`
+    all already show staged creates. Without it the agent was shown the file it
+    had just written, then told by `read_file` and `edit_file` that no such file
+    existed, and refused a second `write_file` as a duplicate -- a dead end
+    mid-run with no way out.
+    """
+    return overlay_creates(session, task.id).get(path)
+
+
 def _read_file(
     session: Session,
     task: AgentTask,
@@ -159,11 +178,16 @@ def _read_file(
     cannot see, and a thesis chapter is exactly that file.
     """
     settings = settings or get_settings()
-    entry = resolve_entry(session, task, path)
-    if entry.file_url:
-        raise ToolError(f"{path!r} is an uploaded asset, not editable text.")
-
-    content, version = file_content(session, task, entry)
+    staged_create = staged_create_content(session, task, path)
+    if staged_create is not None:
+        # Version 0, which is what `file_content` already means by it: no
+        # snapshot exists, because the file is not in the project yet.
+        content, version = staged_create, 0
+    else:
+        entry = resolve_entry(session, task, path)
+        if entry.file_url:
+            raise ToolError(f"{path!r} is an uploaded asset, not editable text.")
+        content, version = file_content(session, task, entry)
     whole_hash = content_hash(content)
     lines = content.split("\n")
 

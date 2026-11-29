@@ -12,7 +12,7 @@ from sqlmodel import Session, select
 from src.agent.models import OP_CREATE, OP_EDIT, AgentStep
 from src.agent.overlay import overlay_creates, overlay_rows
 from src.agent.tools.base import ToolError
-from src.agent.tools.files import read_file
+from src.agent.tools.files import list_files, read_file
 from src.agent.tools.writes import EditResult, edit_file, write_file
 
 
@@ -227,3 +227,82 @@ class TestWriteFile:
         assert not [n for n in dir(tools)
                     if any(verb in n for verb in
                            ("delete", "remove", "move", "rename"))]
+
+
+class TestReadingBackAStagedCreate:
+    """The seam between the two write tools and the two path-taking tools.
+
+    No test spanned it before, and the gap was a dead end mid-run: `list_files`,
+    `outline` and `search` all consult `overlay_creates`, while `read_file` and
+    `edit_file` went through `resolve_entry`, which walks `FileEntry` rows only.
+    So an agent that wrote a file with a typo in it was shown the file in the
+    tree, told it did not exist when it tried to read or fix it, and refused a
+    second `write_file` as a duplicate.
+    """
+
+    def test_a_staged_create_reads_back(self, ctx) -> None:
+        """Catches: `read_file` resolving a path through `FileEntry` rows only,
+        which is the shipped bug -- ToolError "No file at 'chapters/new.tex'"
+        for a path the agent had just written and `list_files` was showing."""
+        write_file(ctx, "chapters/new.tex", "\\section{Intro}\nTypo heer.\n")
+
+        got = read_file(ctx, "chapters/new.tex")
+        assert got.content == "\\section{Intro}\nTypo heer.\n"
+        # Version 0 is the honest answer: the file has no snapshot because it is
+        # not in the project yet. A create reported at the latest version of
+        # some other file would make the conflict policy compare against it.
+        assert got.version == 0
+        assert (got.start_line, got.end_line) == (1, got.total_lines)
+
+    def test_editing_a_staged_create_appends_to_that_create(self, ctx, fixture) -> None:
+        """Catches three wrong implementations at once: `edit_file` refusing the
+        path (the shipped bug); `edit_file` calling `stage_edit`, which keys on
+        a `FileEntry` the create does not have; and staging a SECOND row, which
+        the (task_id, path) unique index rejects. Also catches writing only
+        `preview_content` and leaving `content` stale -- `content` is what
+        accept writes, so the typo would survive acceptance."""
+        _, engine, _, _, task_id = fixture
+        write_file(ctx, "chapters/new.tex", "\\section{Intro}\nTypo heer.\n")
+
+        fixed = edit_file(ctx, "chapters/new.tex", "Typo heer.", "Typo here.")
+
+        # Still a create, and still exactly one row.
+        assert fixed.op == OP_CREATE
+        assert _rows(engine, task_id) == [
+            ("chapters/new.tex", OP_CREATE, "\\section{Intro}\nTypo here.\n")]
+        # `content` is the field accept writes, so it is the one that has to
+        # carry the fix; read in a session of our own, so a missing commit shows.
+        with Session(engine) as session:
+            assert overlay_creates(session, task_id) == {
+                "chapters/new.tex": "\\section{Intro}\nTypo here.\n"}
+        assert read_file(ctx, "chapters/new.tex").content == (
+            "\\section{Intro}\nTypo here.\n")
+
+    def test_a_missing_string_in_a_staged_create_is_refused_not_applied(
+            self, ctx, fixture) -> None:
+        """Catches a create-edit that writes before it applies: the refusal has
+        to leave the staged create exactly as the agent last saw it, or a failed
+        fix silently truncates the file it was fixing."""
+        _, engine, _, _, task_id = fixture
+        write_file(ctx, "chapters/new.tex", "Original.\n")
+
+        with pytest.raises(ToolError, match="does not appear"):
+            edit_file(ctx, "chapters/new.tex", "absent", "x")
+
+        assert _rows(engine, task_id) == [
+            ("chapters/new.tex", OP_CREATE, "Original.\n")]
+
+    def test_list_files_and_read_file_agree_about_what_exists(self, ctx) -> None:
+        """Catches the disagreement itself, independently of either tool's own
+        tests: a tree advertising a path no read can reach is worse than a tree
+        that omits it, because the agent acts on what it is shown."""
+        write_file(ctx, "chapters/new.tex", "Staged.\n")
+
+        listed = [info for info in list_files(ctx) if not info.is_asset]
+        assert "chapters/new.tex" in {info.path for info in listed}
+        for info in listed:
+            got = read_file(ctx, info.path)
+            # The size the tree advertises is the number the agent uses to
+            # decide whether a read will clear the ceiling, so it has to be the
+            # size of what the read returns.
+            assert info.size_bytes == len(got.content.encode("utf-8")), info.path

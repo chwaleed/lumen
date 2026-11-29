@@ -217,6 +217,45 @@ def stage_edit(
     return row
 
 
+def stage_edit_on_create(
+    session: Session,
+    task_id: int,
+    path: str,
+    replacement: Replacement,
+    settings: Settings | None = None,
+) -> AgentFileEdit:
+    """Fold one replacement into this task's pending create at `path`.
+
+    The create channel's half of `stage_edit`, and it has to exist separately
+    because a create has NO `FileEntry` -- `stage_edit` is keyed on one, so it
+    can never be asked about a create. Nor can the edit become its own row:
+    `uq_agent_file_edits_task_path` covers (task_id, path), so the only correct
+    answer is to rewrite the row already there.
+
+    The new text goes into `content` and `edits` stays None. A create carries
+    the whole file and accept writes `content` verbatim, so there is no base
+    snapshot for a replacement list to replay against -- recording the
+    replacements would describe an apply step that never runs.
+    """
+    settings = settings or get_settings()
+
+    row = _row(session, task_id, path)
+    if row is None or row.op != OP_CREATE or row.status != EDIT_PENDING:
+        raise OverlayError(f"{path!r} is not a file this task staged as new.")
+
+    # Apply before writing anything, so a NoMatch or Ambiguous leaves the
+    # staged create exactly as the agent last saw it.
+    content = apply_replacement(row.content or "", replacement)
+    _check_size(content, settings)
+    row.content = content
+    # Both, and they must not drift: `content` is what accept writes and
+    # `preview_content` is what the review panel shows. For a create they are
+    # the same document.
+    row.preview_content = content
+    session.add(row)
+    return row
+
+
 def stage_create(
     session: Session,
     task_id: int,

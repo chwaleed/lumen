@@ -5,8 +5,13 @@ from dataclasses import dataclass
 
 from sqlmodel import Session
 
-from src.agent.models import OP_CREATE, OP_EDIT, AgentTask
-from src.agent.overlay import OverlayError, stage_create, stage_edit
+from src.agent.models import AgentTask
+from src.agent.overlay import (
+    OverlayError,
+    stage_create,
+    stage_edit,
+    stage_edit_on_create,
+)
 from src.agent.replacements import (
     Ambiguous,
     NoMatch,
@@ -18,7 +23,7 @@ from src.agent.replacements import (
     count_overlapping,
 )
 from src.agent.tools.base import ToolContext, ToolError, record_step
-from src.agent.tools.files import file_content, resolve_entry
+from src.agent.tools.files import file_content, resolve_entry, staged_create_content
 from src.core.config import Settings, get_settings
 
 
@@ -55,23 +60,32 @@ def _edit_file(
     unambiguous, which makes the match itself the staleness check -- on content
     rather than on a version number.
     """
-    entry = resolve_entry(session, task, path)
-    # Count against exactly what stage_edit will apply to. It chains off
-    # `row.preview_content` when a pending row exists, so counting against the
-    # snapshot would put the wrong number in the Ambiguous message -- the one
-    # number the model uses to decide whether to add context or pass replace_all.
-    current, _ = file_content(session, task, entry)
+    # The create channel first, because a staged create has no `FileEntry` and
+    # `resolve_entry` would refuse a path `list_files`, `outline` and `search`
+    # all show. Editing one appends to that create's content rather than staging
+    # a second row -- (task_id, path) is unique, and `stage_edit` keys on an
+    # entry that does not exist.
+    staged_create = staged_create_content(session, task, path)
+    entry = None if staged_create is not None else resolve_entry(session, task, path)
+    # Count against exactly what the stager will apply to. Both stagers chain
+    # off the pending row's own text, so counting against the snapshot would put
+    # the wrong number in the Ambiguous message -- the one number the model uses
+    # to decide whether to add context or pass replace_all.
+    current = (staged_create if entry is None
+               else file_content(session, task, entry)[0])
     # Overlapping positions, not `str.count`: a self-overlapping needle is not
     # unique, and `str.count` calling it unique is what let `str.replace` edit
     # the leftmost match one line from where the agent aimed.
     occurrences = count_overlapping(current, old_string)
 
+    replacement = Replacement(old_string, new_string, replace_all=replace_all)
+    resolved = settings or get_settings()
     try:
-        row = stage_edit(
-            session, task.id, entry,
-            Replacement(old_string, new_string, replace_all=replace_all),
-            settings=settings or get_settings(),
-        )
+        if entry is None:
+            row = stage_edit_on_create(session, task.id, path, replacement,
+                                       settings=resolved)
+        else:
+            row = stage_edit(session, task.id, entry, replacement, settings=resolved)
     except NoMatch as exc:
         # Name the string: the model's next move is to widen its context, and it
         # cannot do that without knowing what failed to match.
@@ -105,7 +119,10 @@ def _edit_file(
     record_step(session, task, node="tool", iteration=iteration, tool_name="edit_file",
                 tool_input={"path": path, "replace_all": replace_all},
                 tool_output={"path": path, "replaced": replaced})
-    return EditResult(path=path, op=OP_EDIT, preview_lines=preview_lines,
+    # `row.op`, not a literal OP_EDIT: editing a staged create leaves it a
+    # create, and telling a review panel "edit" about a file that does not exist
+    # in the project yet would send it looking for a diff base there is none of.
+    return EditResult(path=path, op=row.op, preview_lines=preview_lines,
                       replaced=replaced)
 
 
@@ -144,7 +161,7 @@ def _write_file(
     record_step(session, task, node="tool", iteration=iteration, tool_name="write_file",
                 tool_input={"path": path},
                 tool_output={"path": path, "bytes": len(content.encode("utf-8"))})
-    return EditResult(path=path, op=OP_CREATE, preview_lines=preview_lines, replaced=0)
+    return EditResult(path=path, op=row.op, preview_lines=preview_lines, replaced=0)
 
 
 def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str,
