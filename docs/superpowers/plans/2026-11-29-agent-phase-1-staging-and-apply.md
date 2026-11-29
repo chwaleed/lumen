@@ -1981,7 +1981,10 @@ from src.file_snapshots.models import FileSnapshot
 from src.file_snapshots.service import create_file_snapshot, get_latest_file_snapshot
 
 
-LONG = "\n".join(f"paragraph {n}" for n in range(1, 11))
+# Stops at 9 deliberately. With range(1, 11) the string "paragraph 1" is a
+# prefix of "paragraph 10", so it appears twice, `stage_edit` raises Ambiguous
+# during setup, and the tests never reach `accept_task` at all.
+LONG = "\n".join(f"paragraph {n}" for n in range(1, 10))
 
 
 @pytest.fixture()
@@ -2327,6 +2330,40 @@ def _resolve(session: Session, row: AgentFileEdit) -> tuple[str, bool]:
     return applied, applied != row.preview_content
 
 
+def _source_paths(session: Session, project_id: int) -> list[tuple[FileEntry, str]]:
+    from src.projects.models import Project
+
+    project = session.get(Project, project_id)
+    return [] if project is None else project_source_paths(session, project)
+
+
+def _folder_id(
+    session: Session, project_id: int, parent_id: int | None, name: str
+) -> int:
+    """The id of folder `name` under `parent_id`, created if it is missing.
+
+    An overlay row stores a project-relative path, but a FileEntry stores one
+    name plus a parent. Flattening "chapters/new.tex" into the name would leave
+    a separator in it, and `project_source_paths` refuses a name like that for
+    the whole project -- so every later compile breaks, not just this file.
+    """
+    folder = session.exec(
+        select(FileEntry).where(
+            FileEntry.project_id == project_id,
+            FileEntry.parent_id == parent_id,
+            FileEntry.name == name,
+            FileEntry.type == "folder",
+        )
+    ).first()
+    if folder is None:
+        folder = FileEntry(
+            project_id=project_id, parent_id=parent_id, name=name, type="folder"
+        )
+        session.add(folder)
+        session.flush()
+    return folder.id
+
+
 def accept_task(
     session: Session,
     task: AgentTask,
@@ -2362,13 +2399,26 @@ def accept_task(
                                        reason=str(exc)))
             continue
 
-        # Charge the delta, so accepting several rows cannot creep past the
-        # ceiling one row at a time.
-        entry = (
-            session.get(FileEntry, row.file_entry_id)
-            if row.file_entry_id is not None
-            else None
-        )
+        # Re-check a create against the project. `stage_create` refused a path
+        # that already existed, but the human can add that file while the run
+        # waits for review, and there is no unique constraint on
+        # (project_id, parent_id, name) -- two entries sharing one path make the
+        # materialiser write whichever it reaches last, so the human's file loses.
+        if row.op == OP_CREATE and row.path in {
+            rel_path for _, rel_path in _source_paths(session, task.project_id)
+        }:
+            row.status = EDIT_CONFLICTED
+            session.add(row)
+            results.append(AppliedFile(
+                path=row.path, status=EDIT_CONFLICTED,
+                reason=f"{row.path!r} now exists; it was created while you reviewed.",
+            ))
+            continue
+
+        # Branch on `op`, not on a null file_entry_id: an edit row whose target
+        # was deleted mid-run has already conflicted in `_resolve`, and must
+        # never fall through to the create path and be resurrected as a new file.
+        entry = None if row.op == OP_CREATE else session.get(FileEntry, row.file_entry_id)
         existing_bytes = 0
         if entry is not None:
             snapshot = get_latest_file_snapshot(session, entry.id)
@@ -2389,9 +2439,14 @@ def accept_task(
             continue
 
         if entry is None:
+            *folders, name = row.path.split("/")
+            parent_id = None
+            for folder in folders:
+                parent_id = _folder_id(session, task.project_id, parent_id, folder)
             entry = FileEntry(
-                project_id=task.project_id, name=row.path, type="file",
-                mime_type="text/x-tex" if row.path.endswith(".tex") else "text/plain",
+                project_id=task.project_id, parent_id=parent_id, name=name,
+                type="file",
+                mime_type="text/x-tex" if name.endswith(".tex") else "text/plain",
             )
             session.add(entry)
             session.flush()
@@ -2410,7 +2465,10 @@ def accept_task(
             differs_from_preview=differs,
         ))
 
-    session.commit()
+    # Not session.commit(): two savers can plan the same version number, and
+    # the unique index on (file_id, version) is what stops the second landing.
+    # This turns that rejection into a 409 the client can act on.
+    commit_snapshot(session)
     return results
 ```
 
@@ -2682,7 +2740,10 @@ def undo_task(session: Session, task: AgentTask) -> list[AppliedFile]:
         results.append(AppliedFile(path=row.path, status="undone",
                                    snapshot_id=snapshot.id))
 
-    session.commit()
+    # Not session.commit(): two savers can plan the same version number, and
+    # the unique index on (file_id, version) is what stops the second landing.
+    # This turns that rejection into a 409 the client can act on.
+    commit_snapshot(session)
     return results
 ```
 
