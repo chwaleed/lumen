@@ -46,3 +46,24 @@ missing from this contract and that is worth saying rather than working around.
 
 `jobs` replaces the `_running`/`_queued` pair: `jobs.running(count=2)`,
 `jobs.queued(agent_task_id=jobs.agent_task_id)`.
+
+## `settle_next_job` has to run concurrently with `run_compile`
+
+Task 8 found this and it is not obvious from the name. `settle_next_job` can only
+settle a job that already exists, but `run_compile` blocks from the moment it
+inserts — so it cannot be called before, and there is nothing to settle after.
+A test must settle it *while* `run_compile` waits. Task 8 drives it from a daemon
+thread, worker-style, which is also closer to what actually happens in
+production:
+
+```python
+import threading
+
+threading.Thread(target=lambda: settle_next_job(STATUS_SUCCESS),
+                 daemon=True).start()
+outcome = run_compile(ctx)
+```
+
+Recorded here so Tasks 9 and 10 do not rediscover it. The alternative — having
+the fixture pre-settle a job that `run_compile` has not inserted yet — cannot
+work, because the tool polls for the row it created itself.
