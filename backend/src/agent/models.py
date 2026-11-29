@@ -125,7 +125,17 @@ class AgentStep(SQLModel, table=True):
 
     __tablename__ = "agent_steps"
     __table_args__ = (
-        # The idempotency key. A replayed step is a no-op, not a second row.
+        # One row per position in the transcript: a `seq` cannot be reused for
+        # this task, so two racing writers cannot both claim position N -- the
+        # loser gets an IntegrityError and its whole tool call rolls back.
+        #
+        # NOT an idempotency key, which this comment claimed until it was
+        # checked. `record_step` derives `seq` as max(seq)+1, so a Phase 4 DBOS
+        # replay recomputes a FRESH number and inserts a second row for the same
+        # logical step; the index is satisfied because the two seqs differ.
+        # Idempotent replay needs the step's position to be an input rather than
+        # a derivation -- `seq` passed in, deterministic per step -- or an upsert
+        # on (task_id, seq). Whoever builds replay owns that choice.
         Index("uq_agent_steps_task_seq", "task_id", "seq", unique=True),
     )
 

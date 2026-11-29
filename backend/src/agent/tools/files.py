@@ -84,9 +84,24 @@ def _list_files(session: Session, task: AgentTask) -> list[FileInfo]:
 def list_files(ctx: ToolContext) -> list[FileInfo]:
     """The public tool. The wrapper owns the transaction; `_list_files` does the work.
 
-    Nothing is staged here, so the commit is only for consistency of shape: the
-    other eight tools do stage, and "when does a tool commit" has to have one
-    answer rather than nine.
+    THE SHAPE THE OTHER EIGHT TOOLS COPY, AND ITS ONE RULE: the private half
+    returns PLAIN DATA -- a dataclass, a scalar, a list of them -- never an ORM
+    instance and never anything holding one. `expire_on_commit` defaults to True
+    and the `with` block closes the session, so an ORM object handed back here
+    is detached AND expired: the caller's first attribute read raises
+    DetachedInstanceError. `list_files` returns frozen dataclasses and so hides
+    this completely, but `stage_edit` returns an `AgentFileEdit` and
+    `record_step` returns an `AgentStep` -- so a tool that stages must read what
+    it needs off those rows BEFORE committing and return the values, not the
+    rows. Fixed as a contract rather than with `expire_on_commit=False` because
+    a detached object is the symptom; "tools return data" is the rule, and it is
+    also what keeps a tool's result serialisable for the transcript.
+
+    Nothing is staged here, so the commit is only for consistency of shape:
+    "when does a tool commit" has to have one answer rather than nine. Most
+    tools are read-only -- only `edit_file` and `write_file` stage, and
+    `run_compile` deliberately uses several short transactions because it
+    blocks -- so the empty commit buys uniformity, not a write.
     """
     with ctx.session() as session:
         task = session.get(AgentTask, ctx.task_id)

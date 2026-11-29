@@ -51,10 +51,12 @@ class ToolError(Exception):
 def next_seq(session: Session, task_id: int) -> int:
     """The next step sequence number for this task.
 
-    Read-then-write, like snapshot versions were before Phase 1 put a unique
-    index on them. There is no index here yet because a run has one worker by
-    construction (the partial unique index allows one active task per project),
-    so two writers for one task cannot exist until that changes.
+    Read-then-write, and safe because `uq_agent_steps_task_seq` is a PLAIN
+    unique index on (task_id, seq) -- models.py:129, created unconditionally, so
+    it holds on SQLite as well as Postgres. Two writers racing one task cannot
+    produce a duplicate `seq`: the loser gets an IntegrityError at flush, which
+    inside a tool's wrapper rolls that whole call back. Worst case is a crashed
+    tool call, never a second row claiming the same position in the transcript.
     """
     highest = session.exec(
         select(func.max(AgentStep.seq)).where(AgentStep.task_id == task_id)
