@@ -364,8 +364,15 @@ def undo_task(session: Session, task: AgentTask) -> list[AppliedFile]:
         # `create_file_snapshot` recomputes `version` from a fresh read -- so it
         # plans N+2, the unique (file_id, version) index never fires, and their
         # text survives only in history while the editor shows reverted
-        # content. Comparing here closes that window. SQLAlchemy omits FOR
-        # UPDATE on SQLite, where a write transaction is exclusive anyway.
+        # content. Comparing here NARROWS that window; it does not close it. A
+        # plain reader never blocks on a row lock under MVCC, and every save
+        # reads unlocked and then inserts, so FOR UPDATE here only serialises
+        # two concurrent undos -- a save landing between this re-read and our
+        # insert still wins. Closing it means locking `file_entries` on both
+        # paths, SERIALIZABLE, or allocating `version` in the database, and all
+        # three change `create_file_snapshot`, which every save in the product
+        # routes through. SQLAlchemy omits FOR UPDATE on SQLite, where a write
+        # transaction is exclusive anyway.
         latest = session.exec(
             select(FileSnapshot)
             .where(FileSnapshot.file_id == row.file_entry_id)
