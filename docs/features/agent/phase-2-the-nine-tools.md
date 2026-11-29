@@ -210,6 +210,38 @@ Every task's tests are written against those names.
 
 ---
 
+### Required of every tool task: the public wrapper
+
+An earlier revision renamed all seven implementations to `_name(session, task, …)` and left
+the only wrapper as a prose example, so **no task's steps produce a callable tool**. Task 2
+hit it and wrote `list_files`'s; `backend/src/agent/tools/files.py` is the reference shape.
+Each tool task adds its own:
+
+| Public | Private |
+|---|---|
+| `list_files(ctx)` | `_list_files(session, task)` — done in Task 2 |
+| `read_file(ctx, path, offset=None, limit=None, *, settings=None)` | `_read_file(session, task, path, offset, limit, *, iteration, settings)` |
+| `outline(ctx)` | `_outline(session, task, *, iteration, settings)` |
+| `search(ctx, pattern, scope=None, path_glob=None, max_results=None, *, settings=None)` | `_search(session, task, …)` |
+| `locate(ctx, page, *, settings=None)` | `_locate(session, task, page, *, iteration, settings)` |
+| `edit_file(ctx, path, old_string, new_string, replace_all=False, *, settings=None)` | `_edit_file(session, task, …)` |
+| `write_file(ctx, path, content, *, settings=None)` | `_write_file(session, task, …)` |
+| `run_compile(ctx, *, settings=None)` | inserts, closes, then polls in fresh sessions |
+| `read_log(ctx, limit=20, *, settings=None)` | `_read_log(session, task, limit, *, iteration, settings)` |
+
+The wrapper opens the session, resolves the task, calls the private half with
+`settings or ctx.settings`, commits, and returns. It is the only place a tool commits.
+
+**The private half returns plain data — never an ORM instance, nor anything holding one.**
+`expire_on_commit` defaults to True and the wrapper's `with` closes the session, so a
+returned ORM row is detached and expired before the caller touches it:
+`DetachedInstanceError` on the first attribute read, reproduced against this exact shape.
+`stage_edit` returns an `AgentFileEdit` and `record_step` an `AgentStep`, so `edit_file`
+and `write_file` are where it bites — and `list_files` returning frozen dataclasses is
+exactly why Task 2 could not have noticed.
+
+---
+
 ### Task 1: Wire the overlay into the compile worker
 
 **Files:**
@@ -589,10 +621,17 @@ class ToolError(Exception):
 def next_seq(session: Session, task_id: int) -> int:
     """The next step sequence number for this task.
 
-    Read-then-write, like snapshot versions were before Phase 1 put a unique
-    index on them. There is no index here yet because a run has one worker by
-    construction (the partial unique index allows one active task per project),
-    so two writers for one task cannot exist until that changes.
+    Read-then-write, but `uq_agent_steps_task_seq` already makes (task_id, seq)
+    unique -- a plain index, created on SQLite as well as Postgres
+    (20261129_0003:97). Two writers on one task therefore cannot produce a
+    duplicate: the loser gets an IntegrityError at flush, which inside the
+    wrapper rolls the whole tool call back. Worst case is a crashed call, never
+    a second row.
+
+    What the index does NOT give is replay idempotency, though models.py claims
+    it. A retried step recomputes max+1 and inserts a new row; delivering a
+    no-op needs `seq` passed in, deterministic per step, or an upsert. Phase 4
+    owns that.
     """
     highest = session.exec(
         select(func.max(AgentStep.seq)).where(AgentStep.task_id == task_id)
