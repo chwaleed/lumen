@@ -46,7 +46,16 @@ case "$ENGINE" in
   *) echo "compile.sh: unknown engine '$ENGINE'" >&2; exit 2 ;;
 esac
 
-ARGS=(latexmk "$ENGINE_FLAG"
+# -norc FIRST, and it is load-bearing. latexmk reads ./latexmkrc and
+# ./.latexmkrc from the working directory and interprets them as PERL, which
+# runs before any option this script sets and ignores the shell_escape allowlist
+# ADR 0009 relies on. Measured on this image: a project-supplied `.latexmkrc`
+# wrote a file inside the container, with the log confirming
+# "Rc files read (in order): ./.latexmkrc". It must be the first option --
+# latexmk reads rc files before processing the rest of the command line.
+# The image ships no rc file of its own, so nothing is lost by refusing all of
+# them; if one is ever needed, add it with -r so it is ours by name.
+ARGS=(latexmk -norc "$ENGINE_FLAG"
       -interaction=nonstopmode   # never block on stdin: a prompt is a held core
       -file-line-error           # 'file:line: message' -- the log parser needs it
       -synctex=1)                # source <-> PDF sync; cheap now, awkward later
