@@ -1,3 +1,5 @@
+import hashlib
+
 from fastapi import status
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
@@ -36,6 +38,16 @@ def get_latest_file_snapshot(session: Session, file_id: int) -> FileSnapshot | N
     ).first()
 
 
+def content_hash(content: str) -> str:
+    """sha256 of a snapshot's content, hex.
+
+    One definition, because a hash computed two slightly different ways is worse
+    than no hash: the agent's conflict policy compares a recorded hash against a
+    freshly computed one, and a mismatch there has to mean the content moved.
+    """
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
 def create_file_snapshot(session: Session, file_id: int, content: str) -> FileSnapshot:
     latest_snapshot = get_latest_file_snapshot(session, file_id)
     next_version = 1 if latest_snapshot is None else latest_snapshot.version + 1
@@ -43,6 +55,7 @@ def create_file_snapshot(session: Session, file_id: int, content: str) -> FileSn
     snapshot = FileSnapshot(
         file_id=file_id,
         content=content,
+        content_hash=content_hash(content),
         version=next_version,
     )
     session.add(snapshot)

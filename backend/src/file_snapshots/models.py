@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, Text, func
+from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlmodel import Field, SQLModel
 
 from src.core.security import utc_now
@@ -33,6 +33,17 @@ class FileSnapshot(SQLModel, table=True):
     )
 
     content: str = Field(sa_column=Column(Text, nullable=False))
+
+    # sha256 of `content`, hex. ADR 0007 asked for this to be added the next
+    # time a migration touched this table, because the column is free against a
+    # small table and awkward against a large one.
+    #
+    # Nullable so the backfill cannot fail a boot: migrations run at startup
+    # (ADR 0002), and a table bigger than expected should not stop the app.
+    # Anything reading it treats null as "hash the content yourself".
+    content_hash: str | None = Field(
+        default=None, sa_column=Column(String(64), nullable=True)
+    )
 
     version: int = Field(sa_column=Column(Integer, nullable=False))
 

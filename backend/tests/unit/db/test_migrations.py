@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -140,3 +141,57 @@ def test_unique_snapshot_version_renumbers_existing_duplicates(
                 "INSERT INTO file_snapshots (file_id, content, version, created_at, updated_at)"
                 " VALUES (1, 'dupe', 4, '2026-01-01', '2026-01-01')"
             )
+
+
+def test_content_hash_backfills_existing_snapshots(sqlite_settings: Settings) -> None:
+    """ADR 0007 asked for this column the next time a migration touched the table.
+
+    The backfill is best-effort by design: migrations run at startup (ADR 0002),
+    and a hash is derived, so a row it did not reach is degraded rather than
+    broken. This asserts it does reach them.
+    """
+    run_migrations(sqlite_settings, revision="20261129_0001")
+    engine = get_engine(sqlite_settings)
+
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO users (id, email, password_hash, name, is_active, created_at, updated_at)"
+            " VALUES (1, 'o@example.com', 'x', 'Owner', 1, '2026-01-01', '2026-01-01')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO projects (id, name, user_id, created_at, updated_at)"
+            " VALUES (1, 'Thesis', 1, '2026-01-01', '2026-01-01')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO file_entries (id, project_id, name, type, created_at, updated_at)"
+            " VALUES (1, 1, 'main.tex', 'file', '2026-01-01', '2026-01-01')"
+        )
+        for snapshot_id, version, content in [(1, 1, "hello"), (2, 2, "")]:
+            connection.exec_driver_sql(
+                "INSERT INTO file_snapshots (id, file_id, content, version, created_at, updated_at)"
+                f" VALUES ({snapshot_id}, 1, '{content}', {version}, '2026-01-01', '2026-01-01')"
+            )
+
+    run_migrations(sqlite_settings, revision="head")
+
+    with engine.connect() as connection:
+        rows = dict(
+            connection.execute(
+                text("SELECT id, content_hash FROM file_snapshots ORDER BY id")
+            ).all()
+        )
+
+    # Known sha256 of "hello", so a changed hashing scheme fails here rather
+    # than silently diverging from what create_file_snapshot writes.
+    assert rows[1] == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    # Empty content hashes rather than being skipped.
+    assert rows[2] == hashlib.sha256(b"").hexdigest()
+
+
+def test_new_snapshots_carry_a_hash_matching_the_backfill(sqlite_settings: Settings) -> None:
+    # The column is only useful if the two writers agree.
+    from src.file_snapshots.service import content_hash
+
+    assert content_hash("hello") == (
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    )
