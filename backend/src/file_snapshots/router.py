@@ -9,7 +9,7 @@ from src.core.api_response import ApiResponse, ApiResponseBuilder
 from src.db.session import get_session
 from src.file_entries.models import FileEntry
 from src.file_snapshots.schemas import FileSnapshotCreateRequest, FileSnapshotResponse
-from src.file_snapshots.service import create_file_snapshot_from_monaco_changes
+from src.file_snapshots.service import commit_snapshot, create_file_snapshot_from_monaco_changes
 from src.shared.project_access import get_project_for_user, projects_exception, touch_project
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -41,7 +41,7 @@ def post_file_snapshot(
         base_version=payload.base_version,
     )
     touch_project(session, project)
-    session.commit()
+    commit_snapshot(session)
     session.refresh(snapshot)
 
     return ApiResponseBuilder.success(

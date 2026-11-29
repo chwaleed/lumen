@@ -5,7 +5,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, text
 
 from src.core.config import Settings
-from src.db.migrations import get_alembic_config
+from src.db.migrations import get_alembic_config, run_migrations
 from src.db.session import _engines, get_engine, init_db
 
 
@@ -80,3 +80,63 @@ def test_init_db_upgrades_legacy_auth_schema(sqlite_settings: Settings) -> None:
     assert {"alembic_version", "users", "refresh_tokens", "projects", "file_entries"} <= set(
         inspector.get_table_names()
     )
+
+
+def test_unique_snapshot_version_renumbers_existing_duplicates(
+    sqlite_settings: Settings,
+) -> None:
+    """The repair path has to work, because it runs at boot.
+
+    init_db applies migrations at startup (ADR 0002), so a revision that cannot
+    apply does not fail a deploy -- it stops the application starting. Any
+    database written before the unique index existed may hold two snapshots at
+    the same version, and snapshots are append-only content (ADR 0007), so the
+    repair renumbers rather than deletes.
+    """
+    run_migrations(sqlite_settings, revision="20261009_0001")
+    engine = get_engine(sqlite_settings)
+
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO users (id, email, password_hash, name, is_active, created_at, updated_at)"
+            " VALUES (1, 'o@example.com', 'x', 'Owner', 1, '2026-01-01', '2026-01-01')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO projects (id, name, user_id, created_at, updated_at)"
+            " VALUES (1, 'Thesis', 1, '2026-01-01', '2026-01-01')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO file_entries (id, project_id, name, type, created_at, updated_at)"
+            " VALUES (1, 1, 'main.tex', 'file', '2026-01-01', '2026-01-01')"
+        )
+        # Two savers that both planned version 2, plus an untouched v1 and a
+        # later v3 -- so the renumbering has to close a gap it did not create.
+        for snapshot_id, version, content in [
+            (1, 1, "first"),
+            (2, 2, "from A"),
+            (3, 2, "from B"),
+            (4, 3, "later"),
+        ]:
+            connection.exec_driver_sql(
+                "INSERT INTO file_snapshots (id, file_id, content, version, created_at, updated_at)"
+                f" VALUES ({snapshot_id}, 1, '{content}', {version}, '2026-01-01', '2026-01-01')"
+            )
+
+    run_migrations(sqlite_settings, revision="head")
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text("SELECT version, content FROM file_snapshots WHERE file_id = 1 ORDER BY id")
+        ).all()
+
+    # Nothing dropped, order preserved by id, versions now distinct.
+    assert [content for _, content in rows] == ["first", "from A", "from B", "later"]
+    assert [version for version, _ in rows] == [1, 2, 3, 4]
+
+    # And the index is now enforcing it.
+    with pytest.raises(Exception):
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO file_snapshots (file_id, content, version, created_at, updated_at)"
+                " VALUES (1, 'dupe', 4, '2026-01-01', '2026-01-01')"
+            )

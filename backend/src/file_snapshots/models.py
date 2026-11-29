@@ -8,7 +8,19 @@ from src.core.security import utc_now
 
 class FileSnapshot(SQLModel, table=True):
     __tablename__ = "file_snapshots"
-    __table_args__ = (Index("idx_file_snapshots_file_id", "file_id"),)
+    __table_args__ = (
+        Index("idx_file_snapshots_file_id", "file_id"),
+        # The version sequence is the thing every staleness check compares
+        # against, so the database has to own it. `create_file_snapshot` reads
+        # the latest version and adds one, which is a read-then-write: two tabs
+        # saving at once both planned version 2, both inserted, and because
+        # `get_latest_file_snapshot` orders by version then id, one edit was
+        # silently shadowed by the other. Measured, not theorised.
+        #
+        # A unique index rather than a UniqueConstraint: identical guarantee,
+        # and it applies without rebuilding the table on SQLite.
+        Index("uq_file_snapshots_file_version", "file_id", "version", unique=True),
+    )
 
     id: int | None = Field(default=None, sa_column=Column(Integer, primary_key=True))
 

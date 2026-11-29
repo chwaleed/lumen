@@ -1,9 +1,31 @@
 from fastapi import status
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from src.file_snapshots.models import FileSnapshot
 from src.file_snapshots.schemas import MonacoContentChange
 from src.shared.project_access import projects_exception
+
+# One message for both ways a save can lose a race, because a client cannot act
+# on the difference: either the version it based its edit on had already moved,
+# or it had not when we checked and did by the time we wrote. The fix is the
+# same -- re-read and send again.
+VERSION_CONFLICT_MESSAGE = "Snapshot version conflict. Refresh and try again."
+
+
+def commit_snapshot(session: Session) -> None:
+    """Commit a pending snapshot, turning a lost version race into a 409.
+
+    `create_file_snapshot` computes `version` from a read, so two savers can
+    both plan the same number. The unique index on (file_id, version) is what
+    stops the second one landing; without this, that rejection would surface to
+    the user as an unexplained 500.
+    """
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise projects_exception(VERSION_CONFLICT_MESSAGE, status.HTTP_409_CONFLICT) from None
 
 
 def get_latest_file_snapshot(session: Session, file_id: int) -> FileSnapshot | None:
@@ -61,7 +83,7 @@ def create_file_snapshot_from_monaco_changes(
     latest_version = 0 if latest_snapshot is None else latest_snapshot.version
 
     if base_version is not None and base_version != latest_version:
-        raise projects_exception("Snapshot version conflict. Refresh and try again.", status.HTTP_409_CONFLICT)
+        raise projects_exception(VERSION_CONFLICT_MESSAGE, status.HTTP_409_CONFLICT)
 
     updated_content = apply_monaco_changes(latest_content, changes)
     return create_file_snapshot(session, file_id, updated_content)
