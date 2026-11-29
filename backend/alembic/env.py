@@ -12,6 +12,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from src.agent import models as _agent_models
 from src.auth import models as _auth_models
 from src.compiles import models as _compile_models
 from src.core.config import Settings, get_settings

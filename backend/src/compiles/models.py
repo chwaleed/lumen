@@ -86,6 +86,12 @@ class CompileJob(SQLModel, table=True):
         default=None, sa_column=Column(String(128), nullable=True)
     )
 
+    # Set when the agent submitted this build, so it is traceable to its run and
+    # the UI can tell an agent build from a user's own.
+    agent_task_id: int | None = Field(
+        default=None, sa_column=Column(Integer, nullable=True)
+    )
+
     # Why a job ended the way it did, when the log cannot say.
     #
     # A LaTeX error explains itself through the log; everything else -- no .tex

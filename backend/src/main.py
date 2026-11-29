@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from src.agent import models as _agent_models  # noqa: F401
 from src.archives.router import router as archives_router
 from src.auth.router import router as auth_router
 from src.core.api_response import ApiResponse, ApiResponseBuilder
