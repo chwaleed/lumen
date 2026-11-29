@@ -1,10 +1,16 @@
 """Accept, reject and undo: the transaction boundaries.
 
 Accept re-applies an overlay row's replacements to the file's *current* content
-rather than comparing version numbers. A replacement that still matches uniquely
-is unambiguous however the rest of the file moved, so a human editing a
-different paragraph is not a conflict -- which is the single behaviour that
-makes staged agent edits usable on a document someone else is also working on.
+rather than comparing version numbers. A replacement that still matches at
+exactly one position is unambiguous however the rest of the file moved, so a
+human editing a different paragraph is not a conflict -- which is the single
+behaviour that makes staged agent edits usable on a document someone else is
+also working on. A match that has become ambiguous, or vanished, conflicts and
+writes nothing.
+
+A `replace_all` row is the exception, deliberately: it asserted "every
+occurrence", so it has no uniqueness to lose and rewrites the matches the file
+has when accept runs -- including any the human added during review.
 """
 from __future__ import annotations
 

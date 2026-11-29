@@ -1,10 +1,16 @@
 """Exact, unique string replacement.
 
 This is both the agent's edit primitive and its staleness check, which is why it
-lives on its own with no I/O. A replacement whose `old_string` still appears
-exactly once is unambiguous however the rest of the file changed -- that single
-property is what lets accept re-apply an edit to current content instead of
-comparing version numbers and giving up on any mismatch.
+lives on its own with no I/O. A replacement whose `old_string` still starts at
+exactly one position is unambiguous however the rest of the file changed -- that
+single property is what lets accept re-apply an edit to current content instead
+of comparing version numbers and giving up on any mismatch.
+
+"One position" counts overlaps, because `str.count` does not and a
+self-overlapping needle is not unique; see `_count_overlapping`. The property
+holds for a single replacement only. `replace_all` asserts "every occurrence"
+instead, so it rewrites whatever is there when accept runs, including matches
+that appeared while the run waited for review.
 """
 from __future__ import annotations
 
@@ -31,6 +37,28 @@ class Replacement:
     replace_all: bool = False
 
 
+def _count_overlapping(content: str, needle: str) -> int:
+    """How many positions `needle` starts at, counting overlaps.
+
+    `str.count` counts NON-overlapping occurrences, so it called a
+    self-overlapping needle unique: '\\n\\n' in 'x\\n\\n\\ny' counted 1, the
+    uniqueness check below passed, and `str.replace` then substituted at the
+    leftmost position -- one line above where the agent anchored, silently and
+    with no conflict raised. Advancing by one character instead of by the
+    needle's length makes that case the two matches it really is.
+
+    An empty needle is refused by the caller before reaching here. It would not
+    spin if it did arrive -- `find('')` runs out at len+1 -- but it would report
+    a match at every index, which is why it is a caller bug rather than a count.
+    """
+    found = 0
+    index = content.find(needle)
+    while index != -1:
+        found += 1
+        index = content.find(needle, index + 1)
+    return found
+
+
 def apply_replacement(content: str, replacement: Replacement) -> str:
     if not replacement.old_string:
         # str.count("") is len+1 and str.replace("") splices between every
@@ -38,7 +66,7 @@ def apply_replacement(content: str, replacement: Replacement) -> str:
         # is a caller bug to refuse.
         raise ReplacementError("old_string must not be empty.")
 
-    occurrences = content.count(replacement.old_string)
+    occurrences = _count_overlapping(content, replacement.old_string)
 
     if occurrences == 0:
         raise NoMatch(f"{replacement.old_string!r} does not appear in the file.")

@@ -126,6 +126,35 @@ class TestConflicts:
             assert results[0].reason is not None
             assert get_latest_file_snapshot(s, entry_id).version == before
 
+    def test_a_blank_line_added_beside_the_anchor_conflicts(self, fx) -> None:
+        """The non-overlapping count's live consequence, end to end.
+
+        '\\n\\n' is unique in the staged base, so the edit stages cleanly. The
+        human then adds one blank line just above that region. Counting
+        non-overlapping still said 1, accept believed the match was unique, and
+        str.replace took the LEFTMOST position -- silently editing a line above
+        where the agent anchored, with no conflict for anyone to review.
+        """
+        _, engine, project_id, _, task_id = fx
+        with Session(engine) as s:
+            entry = FileEntry(project_id=project_id, name="spaced.tex", type="file")
+            s.add(entry); s.commit(); s.refresh(entry)
+            create_file_snapshot(s, entry.id, "alpha\n\nbeta\n")
+            s.commit()
+            stage_edit(s, task_id, entry, Replacement("\n\n", "\n\n\\medskip\n"))
+            create_file_snapshot(s, entry.id, "alpha\n\n\nbeta\n")
+            s.commit()
+            before = get_latest_file_snapshot(s, entry.id)
+            task = s.get(AgentTask, task_id)
+
+            results = accept_task(s, task)
+
+            assert [r.status for r in results] == [EDIT_CONFLICTED]
+            latest = get_latest_file_snapshot(s, entry.id)
+            assert latest.version == before.version
+            assert latest.content == "alpha\n\n\nbeta\n"
+            assert "\\medskip" not in latest.content
+
     def test_an_edit_whose_target_is_gone_conflicts(self, fx) -> None:
         # file_entry_id is ON DELETE SET NULL, so deleting the file mid-run
         # leaves an edit row pointing at nothing. That is a conflict; turning it

@@ -41,6 +41,26 @@ class TestApplyReplacement:
             apply_replacement("a b a", Replacement("a", "c"))
         assert "2" in str(excinfo.value)
 
+    def test_an_overlapping_needle_is_ambiguous(self) -> None:
+        """str.count is non-overlapping, so it called this needle unique.
+
+        '\\n\\n' in 'x\\n\\n\\ny' is two matches that share a character. Counting
+        non-overlapping gave 1, the uniqueness check passed, and str.replace
+        then took the LEFTMOST -- editing one line above where the agent
+        anchored, with no conflict raised. Two is the honest answer: refuse, and
+        make the caller supply more context.
+        """
+        with pytest.raises(Ambiguous) as excinfo:
+            apply_replacement("x\n\n\ny", Replacement("\n\n", "\n\n\\medskip\n"))
+        assert "2" in str(excinfo.value)
+
+    def test_a_needle_overlapping_itself_three_deep_counts_every_position(self) -> None:
+        with pytest.raises(Ambiguous) as excinfo:
+            apply_replacement("aaaa", Replacement("aa", "b"))
+        # Positions 0, 1 and 2 -- not the 2 that advancing by the needle's
+        # length would find.
+        assert "3" in str(excinfo.value)
+
     def test_replace_all_makes_a_repeated_match_explicit(self) -> None:
         result = apply_replacement("a b a", Replacement("a", "c", replace_all=True))
         assert result == "c b c"
