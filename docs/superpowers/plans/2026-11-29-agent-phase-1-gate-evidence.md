@@ -19,7 +19,7 @@ Test names are unique across the suite, so `pytest -k <name>` finds each one.
 | A12 | Undo restores by writing new rows | `test_restores_content_by_writing_a_new_snapshot`, `test_undo_never_deletes_a_snapshot`; end to end, `test_undo_returns_the_files_to_their_pre_accept_bytes` | PASS |
 | A13 | Undo deletes a created file | `test_undo_deletes_a_created_file` | PASS |
 | A14 | Undo refused when the file moved | `test_undo_is_refused_when_the_file_moved_after_accept`, `test_availability_is_rechecked_inside_the_transaction` | PASS |
-| A15 | Suites green | `cd backend && env -u ANTHROPIC_API_KEY python -m pytest -q` → `408 passed, 1 skipped, 3 deselected`; `cd compile && TMPDIR="$HOME" LUMEN_SECOPT= ./verify.sh` → `passed 15, failed 0` | PASS |
+| A15 | Suites green | `cd backend && env -u ANTHROPIC_API_KEY python -m pytest -q` → `425 passed, 1 skipped, 3 deselected`; `cd compile && TMPDIR="$HOME" LUMEN_SECOPT= ./verify.sh` → `passed 15, failed 0` | PASS |
 | A16 | No model, no key, no network | `grep -rn "anthropic\|httpx\|requests" backend/src/agent/` → empty; the suite above ran with `ANTHROPIC_API_KEY` unset | PASS |
 
 The 1 skip is `test_models.py`'s partial-unique-index check, which is enforced on
@@ -42,3 +42,7 @@ each failed exactly the test named.
 | `undo_task` is a no-op | `test_undo_returns_the_files_to_their_pre_accept_bytes` |
 | Reject writes its preview to the project on the way out | `test_reject_leaves_the_project_exactly_as_it_was` |
 | Staging writes a snapshot through to the project | A1 and A2 |
+| A staged create never reaches the work directory (the resolver cannot see it) | `test_a_staged_create_reaches_the_work_directory` |
+| A staged create overwrites a real project file of the same path | `test_a_staged_create_cannot_overwrite_a_real_project_file`, `test_an_extra_file_never_overwrites_a_real_project_file` |
+| Accept or reject re-decides a run that is already terminal | `test_accepting_an_undone_run_does_not_complete_it_again`, `test_rejecting_an_accepted_run_does_not_unmake_it` |
+| A folder is minted over a same-named file, breaking every later compile | `test_a_create_conflicts_when_a_file_holds_the_folder_name` |
