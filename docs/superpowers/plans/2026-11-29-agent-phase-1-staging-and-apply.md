@@ -1938,7 +1938,7 @@ path are all refused here rather than left to the scope section."
 **Interfaces:**
 - Consumes: everything from Tasks 2–4; `create_file_snapshot`, `content_hash`,
   `get_latest_file_snapshot`, `commit_snapshot` from `src.file_snapshots.service`;
-  `ensure_project_fits` from `src.compiles.service`; `create_file_entry` is **not**
+  `create_file_entry` is **not**
   used — a created file is inserted directly, because `create_file_entry` takes a
   `User` and does its own commit.
 - Produces:
@@ -2291,6 +2291,17 @@ from src.shared.project_files import project_source_paths
 
 
 def _project_bytes(session: Session, project_id: int) -> int:
+    """The project's current size in UTF-8 bytes.
+
+    Must measure the same quantity the accept loop credits back as
+    `existing_bytes`, or the delta is nonsense and compounds across rows. An
+    uploaded asset has no snapshot, so its bytes come from `size_bytes`; a text
+    entry has snapshots, so it must NOT use `size_bytes` -- that field is
+    client-supplied for any type == "file" and can disagree with reality.
+
+    Deliberately not `project_size_bytes`: that one counts characters, not UTF-8
+    bytes, and the two are not interchangeable for a ceiling.
+    """
     from src.projects.models import Project
 
     project = session.get(Project, project_id)
