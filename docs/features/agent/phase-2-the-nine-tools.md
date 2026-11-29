@@ -46,7 +46,7 @@ Every task's requirements implicitly include this section.
 | `overlay_creates(session, task_id)` | Staged `OP_CREATE` rows as `{project_relative_path: content}`. Creates have no `FileEntry`, so the entry-keyed resolver can never reach them. |
 | `materialise_project(..., content_resolver=None, extra_files=None)` | `content_resolver` for existing entries; `extra_files` for staged creates. A real project file wins over a staged create. |
 | `stage_edit` / `stage_create` | The only write paths. Both refuse `file_url` entries and `is_executed_by_toolchain` names. |
-| `count_overlapping` | "Appears exactly once" counts **overlapping** positions. `"aaa"` contains `"aa"` twice. **Task 7 renames this from `_count_overlapping` to `count_overlapping`** — it is not an implementation detail, it is the definition of uniqueness that `edit_file`'s refusal message quotes, and a private name crossing a module boundary makes every future caller re-litigate whether it may. |
+| `count_overlapping` | "Appears exactly once" counts **overlapping** positions. `"aaa"` contains `"aa"` twice. **Renamed from `_count_overlapping` after Wave 2** — it is not an implementation detail, it is the definition of uniqueness that `edit_file`'s refusal message quotes, and a private name crossing a module boundary makes every future caller re-litigate whether it may. |
 | `apply_replacement` raises | `NoMatch` (zero) / `Ambiguous` (more than one), both `ReplacementError`. |
 
 ---

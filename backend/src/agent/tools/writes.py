@@ -15,7 +15,7 @@ from src.agent.replacements import (
     # Private only by name. It is the engine's own uniqueness count, and the
     # refusal message below has to quote exactly the number the engine refused
     # on -- reimplementing it here is how the message and the check drift apart.
-    _count_overlapping as count_overlapping,
+    count_overlapping,
 )
 from src.agent.tools.base import ToolContext, ToolError, record_step
 from src.agent.tools.files import file_content, resolve_entry
