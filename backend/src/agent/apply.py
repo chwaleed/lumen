@@ -16,13 +16,17 @@ from src.agent.models import (
     EDIT_APPLIED,
     EDIT_CONFLICTED,
     EDIT_PENDING,
+    EDIT_REJECTED,
     OP_CREATE,
+    TASK_COMPLETED,
+    TASK_REJECTED,
 )
 from src.agent.replacements import ReplacementError, apply_replacements, from_dicts
 from src.agent.schemas import AppliedFile
 from src.core.config import Settings, get_settings
 from src.core.security import utc_now
 from src.file_entries.models import FileEntry
+from src.file_snapshots.models import FileSnapshot
 from src.file_snapshots.service import (
     commit_snapshot,
     content_hash,
@@ -109,6 +113,29 @@ def _folder_id(
         session.add(folder)
         session.flush()
     return folder.id
+
+
+def _settle(session: Session, task: AgentTask, status: str) -> None:
+    """End the run once no row is still waiting on a decision.
+
+    `awaiting_review` is one of TASK_ACTIVE_STATUSES and a partial unique index
+    allows a project only one active task, so a run left in review holds the
+    slot and the user cannot submit another. A row still pending means the
+    review genuinely is not over -- accepting one file of three is not the end
+    of the run -- so only an empty pending set settles it.
+    """
+    pending = session.exec(
+        select(AgentFileEdit.id).where(
+            AgentFileEdit.task_id == task.id,
+            AgentFileEdit.status == EDIT_PENDING,
+        )
+    ).first()
+    if pending is not None:
+        return
+
+    task.status = status
+    task.finished_at = utc_now()
+    session.add(task)
 
 
 def accept_task(
@@ -213,8 +240,132 @@ def accept_task(
             differs_from_preview=differs,
         ))
 
+    # Completed even when every row conflicted: the decision was made, and the
+    # rows carry what came of it. What matters here is that the run stops
+    # holding the project's one active-task slot.
+    _settle(session, task, TASK_COMPLETED)
+
     # A concurrent save can plan the same version number this accept did; the
     # unique index stops the second one landing, and this turns that into a 409
     # the client can act on rather than an unexplained 500.
+    commit_snapshot(session)
+    return results
+
+
+class UndoError(Exception):
+    """An accepted run cannot be undone safely."""
+
+
+def reject_task(
+    session: Session,
+    task: AgentTask,
+    paths: list[str] | None = None,
+) -> list[AppliedFile]:
+    """Discard staged edits. The project is untouched, because it always was."""
+    statement = select(AgentFileEdit).where(
+        AgentFileEdit.task_id == task.id,
+        AgentFileEdit.status == EDIT_PENDING,
+    )
+    if paths is not None:
+        statement = statement.where(AgentFileEdit.path.in_(paths))
+
+    results: list[AppliedFile] = []
+    for row in session.exec(statement.order_by(AgentFileEdit.path)).all():
+        row.status = EDIT_REJECTED
+        session.add(row)
+        results.append(AppliedFile(path=row.path, status=EDIT_REJECTED))
+
+    _settle(session, task, TASK_REJECTED)
+    session.commit()
+    return results
+
+
+def _applied_rows(session: Session, task: AgentTask) -> list[AgentFileEdit]:
+    return list(
+        session.exec(
+            select(AgentFileEdit).where(
+                AgentFileEdit.task_id == task.id,
+                AgentFileEdit.status == EDIT_APPLIED,
+            )
+        ).all()
+    )
+
+
+def undo_available(session: Session, task: AgentTask) -> bool:
+    """True while every snapshot this run wrote is still the latest for its file.
+
+    Advisory only -- `undo_task` re-checks. This exists so the UI can hide a
+    button that would fail.
+    """
+    for row in _applied_rows(session, task):
+        if row.file_entry_id is None:
+            continue
+        latest = get_latest_file_snapshot(session, row.file_entry_id)
+        if latest is None or latest.id != row.applied_snapshot_id:
+            return False
+    return True
+
+
+def undo_task(session: Session, task: AgentTask) -> list[AppliedFile]:
+    """Revert an accepted run by writing new restoring snapshots.
+
+    Nothing is deleted or mutated, so the history shows what actually happened
+    and the undo is itself undoable (ADR 0007). A file the run *created* is the
+    exception: no content preceded it, so its entry is removed.
+
+    The availability check is repeated here, inside the write, because the
+    version it was offered under can move while the user looks at the button.
+    """
+    rows = _applied_rows(session, task)
+
+    for row in rows:
+        if row.file_entry_id is None:
+            continue
+        latest = get_latest_file_snapshot(session, row.file_entry_id)
+        if latest is None or latest.id != row.applied_snapshot_id:
+            raise UndoError(
+                f"{row.path!r} has changed since this run was accepted. "
+                "Undoing now would discard that work; use version history instead."
+            )
+
+    results: list[AppliedFile] = []
+    for row in rows:
+        if row.op == OP_CREATE:
+            # Guarded, not `session.get(FileEntry, row.file_entry_id)`: the
+            # column is ON DELETE SET NULL, so a file the human deleted after
+            # accept leaves a null here, and a null primary key makes
+            # `session.get` warn and query for nothing.
+            entry = (
+                session.get(FileEntry, row.file_entry_id)
+                if row.file_entry_id
+                else None
+            )
+            if entry is not None:
+                session.delete(entry)
+            results.append(AppliedFile(path=row.path, status="undone"))
+            continue
+
+        previous = session.exec(
+            select(FileSnapshot)
+            .where(
+                FileSnapshot.file_id == row.file_entry_id,
+                FileSnapshot.id != row.applied_snapshot_id,
+            )
+            .order_by(FileSnapshot.version.desc(), FileSnapshot.id.desc())
+        ).first()
+        restored = "" if previous is None else previous.content
+        snapshot = create_file_snapshot(session, row.file_entry_id, restored)
+        session.flush()
+        results.append(AppliedFile(path=row.path, status="undone",
+                                   snapshot_id=snapshot.id))
+
+    # Rejected, not completed: nothing this run wrote is in the project any
+    # more, and a later reader of the history should not be told otherwise.
+    if results:
+        _settle(session, task, TASK_REJECTED)
+
+    # Not session.commit(): two savers can plan the same version number, and
+    # the unique index on (file_id, version) is what stops the second landing.
+    # This turns that rejection into a 409 the client can act on.
     commit_snapshot(session)
     return results

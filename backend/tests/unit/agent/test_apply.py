@@ -382,3 +382,203 @@ class TestAppendOnly:
             # Every original row is still there, byte for byte.
             assert before == after[: len(before)]
             assert len(after) == len(before) + 1
+
+
+class TestReject:
+    def test_marks_rows_rejected_and_leaves_the_project_untouched(self, fx) -> None:
+        from src.agent.apply import reject_task
+        from src.agent.models import EDIT_REJECTED
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            before = [(r.id, r.content) for r in s.exec(select(FileSnapshot)).all()]
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+
+            results = reject_task(s, task)
+
+            assert [r.status for r in results] == [EDIT_REJECTED]
+            after = [(r.id, r.content) for r in s.exec(select(FileSnapshot)).all()]
+            assert before == after
+
+    def test_leaves_a_conflicted_row_alone(self, fx) -> None:
+        # A conflicted row is neither pending nor applied: it already lost, and
+        # relabelling it rejected would claim the user made a decision they did
+        # not make.
+        from src.agent.apply import reject_task
+        from src.agent.models import EDIT_CONFLICTED
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            row = s.exec(select(AgentFileEdit)).one()
+            row.status = EDIT_CONFLICTED
+            s.add(row); s.commit()
+            task = s.get(AgentTask, task_id)
+
+            assert reject_task(s, task) == []
+            assert s.exec(select(AgentFileEdit)).one().status == EDIT_CONFLICTED
+
+
+class TestUndo:
+    def test_restores_content_by_writing_a_new_snapshot(self, fx) -> None:
+        from src.agent.apply import undo_task
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+            accepted_version = get_latest_file_snapshot(s, entry_id).version
+
+            undo_task(s, task)
+
+            latest = get_latest_file_snapshot(s, entry_id)
+            assert latest.content == LONG
+            # A new row, not a resurrected one.
+            assert latest.version == accepted_version + 1
+
+    def test_undo_deletes_a_created_file(self, fx) -> None:
+        from src.agent.apply import undo_task
+
+        _, engine, project_id, _, task_id = fx
+        with Session(engine) as s:
+            stage_create(s, task_id, project_id, "appendix.tex", "New appendix.")
+            s.commit()
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+
+            undo_task(s, task)
+
+            assert s.exec(
+                select(FileEntry).where(FileEntry.name == "appendix.tex")
+            ).first() is None
+
+    def test_undo_is_refused_when_the_file_moved_after_accept(self, fx) -> None:
+        from src.agent.apply import UndoError, undo_task
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+            # A human edits afterwards; undoing now would discard their work.
+            create_file_snapshot(s, entry_id, "theirs")
+            s.commit()
+            before = get_latest_file_snapshot(s, entry_id).version
+
+            with pytest.raises(UndoError):
+                undo_task(s, task)
+
+            assert get_latest_file_snapshot(s, entry_id).version == before
+
+    def test_availability_is_rechecked_inside_the_transaction(self, fx) -> None:
+        # The version undo was offered under can move while the user looks at
+        # the button, so the check has to be where the write is.
+        from src.agent.apply import UndoError, undo_available, undo_task
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+            assert undo_available(s, task) is True
+
+            create_file_snapshot(s, entry_id, "theirs")
+            s.commit()
+
+            with pytest.raises(UndoError):
+                undo_task(s, task)
+
+    def test_undo_never_deletes_a_snapshot(self, fx) -> None:
+        from src.agent.apply import undo_task
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+            before_ids = {r.id for r in s.exec(select(FileSnapshot)).all()}
+
+            undo_task(s, task)
+
+            after_ids = {r.id for r in s.exec(select(FileSnapshot)).all()}
+            assert before_ids <= after_ids
+
+    def test_undo_ignores_a_row_that_was_never_applied(self, fx) -> None:
+        # Pending and applied are different states. Undoing a pending row would
+        # write a restoring snapshot for a change the project never saw.
+        from src.agent.apply import undo_task
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+            before = get_latest_file_snapshot(s, entry_id).version
+
+            assert undo_task(s, task) == []
+            assert get_latest_file_snapshot(s, entry_id).version == before
+
+
+class TestTerminalStatus:
+    """The project allows one active task, and awaiting_review is active.
+
+    Until something moves the status out of it, the user cannot submit another
+    run -- so every path out of review has to land somewhere terminal.
+    """
+
+    def test_accept_completes_the_task(self, fx) -> None:
+        from src.agent.models import TASK_COMPLETED
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+
+            accept_task(s, task)
+
+            assert task.status == TASK_COMPLETED
+            assert task.finished_at is not None
+
+    def test_a_partial_accept_stays_in_review(self, fx) -> None:
+        _, engine, project_id, entry_id, task_id = fx
+        with Session(engine) as s:
+            other = FileEntry(project_id=project_id, name="ch2.tex", type="file")
+            s.add(other); s.commit(); s.refresh(other)
+            create_file_snapshot(s, other.id, "chapter two")
+            s.commit()
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            stage_edit(s, task_id, other, Replacement("two", "TWO"))
+            s.commit()
+            task = s.get(AgentTask, task_id)
+
+            accept_task(s, task, paths=["ch2.tex"])
+
+            assert task.status == TASK_AWAITING_REVIEW
+
+    def test_reject_rejects_the_task(self, fx) -> None:
+        from src.agent.apply import reject_task
+        from src.agent.models import TASK_REJECTED
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+
+            reject_task(s, task)
+
+            assert task.status == TASK_REJECTED
+
+    def test_undo_rejects_the_task(self, fx) -> None:
+        from src.agent.apply import undo_task
+        from src.agent.models import TASK_REJECTED
+
+        _, engine, _, entry_id, task_id = fx
+        with Session(engine) as s:
+            _stage(s, task_id, entry_id, "paragraph 1", "PARAGRAPH ONE")
+            task = s.get(AgentTask, task_id)
+            accept_task(s, task)
+
+            undo_task(s, task)
+
+            assert task.status == TASK_REJECTED
