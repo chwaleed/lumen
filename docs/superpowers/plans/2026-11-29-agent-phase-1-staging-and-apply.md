@@ -2650,11 +2650,41 @@ Expected: FAIL — `ImportError: cannot import name 'reject_task'`.
 - [ ] **Step 3: Write reject and undo**
 
 Append to `backend/src/agent/apply.py`, and add `EDIT_REJECTED` and
-`TASK_REJECTED`, `TASK_COMPLETED` to the imports from `src.agent.models`:
+`TASK_REJECTED`, `TASK_COMPLETED` to the imports from `src.agent.models`.
+
+**`task.status` is this task's responsibility, and the imports above are what
+settles it.** `accept_task` deliberately leaves it alone, but `awaiting_review`
+is in `TASK_ACTIVE_STATUSES` and `agent_tasks` carries a partial unique index
+allowing a project only ONE active task -- so a run left in review holds the
+slot and the user can never submit another. Every terminal path has to call
+`_settle`, and a path that only imports the constants without using them leaves
+the project permanently wedged.
 
 ```python
 class UndoError(Exception):
     """An accepted run cannot be undone safely."""
+
+
+def _settle(session: Session, task: AgentTask, status: str) -> None:
+    """End the run once no row is still waiting on a decision.
+
+    A row still pending means the review genuinely is not over -- accepting one
+    file of three is not the end of the run -- so only an empty pending set
+    settles it. Accepting every row settles the task even when all of them
+    conflicted: nothing is left to decide, and the slot has to be released.
+    """
+    pending = session.exec(
+        select(AgentFileEdit.id).where(
+            AgentFileEdit.task_id == task.id,
+            AgentFileEdit.status == EDIT_PENDING,
+        )
+    ).first()
+    if pending is not None:
+        return
+
+    task.status = status
+    task.finished_at = utc_now()
+    session.add(task)
 
 
 def reject_task(
