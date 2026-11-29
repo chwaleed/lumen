@@ -1,16 +1,16 @@
-"""B1. The file tree the agent sees: structure, never content."""
+"""B1. The file tree the agent sees: structure, never content. B4, the read set."""
 import dataclasses
 
 import pytest
-from sqlmodel import Session
+from sqlmodel import Session, select
 
-from src.agent.models import EDIT_REJECTED, AgentTask
+from src.agent.models import EDIT_REJECTED, AgentStep, AgentTask
 from src.agent.overlay import stage_create, stage_edit
 from src.agent.replacements import Replacement
 from src.agent.tools.base import ToolError
-from src.agent.tools.files import FileInfo, list_files
+from src.agent.tools.files import FileInfo, list_files, read_file
 from src.file_entries.models import FileEntry
-from src.file_snapshots.service import create_file_snapshot
+from src.file_snapshots.service import create_file_snapshot, get_latest_file_snapshot
 
 
 class TestListFiles:
@@ -126,6 +126,109 @@ class TestListFiles:
         by_path = {i.path: i for i in list_files(ctx)}
 
         assert by_path["main.tex"].size_bytes == len(b"Hello wonderful world")
+
+
+class TestReadFile:
+    def test_reads_through_the_overlay(self, ctx, fixture) -> None:
+        # Catches a read that goes straight to the latest snapshot: the agent
+        # would edit a file, read it back, and find its own change missing.
+        _, engine, _, entry_id, task_id = fixture
+        with Session(engine) as session:
+            entry = session.get(FileEntry, entry_id)
+            stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
+            session.commit()
+
+            assert read_file(ctx, "main.tex").content == "Goodbye world"
+            # The project is untouched; that is the whole point of the overlay.
+            assert get_latest_file_snapshot(session, entry_id).content == "Hello world"
+
+    def test_another_task_does_not_see_this_overlay(self, ctx, other_ctx, fixture) -> None:
+        # Catches an overlay lookup keyed on path alone, which would leak one
+        # task's staged edit into every other task on the project.
+        _, engine, _, entry_id, task_id = fixture
+        with Session(engine) as session:
+            entry = session.get(FileEntry, entry_id)
+            stage_edit(session, task_id, entry, Replacement("Hello", "Goodbye"))
+            session.commit()
+
+        assert read_file(ctx, "main.tex").content == "Goodbye world"
+        assert read_file(other_ctx, "main.tex").content == "Hello world"
+
+    def test_a_whole_file_read_over_the_ceiling_is_refused_not_truncated(
+        self, ctx, big_file
+    ) -> None:
+        """Catches a silent truncation, and a refusal that names neither number.
+
+        `big_file` is 100 lines of `line N`, comfortably over both ceilings.
+        The first draft set the ceiling to 16 against an 11-byte `main.tex`, so
+        `11 > 16` was False and the test DID NOT RAISE -- and its paired paged
+        test reused the same 16 against the same 11 bytes, so fixing one broke
+        the other. The two need different numbers and a file bigger than both.
+        """
+        over = ctx.settings.model_copy(update={"agent_max_read_bytes": 64})
+        with pytest.raises(ToolError) as caught:
+            read_file(ctx, big_file.path, settings=over)
+        # Both numbers, because "too big" without them tells the agent nothing
+        # about how to page.
+        assert "64" in str(caught.value)
+        assert str(big_file.size_bytes) in str(caught.value)
+
+    def test_a_paged_read_of_the_same_file_succeeds(self, ctx, big_file) -> None:
+        # Catches applying the whole-file ceiling to a slice, and a 0-based
+        # offset -- which would return "line 4\nline 5" from the same call.
+        over = ctx.settings.model_copy(update={"agent_max_read_bytes": 64})
+        got = read_file(ctx, big_file.path, offset=3, limit=2, settings=over)
+        assert got.content == "line 3\nline 4"
+        assert (got.start_line, got.end_line) == (3, 4)
+        assert got.total_lines == 100
+
+    def test_the_hash_is_of_the_whole_file_even_on_a_partial_read(
+        self, ctx, fixture, _nest
+    ) -> None:
+        # Catches hashing the slice: the conflict policy would then see drift
+        # on every file the agent happened to page through.
+        _, engine, project_id, _, _ = fixture
+        with Session(engine) as session:
+            _nest(session, project_id, "chapters", "long.tex",
+                  "\n".join(f"line {n}" for n in range(1, 21)))
+            session.commit()
+
+        whole = read_file(ctx, "chapters/long.tex")
+        part = read_file(ctx, "chapters/long.tex", offset=3, limit=2)
+
+        assert part.content == "line 3\nline 4"
+        # Drift detection in the conflict policy must not depend on how the
+        # agent chose to page, so the hash covers the file, not the slice.
+        assert part.content_sha256 == whole.content_sha256
+        assert part.total_lines == 20
+
+    def test_the_read_is_recorded_as_a_step(self, ctx, fixture) -> None:
+        # Catches a read_file that returns the right data but records nothing:
+        # the conflict policy reads drift off the step rows, not the return.
+        _, engine, _, _, task_id = fixture
+        got = read_file(ctx, "main.tex", offset=1, limit=1)
+
+        with Session(engine) as session:
+            step = session.exec(
+                select(AgentStep).where(AgentStep.task_id == task_id)
+            ).one()
+        assert step.tool_name == "read_file"
+        assert step.tool_output["content_sha256"] == got.content_sha256
+        assert step.tool_output["version"] == got.version
+        # The COST of retrieval, which a line count cannot be turned back into.
+        assert step.tool_output["result_bytes"] == len(b"Hello world")
+
+    def test_an_unknown_path_is_a_tool_error_naming_it(self, ctx) -> None:
+        # Catches a lookup that returns None or raises a bare AttributeError,
+        # leaving the agent with no idea which path it got wrong.
+        with pytest.raises(ToolError, match="nope.tex"):
+            read_file(ctx, "nope.tex")
+
+    def test_an_uploaded_asset_is_refused(self, ctx) -> None:
+        # `fig.png` has a file_url and no snapshot, so without the asset guard
+        # this returns empty content and the agent concludes the file is blank.
+        with pytest.raises(ToolError, match="asset"):
+            read_file(ctx, "fig.png")
 
 
 class TestMissingTask:

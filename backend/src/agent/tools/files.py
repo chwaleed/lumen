@@ -7,10 +7,11 @@ from sqlmodel import Session
 
 from src.agent.models import AgentTask
 from src.agent.overlay import entry_path, overlay_content, overlay_creates
-from src.agent.tools.base import ToolContext, ToolError
+from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.core.config import Settings, get_settings
 from src.file_entries.models import FileEntry
 from src.file_entries.service import list_project_files
-from src.file_snapshots.service import get_latest_file_snapshot
+from src.file_snapshots.service import content_hash, get_latest_file_snapshot
 from src.projects.models import Project
 
 
@@ -108,5 +109,112 @@ def list_files(ctx: ToolContext) -> list[FileInfo]:
         if task is None:
             raise ToolError("This agent task no longer exists.")
         result = _list_files(session, task)
+        session.commit()
+        return result
+
+
+@dataclass(frozen=True)
+class FileRead:
+    path: str
+    content: str
+    start_line: int
+    end_line: int
+    total_lines: int
+    version: int
+    content_sha256: str
+
+
+def resolve_entry(session: Session, task: AgentTask, path: str) -> FileEntry:
+    """The entry at `path`, or a ToolError naming it.
+
+    One lookup for every path-taking tool, so "what counts as a path" cannot
+    drift between read_file, edit_file and search.
+    """
+    project = session.get(Project, task.project_id)
+    if project is not None:
+        for entry in list_project_files(session, project):
+            if entry.type != "folder" and entry_path(session, entry) == path:
+                return entry
+    raise ToolError(f"No file at {path!r} in this project.")
+
+
+def _read_file(
+    session: Session,
+    task: AgentTask,
+    path: str,
+    offset: int | None = None,
+    limit: int | None = None,
+    *,
+    iteration: int = 0,
+    settings: Settings | None = None,
+) -> FileRead:
+    """Read `path` as this task sees it. `offset`/`limit` are 1-based lines.
+
+    1-based because every other position the agent is shown is -- outline lines,
+    search line numbers, locate line ranges, LaTeX error positions -- so a byte
+    offset would be the only 0-based quantity in the tool surface.
+
+    A whole-file read over the ceiling is refused rather than truncated: a
+    silent truncation makes the agent reason about a document whose end it
+    cannot see, and a thesis chapter is exactly that file.
+    """
+    settings = settings or get_settings()
+    entry = resolve_entry(session, task, path)
+    if entry.file_url:
+        raise ToolError(f"{path!r} is an uploaded asset, not editable text.")
+
+    content, version = file_content(session, task, entry)
+    whole_hash = content_hash(content)
+    lines = content.split("\n")
+
+    if offset is None and limit is None:
+        size = len(content.encode("utf-8"))
+        if size > settings.agent_max_read_bytes:
+            raise ToolError(
+                f"{path!r} is {size} bytes, over the "
+                f"{settings.agent_max_read_bytes} byte ceiling for one read. "
+                f"It has {len(lines)} lines; read it in pages with offset and limit."
+            )
+        start, end = 1, len(lines)
+        slice_text = content
+    else:
+        start = max(1, offset or 1)
+        end = len(lines) if limit is None else min(len(lines), start + limit - 1)
+        slice_text = "\n".join(lines[start - 1:end])
+        size = len(slice_text.encode("utf-8"))
+        if size > settings.agent_max_read_bytes:
+            raise ToolError(
+                f"Lines {start}-{end} of {path!r} are {size} bytes, over the "
+                f"{settings.agent_max_read_bytes} byte ceiling. Ask for fewer lines."
+            )
+
+    record_step(
+        session, task, node="tool", iteration=iteration, tool_name="read_file",
+        tool_input={"path": path, "offset": offset, "limit": limit},
+        # The read set of the conflict policy: hash of the WHOLE file at this
+        # version, so drift detection does not care how the agent paged.
+        tool_output={"path": path, "version": version, "content_sha256": whole_hash,
+                     # §1.1 needs the COST of retrieval, and a row count cannot be
+                     # turned back into bytes after the fact.
+                     "result_bytes": len(slice_text.encode("utf-8"))},
+    )
+    return FileRead(path=path, content=slice_text, start_line=start, end_line=end,
+                    total_lines=len(lines), version=version, content_sha256=whole_hash)
+
+
+def read_file(ctx: ToolContext, path: str, offset: int | None = None,
+              limit: int | None = None, *, settings: Settings | None = None) -> FileRead:
+    """The public tool. Same shape as `list_files`: see its docstring for the rule.
+
+    `record_step` returns an `AgentStep`, so the hash and version are read off
+    plain locals before the commit -- a returned row would be detached and
+    expired by the time the caller touched it.
+    """
+    with ctx.session() as session:
+        task = session.get(AgentTask, ctx.task_id)
+        if task is None:
+            raise ToolError("This agent task no longer exists.")
+        result = _read_file(session, task, path, offset, limit,
+                            iteration=ctx.iteration, settings=settings or ctx.settings)
         session.commit()
         return result
