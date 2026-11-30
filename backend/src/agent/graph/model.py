@@ -1,0 +1,205 @@
+"""The one file in this project that talks to Anthropic.
+
+One call per invocation and no retry loop: whether a failed call is worth
+repeating depends on the run's remaining budget and its halt reasons, which are
+the graph's business, not the wrapper's.
+
+Everything priced or shaped comes from the `Settings` the caller hands in --
+never from a module constant -- so a test can price a run or tighten a ceiling
+without a process-wide patch. `get_settings` is lru_cached, so a patched
+environment would never reach it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from anthropic import Anthropic
+
+from src.core.config import Settings
+
+# Compaction is the only reason this goes through `client.beta.messages`: the
+# edit and the beta flag must travel together or the server ignores the edit.
+COMPACTION_BETA = "compact-2026-01-12"
+CONTEXT_MANAGEMENT = {"edits": [{"type": "compact_20260112"}]}
+
+# Opus 5 allows at most FOUR cache_control breakpoints per request, and each one
+# looks back at most TWENTY content blocks for a previous entry. Marking every
+# ~15 blocks leaves slack for a turn that appends a tool_use/tool_result pair
+# without pushing the next lookback past 20 -- at 20 it would be exact, and one
+# extra block would miss the cache with no error.
+CACHE_BREAKPOINT_EVERY = 15
+MAX_CACHE_BREAKPOINTS = 4
+
+
+@dataclass(frozen=True)
+class ModelResult:
+    """One model turn, already read once so the graph does not re-read it.
+
+    `content` is the WHOLE content list, unmodified: it goes back into the
+    transcript verbatim, because compaction state rides in blocks this code
+    does not recognise and a reconstructed subset loses it silently.
+    """
+
+    content: list
+    stop_reason: str
+    refused: bool
+    text: str | None
+    tool_calls: list[dict]
+    input_tokens: int
+    cache_creation_tokens: int  # from cache_creation_INPUT_tokens
+    cache_read_tokens: int  # from cache_read_INPUT_tokens
+    output_tokens: int
+    cost_microdollars: int
+
+
+def build_client(settings: Settings) -> Anthropic:
+    """The one place the model key is read.
+
+    Raises rather than letting the SDK do it, and names the variable: a key
+    that is simply absent otherwise surfaces as an `AuthenticationError` three
+    frames inside the SDK at the first model call, long after startup, with
+    nothing in the message a deployer can act on. Importing this module without
+    a key stays fine -- the check is here, not at import.
+    """
+    if settings.anthropic_api_key is None:
+        raise RuntimeError(
+            "ANTHROPIC_API_KEY is not set. The agent worker needs it; nothing "
+            "else in this service does."
+        )
+    return Anthropic(api_key=settings.anthropic_api_key)
+
+
+def cost_microdollars(usage, settings: Settings) -> int:
+    """What this turn cost, in microdollars, at the prices in `settings`.
+
+    `input_tokens` is the UNCACHED REMAINDER only, so the three input counters
+    sum to the prompt rather than overlapping -- adding them double-counts
+    nothing, but treating `input_tokens` as the total undercounts the prompt.
+
+    Dollars-per-million-tokens times tokens is dollars-per-million, which is
+    microdollars already; the division and multiplication cancel, so there is
+    no scale factor here to get wrong.
+    """
+    per_input = settings.agent_input_cost_per_mtok
+    return round(
+        usage.input_tokens * per_input
+        + usage.cache_creation_input_tokens
+        * per_input
+        * settings.agent_cache_write_multiplier
+        + usage.cache_read_input_tokens
+        * per_input
+        * settings.agent_cache_read_multiplier
+        + usage.output_tokens * settings.agent_output_cost_per_mtok
+    )
+
+
+def with_cache_breakpoints(messages: list, settings: Settings) -> list:
+    """A copy of `messages` with cache_control markers placed for a hit.
+
+    Copies rather than marking in place, and drops any marker it finds: the
+    breakpoints move every turn, and four stale ones exhaust the per-request
+    maximum so this turn's placement would silently do nothing.
+
+    Placed from the END backwards, so the last marker is always on the final
+    block and the next turn's lookback reaches it. Below Opus 5's 512-token
+    minimum cacheable prefix a breakpoint caches nothing -- silently, with
+    `cache_creation_input_tokens` at 0 and no error -- which is why the step is
+    counted in blocks of real content rather than in messages.
+    """
+    turns = [{**message, "content": _content_blocks(message)} for message in messages]
+    blocks = [block for turn in turns for block in turn["content"]]
+    for index in _breakpoint_indices(len(blocks)):
+        # ponytail: a block that is neither a dict nor a pydantic model cannot
+        # carry a marker, so it is skipped rather than crashing the turn. Both
+        # halves of a real transcript normalise to dicts above, so this is a
+        # guard against a future block shape, not a live path.
+        if isinstance(blocks[index], dict):
+            blocks[index]["cache_control"] = {"type": "ephemeral"}
+    return turns
+
+
+def call_model(client, messages: list, tools: list, settings: Settings) -> ModelResult:
+    """One Messages call, read into a ModelResult.
+
+    `thinking` is set explicitly even though Opus 5 thinks by default, so the
+    request says what it means; `budget_tokens`, `temperature`, `top_p` and
+    `top_k` are absent because each is a 400 on Opus 5. Depth is
+    `output_config.effort`.
+    """
+    response = client.beta.messages.create(
+        model=settings.agent_model,
+        max_tokens=settings.agent_max_tokens_per_call,
+        thinking={"type": "adaptive"},
+        output_config={"effort": settings.agent_effort},
+        betas=[COMPACTION_BETA],
+        context_management=CONTEXT_MANAGEMENT,
+        messages=with_cache_breakpoints(messages, settings),
+        tools=tools,
+    )
+    # Branch on stop_reason, never on the truthiness of stop_details: the API
+    # populates stop_details only on a refusal and may leave it null even then.
+    refused = response.stop_reason == "refusal"
+    usage = response.usage
+    return ModelResult(
+        content=response.content,
+        stop_reason=response.stop_reason,
+        refused=refused,
+        text=_first_text(response.content),
+        tool_calls=[
+            {"id": block.id, "name": block.name, "input": block.input}
+            for block in response.content
+            if getattr(block, "type", None) == "tool_use"
+        ],
+        input_tokens=usage.input_tokens,
+        cache_creation_tokens=usage.cache_creation_input_tokens,
+        cache_read_tokens=usage.cache_read_input_tokens,
+        output_tokens=usage.output_tokens,
+        cost_microdollars=cost_microdollars(usage, settings),
+    )
+
+
+def _first_text(content: list) -> str | None:
+    """The first text block's text, or None when the turn carried none.
+
+    Iterates instead of indexing `content[0]`: a refusal arrives as HTTP 200
+    with empty or partial content, and thinking blocks come first whenever the
+    model thought, so `content[0].text` is wrong in both of the shapes that
+    matter.
+    """
+    for block in content:
+        if getattr(block, "type", None) == "text":
+            return block.text
+    return None
+
+
+def _content_blocks(message: dict) -> list[dict]:
+    """One message's content as a list of fresh, markerless blocks."""
+    content = message["content"]
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return [_block(block) for block in content]
+
+
+def _block(block):
+    """A response block or request block as a dict we may safely mark.
+
+    Assistant turns hold the SDK's own block models, which cannot take a
+    `cache_control` key; `model_dump` turns one into the same JSON the SDK
+    would have serialised, so nothing is dropped or renamed on the way back.
+    """
+    if isinstance(block, dict):
+        return {key: value for key, value in block.items() if key != "cache_control"}
+    dump = getattr(block, "model_dump", None)
+    if dump is None:
+        return block
+    return {key: value for key, value in dump().items() if key != "cache_control"}
+
+
+def _breakpoint_indices(total: int) -> list[int]:
+    """Which block indices to mark, counting back from the last block."""
+    indices = []
+    index = total - 1
+    while index >= 0 and len(indices) < MAX_CACHE_BREAKPOINTS:
+        indices.append(index)
+        index -= CACHE_BREAKPOINT_EVERY
+    return sorted(indices)
