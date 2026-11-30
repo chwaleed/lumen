@@ -162,6 +162,13 @@ class Settings(BaseSettings):
         default=1, alias="AGENT_MAX_CONCURRENT_COMPILES_PER_USER"
     )
 
+    # How long an `awaiting_review` task keeps the project's one active slot
+    # before the Phase 4 sweeper auto-rejects it. `finalise` stamps
+    # `review_expires_at` from this on the way in; without it the column stays
+    # NULL and a halted run holds the slot for ever, which is a project nobody
+    # can start another agent on.
+    agent_review_ttl_hours: int = Field(default=72, alias="AGENT_REVIEW_TTL_HOURS")
+
     # The model. Required for the worker, optional for everything else -- 591
     # tests import this package with no key, and C19 pins that.
     anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")

@@ -51,6 +51,12 @@ class AgentState(TypedDict):
     # status, and it is the one sentence the user gets about why a run stopped.
     halt_reason: str | None
 
+    # The model's closing text, carried so `finalise` can write
+    # `AgentTask.summary` (design.md:539). Distinct from `halt_reason`: the
+    # summary is what the agent says it did, the halt reason is why we stopped
+    # it, and a run can have either without the other.
+    summary: str | None
+
     # No-progress trips so far. The first one re-plans; the second halts, so
     # this cannot collapse into a bool.
     stalls: int

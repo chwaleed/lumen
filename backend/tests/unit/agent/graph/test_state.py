@@ -74,7 +74,8 @@ class TestAgentState:
         # is not redefined.
         assert set(AgentState.__annotations__) == {
             "task_id", "iteration", "messages", "pending_tool_calls",
-            "tool_results", "halt_reason", "stalls", "remaining_steps",
+            "tool_results", "halt_reason", "summary", "stalls",
+            "remaining_steps",
         }
 
     def test_remaining_steps_is_langgraphs_managed_value(self) -> None:

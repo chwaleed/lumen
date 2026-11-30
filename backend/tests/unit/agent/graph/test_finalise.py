@@ -9,6 +9,8 @@ the sweeper times it out.
 """
 from __future__ import annotations
 
+from datetime import timedelta
+
 from sqlmodel import Session, select
 
 from src.agent.graph.finalise import finalise
@@ -35,6 +37,7 @@ def _state(task_id: int, **overrides) -> dict:
         "pending_tool_calls": [],
         "tool_results": [],
         "halt_reason": CEILING,
+        "summary": None,
         "stalls": 0,
         "remaining_steps": 2,
     }
@@ -62,6 +65,50 @@ class TestC9:
         # A task with no `finished_at` is what Phase 4's sweeper would have to
         # guess at, so every exit sets one.
         assert task.finished_at is not None
+
+    def test_entering_review_stamps_the_ttl_the_sweeper_compares_against(
+        self, graph_ctx
+    ) -> None:
+        """design.md:142 -- set when entering `awaiting_review`.
+
+        This node is the only code that enters that state, so a NULL here is
+        a run holding the project's one active slot for ever: Phase 4's
+        sweeper has nothing to compare against and never expires it. The same
+        shape as `deadline_at`, whose only writer was also still unbuilt.
+        """
+        ctx, engine, task_id = graph_ctx
+        edit_file(ctx, "main.tex", "opening", "first")
+
+        finalise(_state(task_id), ctx)
+
+        task = _reload(engine, task_id)
+        assert task.review_expires_at is not None
+        # Derived from the configured TTL, not a hardcoded 72 -- a test that
+        # passes against a literal cannot tell the setting is being read.
+        expected = task.finished_at + timedelta(
+            hours=ctx.settings.agent_review_ttl_hours)
+        assert abs((task.review_expires_at - expected).total_seconds()) < 2
+
+    def test_a_failed_run_gets_no_review_deadline(self, graph_ctx) -> None:
+        # Only `awaiting_review` holds the slot, so only it needs expiring.
+        # Stamping every exit would have the sweeper reasoning about runs it
+        # has no business touching.
+        ctx, engine, task_id = graph_ctx
+
+        finalise(_state(task_id), ctx)
+
+        task = _reload(engine, task_id)
+        assert task.status == TASK_FAILED
+        assert task.review_expires_at is None
+
+    def test_the_closing_report_reaches_the_row(self, graph_ctx) -> None:
+        # design.md:539 gives the summary to this node. `plan` carries the
+        # model's last text in state; nobody was writing the column.
+        ctx, engine, task_id = graph_ctx
+
+        finalise(_state(task_id, summary="Fixed the undefined citation."), ctx)
+
+        assert _reload(engine, task_id).summary == "Fixed the undefined citation."
 
     def test_a_ceiling_with_an_empty_overlay_fails(self, graph_ctx) -> None:
         # The other half: `failed` is for a run with nothing to show. Parking

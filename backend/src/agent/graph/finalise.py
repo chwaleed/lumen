@@ -1,6 +1,8 @@
 """The `finalise` node: the graph's single exit."""
 from __future__ import annotations
 
+from datetime import timedelta
+
 from sqlmodel import Session, select
 
 from src.agent.graph.state import AgentState
@@ -53,9 +55,22 @@ def finalise(state: AgentState, ctx: ToolContext) -> AgentState:
         halt_reason = state.get("halt_reason")
         if _has_pending_edits(session, task.id):
             task.status = TASK_AWAITING_REVIEW
+            # Stamped here because this is the ONLY code that enters
+            # `awaiting_review` (design.md:142, "set when entering
+            # awaiting_review"). Left NULL, the Phase 4 sweeper has no expiry
+            # to compare against, so the run holds the project's one active
+            # slot for ever -- the same shape as `deadline_at`, whose only
+            # writer was also still unbuilt.
+            task.review_expires_at = utc_now() + timedelta(
+                hours=ctx.settings.agent_review_ttl_hours)
         else:
             task.status = TASK_FAILED if halt_reason else TASK_COMPLETED
         task.halt_reason = halt_reason
+        # design.md:539 gives the closing report to this node. `plan` carries
+        # the model's last text into state; a run that never got one (an
+        # immediate refusal, a ceiling on iteration zero) leaves it None
+        # rather than inventing a summary.
+        task.summary = state.get("summary")
         # Every exit sets one: a terminal task without `finished_at` is
         # indistinguishable from a crashed one, and the sweeper would have to
         # guess.
