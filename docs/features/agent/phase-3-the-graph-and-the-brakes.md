@@ -80,7 +80,30 @@ product decision, not a graph one — C4 halts readably instead).
 | `ToolError(msg, retryable=False)` | `retryable` is the only thing a caller decides on. A queue timeout is retryable; a refused path never will be. |
 | `record_step` / `next_seq` | One step row per tool call. `uq_agent_steps_task_seq` makes `(task_id, seq)` unique on **both** backends, so a racing writer gets an `IntegrityError` that rolls its whole tool call back — **but it does not make a replay idempotent**, because `seq` is derived as `max+1`. |
 | `result_bytes` | One helper in `base.py`, counted over the serialisation the model actually receives. **Its meaning changed during Phase 2's final fix round**, so a `retrieval_tokens` figure spanning that change compares two instruments. Nothing accumulates it yet; this phase is what starts. |
-| `AgentStep` columns | `seq`, `node`, `iteration`, `tool_name`, `tool_input`, `tool_output`, `message`, and all four token counters plus `cost_microdollars`. |
+| `AgentStep` columns | `seq`, `node`, `iteration`, `tool_name`, `tool_input`, `tool_output`, `message`, `tool_args_sha256`, `result_sha256`, `duration_ms`, `error`, all four token counters, `cost_microdollars`. Verified against `models.py` — **every column this phase needs already exists**, which is what makes "no migration" true rather than hopeful. |
+| Counter naming | The task and step rows call them `cache_creation_tokens` / `cache_read_tokens`; the API returns `cache_creation_input_tokens` / `cache_read_input_tokens`. **The names differ by `_input`.** Mapping the wrong pair reads as zero cache activity forever, with no error — so C18 pins the mapping, not just the arithmetic. |
+
+#### The gap this phase has to close first
+
+`record_step` takes `node`, `iteration`, `tool_name`, `tool_input`, `tool_output` and
+`message` — and **nothing else**. It accepts no hashes, no token counters, no `duration_ms`
+and no `error`. Grepping `src/` for `tool_args_sha256` and `result_sha256` outside
+`models.py` returns nothing: Phase 2's five recorders never set either one.
+
+So the columns the no-progress detector reads are present and **permanently NULL**. C10–C16
+cannot pass against the current `record_step`, and C18 cannot either. Two consequences the
+task list has to respect:
+
+- **Extending `record_step`, and the canonical hashing, both belong to Task 1** — not to
+  Task 4 and Task 6 separately. Both need them, they are meant to run in parallel, and two
+  implementers hashing "the same" arguments will disagree on key order, separators and
+  unicode escaping. A hash that disagrees across writers makes every repeat look novel, so
+  the detector silently never fires. One definition, in `base.py`, next to `result_bytes` —
+  which exists for exactly this reason after the same thing happened to it in Phase 2.
+- **Hashing is over the canonical JSON form**: `sort_keys=True`,
+  `separators=(",", ":")`, `ensure_ascii=False`, UTF-8. Written down because every one of
+  those four defaults is wrong for a stable hash, and `json.dumps` silently changes the
+  digest if any of them drifts between writers.
 | `TASK_TERMINAL_STATUSES` | `completed`, `rejected`, `failed`, `cancelled`. `awaiting_review` is **active**, and the partial unique index allows one active task per project. |
 
 ### Carried in from Phase 2's review, to be settled here
@@ -256,7 +279,7 @@ so a value sized to the answer alone truncates the answer.
 
 | # | Task | Acceptance tests | Parallel-safe with |
 |---|---|---|---|
-| 1 | Dependencies, settings, and the stub model | C19, C20 | — must be first |
+| 1 | Dependencies, settings, step hashing, `record_step`, the stub model | C19, C20 | — must be first |
 | 2 | State, `finalise`, and the reconciliations | C9 | — |
 | 3 | The model wrapper: refusal, whole content, cache, cost | C4, C5, C6, C18, C21 | 5, 6, 8 |
 | 4 | `act`: one tool call, replay-safe compile | C1, C2, C3 | 5, 6, 8 |
