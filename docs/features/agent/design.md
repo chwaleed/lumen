@@ -1009,6 +1009,10 @@ DBOS_APP_NAME                  default lumen-agent
 DBOS_APPLICATION_VERSION       PINNED to a workflow-contract version (§7.0),
                                never a per-build value
 AGENT_MODEL                    default claude-opus-5
+AGENT_EFFORT                   default high        (output_config.effort; Opus 5
+                               removed budget_tokens, so depth is set here)
+AGENT_MAX_TOKENS_PER_CALL      default 16_000      (caps thinking AND response
+                               text together, so it needs headroom)
 AGENT_INPUT_COST_PER_MTOK      default 5.00
 AGENT_OUTPUT_COST_PER_MTOK     default 25.00
 AGENT_CACHE_WRITE_MULTIPLIER   default 1.25
@@ -1019,7 +1023,7 @@ AGENT_MAX_TOKENS               default 2_000_000
 AGENT_MAX_WALL_SECONDS         default 1800
 AGENT_POLL_SECONDS             default 2.0
 AGENT_MAX_FILE_BYTES           default 1_048_576
-AGENT_READ_MAX_BYTES           default 65_536      (per read_file call)
+AGENT_MAX_READ_BYTES           default 262_144     (per read_file call)
 AGENT_SEARCH_MAX_RESULTS       default 50
 AGENT_OUTLINE_MAX_HEADINGS     default 2000     (a 300-page thesis has ~200)
 AGENT_LOCATE_CONTEXT_LINES     default 40       (lines returned around a page hit)
@@ -1044,6 +1048,16 @@ AGENT_REVIEW_TTL_HOURS                default 72
 AGENT_STEP_PAYLOAD_RETENTION_DAYS     default 30
 AGENT_SWEEP_INTERVAL_SECONDS          default 300
 ```
+
+**The read ceiling: the spec moved, not the code.** This section said
+`AGENT_READ_MAX_BYTES`, default 65,536; Phase 2 shipped `AGENT_MAX_READ_BYTES`
+at 262,144, and both the name and the value differed. The shipped pair wins.
+The name, because it matches `AGENT_MAX_FILE_BYTES` beside it and is already in
+`config.py` and in the tests. The value, because `read_file` **refuses** rather
+than truncating: the failure mode of too low a ceiling is a legitimate thesis
+chapter the agent cannot read at all, not a degraded read, and 64 KB is inside
+the range a real chapter reaches. A ceiling here exists to stop a runaway, not
+to ration normal work.
 
 `AGENT_USER_COST_CAP_MICRODOLLARS` defaults to $5 per day, below one run's
 `AGENT_MAX_TOKENS` ceiling of roughly $18. That is intentional and not a
