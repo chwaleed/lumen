@@ -16,7 +16,14 @@ from pathlib import Path
 from sqlmodel import Session, select
 
 from src.agent.models import AgentTask
-from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
+from src.agent.tools.base import (
+    ToolContext,
+    ToolError,
+    args_hash,
+    record_step,
+    result_bytes,
+    result_hash,
+)
 from src.compiles.models import STATUS_SUCCESS, CompileJob
 from src.compiles.service import output_path
 from src.core.config import Settings
@@ -152,6 +159,8 @@ def _locate(
     )
     record_step(session, task, node="tool", iteration=iteration, tool_name="locate",
                 tool_input={"page": page},
+                tool_args_sha256=args_hash({"page": page}),
+                result_sha256=result_hash(located),
                 # Over the whole result through the shared helper: `reason` is
                 # prose the model reads and pays for, and a repr of the tuples
                 # alone counted neither it nor the Python punctuation honestly.

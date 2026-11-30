@@ -22,7 +22,13 @@ from src.agent.replacements import (
     # on -- reimplementing it here is how the message and the check drift apart.
     count_overlapping,
 )
-from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.agent.tools.base import (
+    ToolContext,
+    ToolError,
+    args_hash,
+    record_step,
+    result_hash,
+)
 from src.agent.tools.files import file_content, resolve_entry, staged_create_content
 from src.core.config import Settings
 
@@ -115,14 +121,24 @@ def _edit_file(
     # Read off the row BEFORE the wrapper commits; `row` is expired after that.
     preview_lines = len(row.preview_content.split("\n"))
 
-    record_step(session, task, node="tool", iteration=iteration, tool_name="edit_file",
-                tool_input={"path": path, "replace_all": replace_all},
-                tool_output={"path": path, "replaced": replaced})
     # `row.op`, not a literal OP_EDIT: editing a staged create leaves it a
     # create, and telling a review panel "edit" about a file that does not exist
     # in the project yet would send it looking for a diff base there is none of.
-    return EditResult(path=path, op=row.op, preview_lines=preview_lines,
-                      replaced=replaced)
+    result = EditResult(path=path, op=row.op, preview_lines=preview_lines,
+                        replaced=replaced)
+    # `old_string` and `new_string` are in the digest but NOT in `tool_input`:
+    # the column is read back by a human reviewing the run, and a whole
+    # paragraph of replacement text there would drown it. The detector needs
+    # the opposite -- without them, two different edits to one path look like
+    # the same call repeated.
+    args = {"path": path, "replace_all": replace_all,
+            "old_string": old_string, "new_string": new_string}
+    record_step(session, task, node="tool", iteration=iteration, tool_name="edit_file",
+                tool_input={"path": path, "replace_all": replace_all},
+                tool_output={"path": path, "replaced": replaced},
+                tool_args_sha256=args_hash(args),
+                result_sha256=result_hash(result))
+    return result
 
 
 def _write_file(
@@ -157,10 +173,18 @@ def _write_file(
         raise ToolError(message, retryable=False) from exc
 
     preview_lines = len(row.preview_content.split("\n"))
+    result = EditResult(path=path, op=row.op, preview_lines=preview_lines, replaced=0)
+    # `content` is in the digest but not in `tool_input`, for the same reason
+    # as `edit_file`'s strings: a whole document in a column a human reads
+    # would drown it, while leaving it out of the digest makes two writes of
+    # different documents indistinguishable to the detector.
+    args = {"path": path, "content": content}
     record_step(session, task, node="tool", iteration=iteration, tool_name="write_file",
                 tool_input={"path": path},
-                tool_output={"path": path, "bytes": len(content.encode("utf-8"))})
-    return EditResult(path=path, op=row.op, preview_lines=preview_lines, replaced=0)
+                tool_output={"path": path, "bytes": len(content.encode("utf-8"))},
+                tool_args_sha256=args_hash(args),
+                result_sha256=result_hash(result))
+    return result
 
 
 def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str,

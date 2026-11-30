@@ -7,7 +7,14 @@ from sqlmodel import Session
 
 from src.agent.models import AgentTask
 from src.agent.overlay import entry_path, overlay_content, overlay_creates
-from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
+from src.agent.tools.base import (
+    ToolContext,
+    ToolError,
+    args_hash,
+    record_step,
+    result_bytes,
+    result_hash,
+)
 from src.core.config import Settings
 from src.file_entries.models import FileEntry
 from src.file_entries.service import list_project_files
@@ -109,6 +116,18 @@ def list_files(ctx: ToolContext) -> list[FileInfo]:
         if task is None:
             raise ToolError("This agent task no longer exists.")
         result = _list_files(session, task)
+        # Recorded in the WRAPPER, unlike every other tool, because `outline`
+        # and `search` both call `_list_files` to enumerate the tree: a step
+        # row down there would put a phantom `list_files` call in the
+        # transcript for each of them, and the repeat detector would see a
+        # tool the agent never asked for.
+        record_step(
+            session, task, node="tool", iteration=ctx.iteration,
+            tool_name="list_files", tool_input={},
+            tool_output={"files": len(result), "result_bytes": result_bytes(result)},
+            tool_args_sha256=args_hash({}),
+            result_sha256=result_hash(result),
+        )
         session.commit()
         return result
 
@@ -219,9 +238,16 @@ def _read_file(
 
     read = FileRead(path=path, content=slice_text, start_line=start, end_line=end,
                     total_lines=len(lines), version=version, content_sha256=whole_hash)
+    args = {"path": path, "offset": offset, "limit": limit}
     record_step(
         session, task, node="tool", iteration=iteration, tool_name="read_file",
-        tool_input={"path": path, "offset": offset, "limit": limit},
+        tool_input=args,
+        tool_args_sha256=args_hash(args),
+        # Over the WHOLE result, not `tool_output`: the summary below holds a
+        # version and a byte count, so two reads of different documents at the
+        # same version would share a digest and the detector would call the
+        # second one a repeat.
+        result_sha256=result_hash(read),
         # The read set of the conflict policy: hash of the WHOLE file at this
         # version, so drift detection does not care how the agent paged.
         tool_output={"path": path, "version": version, "content_sha256": whole_hash,

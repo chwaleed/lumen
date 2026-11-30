@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from sqlmodel import Session, select
 
 from src.agent.models import AgentTask
-from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
+from src.agent.tools.base import (
+    ToolContext,
+    ToolError,
+    args_hash,
+    record_step,
+    result_bytes,
+    result_hash,
+)
 from src.compiles.log_parser import Diagnostic, parse_log
 from src.compiles.models import TERMINAL_STATUSES, CompileJob
 from src.compiles.service import create_job, output_path, read_log_text
@@ -84,11 +91,19 @@ def _record_compile(ctx: ToolContext, *, job_id: int, status: str,
             # and raising here would replace the outcome the caller is owed
             # with an error about bookkeeping.
             return
+        outcome = {"job_id": job_id, "status": status,
+                   "error_count": error_count, "duration_ms": duration_ms}
         record_step(
             session, task, node="tool", iteration=ctx.iteration, tool_name="compile",
             tool_input={},
-            tool_output={"job_id": job_id, "status": status,
-                         "error_count": error_count, "duration_ms": duration_ms},
+            tool_output=outcome,
+            tool_args_sha256=args_hash({}),
+            # Deliberately WITHOUT `job_id` and `duration_ms`: both change on
+            # every compile, so including them would make four identical
+            # failed builds four novel results and the repeat detector would
+            # never see the loop it exists to catch.
+            result_sha256=result_hash({"status": status, "error_count": error_count}),
+            duration_ms=duration_ms,
         )
         session.commit()
 
@@ -209,6 +224,13 @@ def _read_log(
     record_step(
         session, task, node="tool", iteration=iteration, tool_name="read_log",
         tool_input={"limit": limit},
+        tool_args_sha256=args_hash({"limit": limit}),
+        # Over the diagnostics themselves, not the job id: the same errors read
+        # back off a second compile IS the repeat, and keying on the job would
+        # hide it behind a new id every time. `_jsonable` routes each record
+        # through `Diagnostic.as_dict`, so the verbatim log the model never
+        # sees cannot move the digest either.
+        result_sha256=result_hash(diagnostics),
         tool_output={"job_id": None if job is None else job.id,
                      "diagnostics": len(diagnostics),
                      # §1.1 needs the cost of retrieval, and a count cannot be

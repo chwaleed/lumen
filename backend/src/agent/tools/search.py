@@ -20,7 +20,14 @@ from sqlmodel import Session
 
 from src.agent.models import AgentTask
 from src.agent.overlay import overlay_creates
-from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
+from src.agent.tools.base import (
+    ToolContext,
+    ToolError,
+    args_hash,
+    record_step,
+    result_bytes,
+    result_hash,
+)
 from src.agent.tools.files import _list_files, file_content, resolve_entry
 from src.agent.tools.outline import HEADING, Heading, parse_outline
 from src.core.config import Settings
@@ -171,10 +178,15 @@ def _search(
     hits = hits[:cap]
 
     found = SearchResult(hits=hits, capped=capped)
+    args = {"pattern": pattern, "scope": list(scope) if scope else None,
+            "path_glob": path_glob, "max_results": cap}
     record_step(
         session, task, node="tool", iteration=iteration, tool_name="search",
-        tool_input={"pattern": pattern, "scope": list(scope) if scope else None,
-                    "path_glob": path_glob, "max_results": cap},
+        tool_input=args,
+        tool_args_sha256=args_hash(args),
+        # The whole result, so re-running one search after an edit that moved
+        # nothing it matched reads as the repeat it is.
+        result_sha256=result_hash(found),
         # §1.1 needs the COST of retrieval, and a row count cannot be turned
         # back into tokens after the fact. Over the whole result and not the hit
         # text alone: a hit's path, line number and bucket are ~40 bytes of

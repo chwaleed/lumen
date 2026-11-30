@@ -14,7 +14,14 @@ from sqlmodel import Session
 
 from src.agent.models import AgentTask
 from src.agent.overlay import overlay_creates
-from src.agent.tools.base import ToolContext, ToolError, record_step, result_bytes
+from src.agent.tools.base import (
+    ToolContext,
+    ToolError,
+    args_hash,
+    record_step,
+    result_bytes,
+    result_hash,
+)
 from src.agent.tools.files import _list_files, file_content, resolve_entry
 from src.core.config import Settings
 
@@ -173,6 +180,11 @@ def _outline(session: Session, task: AgentTask, *, iteration: int = 0,
     skeleton = Outline(headings=rows, has_sectioning=bool(rows))
     record_step(session, task, node="tool", iteration=iteration, tool_name="outline",
                 tool_input={},
+                tool_args_sha256=args_hash({}),
+                # `outline` takes no arguments, so the args digest is the same
+                # on every call and the RESULT digest is the only thing that
+                # can tell a repeat from a re-read after an edit.
+                result_sha256=result_hash(skeleton),
                 # §1.1 needs the COST of retrieval, and a row count cannot be
                 # turned back into tokens after the fact. Through the shared
                 # helper, not len(repr(...)): a repr counts Python's own quoting
