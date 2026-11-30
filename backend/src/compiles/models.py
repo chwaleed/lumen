@@ -7,7 +7,7 @@ from src.core.security import utc_now
 
 
 # A compile is a job, never inline in a request handler: it holds a CPU core for
-# tens of seconds. docs/plans/latex-compilation.md measured 35.9s for a cold
+# tens of seconds. docs/features/compilation/plan.md measured 35.9s for a cold
 # 215-page thesis.
 STATUS_QUEUED = "queued"
 STATUS_RUNNING = "running"

@@ -7,6 +7,7 @@ from datetime import datetime
 
 from sqlmodel import Session, func, select
 
+from src.agent.overlay import overlay_creates, overlay_resolver
 from src.compiles.models import (
     DEFAULT_ENGINE,
     ENGINES,
@@ -138,12 +139,16 @@ def create_job(
     project: Project,
     *,
     root_file_id: int | None = None,
+    agent_task_id: int | None = None,
 ) -> CompileJob:
     job = CompileJob(
         project_id=project.id,
         root_file_id=root_file_id,
         engine=project_engine(project),
         status=STATUS_QUEUED,
+        # Set here rather than by the caller after the fact, so a job can never
+        # exist briefly without the id that decides whether it sees the overlay.
+        agent_task_id=agent_task_id,
     )
     session.add(job)
     session.commit()
@@ -151,15 +156,95 @@ def create_job(
     return job
 
 
-def running_jobs_per_user(session: Session) -> dict[int, int]:
-    """How many compiles each user currently has in flight."""
+def work_dir_for_job(settings: Settings, job: CompileJob) -> Path:
+    """Where this job materialises and compiles.
+
+    Per project for a human's compile, deliberately: the surviving .aux and
+    .fdb_latexmk are what make a rebuild ~7s instead of ~36s.
+
+    An agent's gets `agent-<task_id>` instead, because deciding the overlay
+    correctly is worthless if both kinds of job write into one directory. The
+    user pressing Compile during a review would materialise the project over the
+    staged edits and `_prune_removed` would unlink the staged creates -- out of a
+    directory an agent's latexmk is reading -- and the reverse interleaving puts
+    the agent's staged text into the user's own PDF. A run also warms its own
+    .aux rather than fighting another run's. One of the four isolation mechanisms
+    in docs/features/agent/design.md, none of which is "the code is careful".
+
+    # ponytail: never removed, so a project accumulates one directory per run.
+    # The design says to drop it at terminal status, which is the agent task
+    # lifecycle's job (accept/reject/abort) and not the compile worker's -- the
+    # worker sees jobs and never learns that a task has ended.
+    """
+    if job.agent_task_id is not None:
+        return Path(settings.compile_work_dir) / f"agent-{job.agent_task_id}"
+    return Path(settings.compile_work_dir) / str(job.project_id)
+
+
+def halt_on_error_for(job: CompileJob) -> bool:
+    """Whether this job wants latexmk to stop at the first error.
+
+    Derived from `agent_task_id` rather than stored, because the spec asks for
+    --halt-on-error on agent compiles specifically and a column would be a
+    second way to say the same thing -- one that could disagree with the first.
+    An agent reads the first error and fixes it; a human wants the whole list.
+    """
+    return job.agent_task_id is not None
+
+
+def materialise_for_job(
+    session: Session,
+    job: CompileJob,
+    project: Project,
+    settings: Settings,
+    work_dir: Path,
+) -> list[str]:
+    """Materialise for one job, through the overlay when the job is an agent's.
+
+    The resolver and extra_files existed from Phase 1 and nothing passed them, so
+    an agent compile typeset the project without the staged edits -- the function
+    worked and the path did not exist.
+    """
+    if job.agent_task_id is None:
+        return materialise_project(session, project, settings, work_dir)
+    return materialise_project(
+        session, project, settings, work_dir,
+        content_resolver=overlay_resolver(session, job.agent_task_id),
+        extra_files=overlay_creates(session, job.agent_task_id),
+    )
+
+
+def running_jobs_per_user_split(session: Session) -> dict[int, tuple[int, int]]:
+    """In-flight compiles per user, as (interactive, agent).
+
+    Counted in Python rather than with a CASE in the GROUP BY, because the same
+    query has to run on SQLite in the suite and Postgres in production, and a
+    two-column fold is cheaper to read than a dialect-safe CASE.
+    """
     rows = session.exec(
-        select(Project.user_id, func.count(CompileJob.id))
+        select(Project.user_id, CompileJob.agent_task_id)
         .join(CompileJob, CompileJob.project_id == Project.id)
         .where(CompileJob.status == STATUS_RUNNING)
-        .group_by(Project.user_id)
     ).all()
-    return {user_id: int(count) for user_id, count in rows}
+    out: dict[int, tuple[int, int]] = {}
+    for user_id, agent_task_id in rows:
+        interactive, agent = out.get(user_id, (0, 0))
+        if agent_task_id is None:
+            out[user_id] = (interactive + 1, agent)
+        else:
+            out[user_id] = (interactive, agent + 1)
+    return out
+
+
+def running_jobs_per_user(session: Session) -> dict[int, int]:
+    """How many compiles each user currently has in flight.
+
+    Kept as a wrapper over the split rather than changed in place: it has
+    existing consumers that want a plain count, and this way there is still
+    exactly one query behind both.
+    """
+    return {user: interactive + agent
+            for user, (interactive, agent) in running_jobs_per_user_split(session).items()}
 
 
 def claim_next_job(session: Session, settings: Settings | None = None) -> CompileJob | None:
@@ -174,11 +259,21 @@ def claim_next_job(session: Session, settings: Settings | None = None) -> Compil
     refuses `FOR UPDATE` against the nullable side of an outer join, and that
     path could not be covered by a suite that runs on SQLite -- so candidates are
     read first, filtered in Python, and only the chosen row is locked.
+
+    The limit is per partition: `compile_max_concurrent_per_user` interactive
+    compiles PLUS `agent_max_concurrent_compiles_per_user` agent ones, so a
+    user's ceiling is three rather than two. Deliberate. Sharing one pool would
+    let a running agent starve the user's own Compile button -- the one thing
+    they are most likely to press while watching the agent work -- and the
+    alternative to the extra slot is a feature that makes the editor feel broken
+    while it runs.
     """
-    limit = (settings or get_settings()).compile_max_concurrent_per_user
+    settings = settings or get_settings()
+    interactive_limit = settings.compile_max_concurrent_per_user
+    agent_limit = settings.agent_max_concurrent_compiles_per_user
 
     candidates = session.exec(
-        select(CompileJob.id, Project.user_id)
+        select(CompileJob.id, Project.user_id, CompileJob.agent_task_id)
         .join(Project, Project.id == CompileJob.project_id)
         .where(CompileJob.status == STATUS_QUEUED)
         .order_by(CompileJob.created_at, CompileJob.id)
@@ -187,10 +282,15 @@ def claim_next_job(session: Session, settings: Settings | None = None) -> Compil
     if not candidates:
         return None
 
-    in_flight = running_jobs_per_user(session)
+    in_flight = running_jobs_per_user_split(session)
     chosen_id: int | None = None
-    for job_id, user_id in candidates:
-        if in_flight.get(user_id, 0) < limit:
+    for job_id, user_id, agent_task_id in candidates:
+        interactive, agent = in_flight.get(user_id, (0, 0))
+        if agent_task_id is None:
+            if interactive < interactive_limit:
+                chosen_id = job_id
+                break
+        elif agent < agent_limit:
             chosen_id = job_id
             break
 
@@ -267,7 +367,7 @@ def queue_stats(session: Session) -> dict:
     """Depth, oldest wait and recent throughput.
 
     Queue depth backing up is the signal to add workers -- a far better one than
-    a user count. See docs/product/ai-agent-vision.md.
+    a user count. See docs/features/agent/vision.md.
     """
     from datetime import timedelta
 

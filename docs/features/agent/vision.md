@@ -204,7 +204,7 @@ once you know your target.
 
 Three other things block running more than **one** backend instance:
 
-- **Migrations run at startup** ([ADR 0002](../decisions/0002-run-migrations-at-application-startup.md)),
+- **Migrations run at startup** ([ADR 0002](../../decisions/0002-run-migrations-at-application-startup.md)),
   which races if two containers boot together. Needs a lock or a separate migration step
   before horizontal scaling.
 - **No rate limiting.** With a shared compile pool, one user — or one runaway agent — can
@@ -288,6 +288,6 @@ for the remaining two thirds of it.
 ---
 
 *This is an engineering opinion on feasibility, not market research or a business plan.
-See [roadmap.md](roadmap.md) for the concrete gaps in the current build, and
-[requirements.md](requirements.md) — still a template — for where this vision should turn
+See [roadmap.md](../../product/roadmap.md) for the concrete gaps in the current build, and
+[requirements.md](../../product/requirements.md) — still a template — for where this vision should turn
 into committed requirements.*

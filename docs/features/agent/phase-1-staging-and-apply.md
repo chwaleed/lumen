@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Spec:** [`2026-11-29-automated-agent-design.md`](../specs/2026-11-29-automated-agent-design.md)
+**Spec:** [`2026-11-29-automated-agent-design.md`](design.md)
 **Decisions:** [ADR 0007](../../decisions/0007-append-only-full-content-snapshots.md), [ADR 0012](../../decisions/0012-dbos-for-durability-not-for-replay.md)
 **Status:** Not started
 
@@ -2824,7 +2824,7 @@ version it was offered under can move while the user is looking at the button."
 
 **Files:**
 - Create: `backend/tests/integration/compiles/test_overlay_compile.py`
-- Create: `docs/superpowers/plans/2026-11-29-agent-phase-1-gate-evidence.md`
+- Create: `docs/features/agent/phase-1-gate-evidence.md`
 
 **Interfaces:**
 - Consumes: everything above.
@@ -2974,7 +2974,7 @@ directory under `$HOME` to avoid it. Check nothing overrode
 
 - [ ] **Step 3: Walk the gate checklist and record the evidence**
 
-Create `docs/superpowers/plans/2026-11-29-agent-phase-1-gate-evidence.md` with
+Create `docs/features/agent/phase-1-gate-evidence.md` with
 one row per acceptance test A1–A16, each either the test that proves it or the
 command that was run and its output. Any row without evidence means the gate is
 not met and Phase 2 does not start.
@@ -3017,7 +3017,7 @@ A16 line.
 
 ```bash
 git add backend/tests/integration/compiles/test_overlay_compile.py \
-        docs/superpowers/plans/2026-11-29-agent-phase-1-gate-evidence.md
+        docs/features/agent/phase-1-gate-evidence.md
 git commit -m "Prove Phase 1 end to end and record the gate evidence" -m "Everything else in this phase is a unit test. This is the one that proves the
 pieces compose: an overlay row, a resolver, a real container compile, and a PDF
 whose text came from an edit that is not in the project -- while the project's

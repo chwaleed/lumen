@@ -3,7 +3,7 @@
 **Status:** Research complete, **decision not yet made.** Written to be reviewed before an
 ADR is raised. Nothing in the codebase has been changed.
 
-**Why this matters:** [roadmap.md](../product/roadmap.md) puts compilation in Phase 1 and
+**Why this matters:** [roadmap.md](../../product/roadmap.md) puts compilation in Phase 1 and
 makes every other phase depend on it. This document picks the thing Phase 1 is built out of.
 
 ---
@@ -87,7 +87,7 @@ the agent loop, and it favours pdfTeX.
 **Default to pdfTeX. Expose all three.**
 
 - pdfTeX is the fastest, the most compatible, and the right default for the thesis and
-  paper documents that [requirements.md §2](../product/requirements.md) names as the
+  paper documents that [requirements.md §2](../../product/requirements.md) names as the
   primary users.
 - XeTeX and LuaTeX are **not optional extras.** Any user writing in Arabic, Hebrew, Persian,
   Urdu, Chinese, Japanese or Korean, or using a university-mandated OpenType font, needs
@@ -98,7 +98,7 @@ the agent loop, and it favours pdfTeX.
 
 Store the engine on the project, default `pdflatex`, and pass it through to `latexmk`
 (`-pdf`, `-pdfxe`, `-pdflua`). This is already listed as "Engine selection" in
-[feature-inventory.md](../product/feature-inventory.md) — it should land in Phase 1, not later,
+[feature-inventory.md](../../product/feature-inventory.md) — it should land in Phase 1, not later,
 because switching engines after documents exist is a migration.
 
 ### Tectonic — the interesting one we should still decline
@@ -214,7 +214,7 @@ fonts 2.9 GB).
 **Recommendation: full scheme, without documentation or sources.** ~4.3 GB.
 
 The temptation is to ship something small and grow it. Resist it, because of what the
-product promises. [requirements.md](../product/requirements.md) targets thesis writers using
+product promises. [requirements.md](../../product/requirements.md) targets thesis writers using
 university and journal classes — IEEE, ACM, Springer, Elsevier, and several hundred
 institution-specific `.cls` files, each pulling its own dependency set. A missing package is
 not a degraded compile; it is a **hard failure on someone's thesis**, and it is a failure we
@@ -331,7 +331,7 @@ then tested real online compilation services with it. Two findings transfer dire
 2. At least one evaluated service (PMLatex) was simply too permissive.
 
 Users bring third-party `.sty` and `.cls` files constantly — that is normal LaTeX practice,
-and [roadmap.md](../product/roadmap.md) item 1.8 makes uploading them a Phase 1 feature. So the
+and [roadmap.md](../../product/roadmap.md) item 1.8 makes uploading them a Phase 1 feature. So the
 attack path is not hypothetical; it is a planned feature.
 
 ### Attacks that work even with shell escape disabled
@@ -423,7 +423,7 @@ becomes a cross-tenant channel.
 This is the part that does not come from reading about LaTeX, and the part most likely to be
 missed if this research is outsourced.
 
-[ai-agent-vision.md §4](../product/ai-agent-vision.md) ranks "compile latency × cost" as the
+[ai-agent-vision.md §4](../agent/vision.md) ranks "compile latency × cost" as the
 second-hardest problem, and the reason is arithmetic:
 
 > A human compiles every few minutes. **An agent compiles 5–20 times per request**, within
@@ -464,11 +464,11 @@ figures.
 | **Precompiled preamble (`.fmt` via `mylatexformat`)** | Skips reparsing the preamble every run | Breaks with Lua code and OpenType font loading. Invalidate whenever the preamble changes |
 | **`-draftmode`** | As above | Only valid when the PDF is not wanted |
 | **Compile only what changed** | Not really available in LaTeX | This is Typst's structural advantage, and we cannot have it |
-| **Per-task compile budget** | Caps blast radius of a looping agent | Already required by [requirements.md §6](../product/requirements.md) |
+| **Per-task compile budget** | Caps blast radius of a looping agent | Already required by [requirements.md §6](../../product/requirements.md) |
 
 ### Log parsing is a first-class subproject
 
-[feature-inventory.md](../product/feature-inventory.md) lists "Parsed error log" as one line.
+[feature-inventory.md](../../product/feature-inventory.md) lists "Parsed error log" as one line.
 It is not one line. LaTeX errors are famously bad: wrong line numbers, cascading failures,
 and one real error producing fifty messages. The agent's effectiveness is **bounded by log
 parsing quality** — a bad parser sends it to fix the wrong line, which is worse than no help.
@@ -512,7 +512,7 @@ this reconsideration should be quick.
 [SwiftLaTeX](https://github.com/SwiftLaTeX/SwiftLaTeX) compiles pdfTeX and XeTeX to
 WebAssembly and runs entirely in the browser. The appeal is enormous: **zero server compute
 cost**, which is directly relevant given that
-[requirements.md §6](../product/requirements.md) commits to unlimited free compilation and
+[requirements.md §6](../../product/requirements.md) commits to unlimited free compilation and
 flags free users as a pure cost centre.
 
 **Rejected as the primary path, for three reasons:**
@@ -547,7 +547,7 @@ and **no amount of further reading substitutes for it.**
 | **gVisor's actual overhead on LaTeX** | Decides whether strong isolation is affordable. The 11× small-file-read penalty lands exactly on format/package loading | Same corpus under `runc` vs `runsc` |
 | **Container startup overhead per compile** | Sets the floor on agent iteration latency and decides whether warm pools are mandatory | Time `create → run → teardown` against a 4 GB image |
 | **How much `-draftmode` really buys** | Underpins the whole §7 fast-check profile | Same corpus, with and without |
-| **Concurrent compiles per core before latency collapses** | The real capacity unit. [ai-agent-vision.md §8](../product/ai-agent-vision.md) argues for compiles/second over user counts | Load-test at 1, 2, 4× core count |
+| **Concurrent compiles per core before latency collapses** | The real capacity unit. [ai-agent-vision.md §8](../agent/vision.md) argues for compiles/second over user counts | Load-test at 1, 2, 4× core count |
 | **Image pull and cold-start time at deploy** | 4 GB per worker affects autoscaling responsiveness | Measure on the target host |
 
 > A benchmark of these was started during this research and stopped by request, pending this
@@ -599,7 +599,7 @@ What follows, in order:
    - The **`minted`/shell-escape** policy (§6). It will be asked about on day one.
    - Whether **gVisor** is Phase 1 or pre-launch (§6) — answer depends on the benchmark.
 4. Feed the fair-use values (concurrency, timeout, size ceiling) back into
-   [requirements.md §8](../product/requirements.md), which currently lists them as open.
+   [requirements.md §8](../../product/requirements.md), which currently lists them as open.
 5. Then build roadmap items 1.1–1.3.
 
 Also, cross-checking this with other models is worth doing before committing — see

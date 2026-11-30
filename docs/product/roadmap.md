@@ -22,7 +22,7 @@ which is the entire reason this product is feasible. Nothing else may go first.
 
 **Goal: press a button, get a PDF.** No AI in this phase at all.
 
-Built across eight milestones; see [../plans/latex-compilation.md](../plans/latex-compilation.md)
+Built across eight milestones; see [../features/compilation/plan.md](../features/compilation/plan.md)
 for what each one found and decided. Outstanding before it is shippable: an end-to-end run
 through a browser, source ↔ output sync, and engine support beyond pdfLaTeX.
 
@@ -44,7 +44,7 @@ and a broken document produces an error they can click.
 exist — and the connection pool is raised from its default of 15 to 20 + 20.
 
 > This phase is systems engineering, not AI, and it is the largest single risk in the plan.
-> [ai-agent-vision.md §4](ai-agent-vision.md#4-what-is-actually-hard-ranked) explains why.
+> [the agent vision §4](../features/agent/vision.md#4-what-is-actually-hard-ranked) explains why.
 
 ---
 

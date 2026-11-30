@@ -12,7 +12,7 @@ from src.uploads.schemas import PresignedUploadRequest, PresignedUploadResponse
 
 # Extension-driven, not MIME-driven: browsers report "" or text/plain for .sty,
 # .cls and .bst, so a content-type allowlist would reject the very files real
-# projects need. See docs/plans/latex-compilation.md (M6).
+# projects need. See docs/features/compilation/plan.md (M6).
 #
 # Deliberately excludes .tex: the editor owns .tex files through snapshots, and
 # an uploaded one would be read from S3 and so be uneditable.

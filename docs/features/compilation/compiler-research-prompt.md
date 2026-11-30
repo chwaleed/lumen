@@ -1,6 +1,6 @@
 # Portable prompt: LaTeX compiler selection
 
-For cross-checking [latex-compiler-selection.md](latex-compiler-selection.md) against other
+For cross-checking [latex-compiler-selection.md](compiler-selection.md) against other
 models (ChatGPT, Gemini, Grok, DeepSeek) or against human experts.
 
 **Use the two prompts in order.** Prompt A is deliberately *unanchored* — it does not reveal
@@ -204,7 +204,7 @@ sound, say so in one line and move on to the ones that are not.
 ## What to do with the answers
 
 Our own findings, the decisions that remain open, and the measurements that no amount of
-reading can settle are all in [latex-compiler-selection.md](latex-compiler-selection.md)
+reading can settle are all in [latex-compiler-selection.md](compiler-selection.md)
 — §9 and §11 in particular.
 
 When comparing replies, weight them by **whether they cite primary sources.** Searches on

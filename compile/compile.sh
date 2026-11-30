@@ -4,7 +4,7 @@
 # construct a `docker run` for LaTeX -- change it here or not at all.
 #
 # Every flag below exists because of a measured finding in
-# docs/plans/latex-compilation.md (M0). Read that before removing any of them.
+# docs/features/compilation/plan.md (M0). Read that before removing any of them.
 #
 #   ./compile.sh --work DIR --root main.tex [--engine pdflatex]
 #                [--deadline 300] [--cpus 1] [--mem 1g] [--cache DIR]

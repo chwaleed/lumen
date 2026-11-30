@@ -332,7 +332,7 @@ First-party only. No third-party sellers (SRS C-5).
 
 Sized by **compiles per second**, not by user count — an idle editing user is nearly free,
 a compiling one holds a CPU core. See
-[ai-agent-vision.md §8](product/ai-agent-vision.md#8-how-many-concurrent-users-to-build-for).
+[ai-agent-vision.md §8](features/agent/vision.md#8-how-many-concurrent-users-to-build-for).
 
 | ID | Requirement | Status |
 |---|---|---|

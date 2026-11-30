@@ -148,7 +148,7 @@ Billing                                         ░░░░░░░░░░�
 
 **The first primary feature now exists.** A project compiles to a PDF, errors are parsed and
 clickable, and the queue is observable — see
-[../plans/latex-compilation.md](../plans/latex-compilation.md). What remains before calling it
+[../features/compilation/plan.md](../features/compilation/plan.md). What remains before calling it
 shippable is an end-to-end run through a browser, source ↔ output sync, and engine support
 beyond pdfLaTeX.
 

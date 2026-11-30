@@ -142,7 +142,7 @@ class Settings(BaseSettings):
     )
     # no-new-privileges is required in production but breaks exec on Snap-installed
     # Docker, which cannot run this service anyway. Set empty only for local work
-    # on such a host. See docs/plans/latex-compilation.md (M0).
+    # on such a host. See docs/features/compilation/plan.md (M0).
     compile_security_opt: str = Field(
         default="--security-opt=no-new-privileges",
         alias="COMPILE_SECURITY_OPT",
@@ -151,6 +151,16 @@ class Settings(BaseSettings):
     # Agent. A staged edit's result has to fit in a file a human will read; this
     # is also the ceiling the overlay refuses rather than truncates.
     agent_max_file_bytes: int = Field(default=1_048_576, alias="AGENT_MAX_FILE_BYTES")
+
+    # A single read's ceiling, separate from the write ceiling: a whole-file read
+    # is refused rather than truncated, and a thesis chapter is exactly the file
+    # where a silent truncation makes the agent reason about a document whose end
+    # it cannot see.
+    agent_max_read_bytes: int = Field(default=262_144, alias="AGENT_MAX_READ_BYTES")
+    agent_search_max_results: int = Field(default=50, alias="AGENT_SEARCH_MAX_RESULTS")
+    agent_max_concurrent_compiles_per_user: int = Field(
+        default=1, alias="AGENT_MAX_CONCURRENT_COMPILES_PER_USER"
+    )
 
 
 @lru_cache

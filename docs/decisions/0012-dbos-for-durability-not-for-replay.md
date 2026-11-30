@@ -3,7 +3,7 @@
 **Status:** Accepted
 **Builds on** [ADR 0011](0011-postgres-as-the-compile-queue.md), which made the same
 one-source-of-truth argument about the compile queue.
-**Applies to** the automated agent, `docs/superpowers/specs/2026-11-29-automated-agent-design.md`.
+**Applies to** the automated agent, `docs/features/agent/design.md`.
 
 ## Context
 

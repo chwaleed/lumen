@@ -16,26 +16,57 @@ Read the SRS first, then the SDD. Everything else here supports those two.
 
 ## Everything else
 
+Grouped by **subject**, not by document kind. A feature's research, plan, design and
+evidence sit together, because that is how they are read — nobody looks for "the plans",
+they look for "the compile work".
+
 ```
 docs/
   srs.md                       requirements
   sdd.md                       design
   decisions/                   ADRs — why specific choices were made
-  product/
-    ai-agent-vision.md         assessment of the autonomous-agent direction
-    feature-inventory.md       what the product does today, from the code
-    requirements.md            the product, its users and the business model
-    roadmap.md                 the order of work, and the risks that set it
-  plans/                       how a decided thing gets built
-    latex-compilation.md         Phase 1, milestone by milestone
-  research/                    investigations that precede a decision
-    latex-compiler-selection.md  which compiler to build Phase 1 on
-    compiler-research-prompt.md  the same question, portable to other models
+    README.md                    indexed by subject AND by number
+  features/                    one folder per area of the product
+    agent/
+      vision.md                  assessment of the autonomous-agent direction
+      design.md                  the agreed design, and what it rejected
+      design-review-findings.md  what a security and practice review found in it
+      phase-1-staging-and-apply.md   plan: the overlay, accept, reject, undo
+      phase-1-gate-evidence.md       proof that each Phase 1 acceptance test holds
+      phase-2-the-nine-tools.md      plan: the tools the agent calls
+    compilation/
+      plan.md                    Phase 1, milestone by milestone
+      compiler-selection.md      which compiler to build on, and why
+      compiler-research-prompt.md  the same question, portable to other models
+    editor/
+      2026-10-09-audit.md        editor and preview, audited against the code
+    import-export/
+      plan.md                    project archive import and export
+  product/                     the product, not the implementation
+    requirements.md              users, business model, scope
+    roadmap.md                   the order of work, and the risks that set it
+    feature-inventory.md         what the product does today, from the code
+    competitive-analysis.md      the field, and where Lumen sits in it
   testing/strategy.md          what we test, what we don't, and why
   operations/
     deployment.md              how a release reaches a server
     runbook.md                 routine tasks and first responses
 ```
+
+### Adding a document
+
+Put it in the folder for the **thing it is about**. A new plan for the agent goes in
+`features/agent/`, beside the design it implements and the evidence it will produce — not
+in a folder of plans. If it is about an area that has no folder yet, make one.
+
+Two things stay outside that rule, deliberately:
+
+- **ADRs** keep one flat numbered sequence in `decisions/`. An ADR is cited by number from
+  code comments and from other ADRs, and that number is only unique in one sequence.
+  Several also govern more than one area. `decisions/README.md` groups them by subject so
+  they are still findable.
+- **The SRS and SDD** stay at the root of `docs/`, because they span everything and are the
+  two documents to read first.
 
 ## What goes where
 
@@ -69,7 +100,7 @@ If they need it before changing a design, it belongs here.
 | Product requirements, roadmap | Defined. Prices and dates remain open |
 | Testing strategy | Current — 188 backend (+1 opt-in `texlive`), 156 frontend unit, 24 e2e |
 | Operations | Written; describes a deployment that does not exist yet |
-| **LaTeX compilation** (primary) | **Built.** Phase 1 complete — see [plans/latex-compilation.md](plans/latex-compilation.md). Not yet driven through a browser end to end |
+| **LaTeX compilation** (primary) | **Built.** Phase 1 complete — see [features/compilation/plan.md](features/compilation/plan.md). Not yet driven through a browser end to end |
 | **Agentic AI** (primary) | **UI shell only.** Nothing answers a prompt |
 | Billing | **Not started** |
 | CI | **None.** Deploy workflow commented out; nothing runs the tests |

@@ -7,7 +7,7 @@ single property is what lets accept re-apply an edit to current content instead
 of comparing version numbers and giving up on any mismatch.
 
 "One position" counts overlaps, because `str.count` does not and a
-self-overlapping needle is not unique; see `_count_overlapping`. The property
+self-overlapping needle is not unique; see `count_overlapping`. The property
 holds for a single replacement only. `replace_all` asserts "every occurrence"
 instead, so it rewrites whatever is there when accept runs, including matches
 that appeared while the run waited for review.
@@ -37,7 +37,7 @@ class Replacement:
     replace_all: bool = False
 
 
-def _count_overlapping(content: str, needle: str) -> int:
+def count_overlapping(content: str, needle: str) -> int:
     """How many positions `needle` starts at, counting overlaps.
 
     `str.count` counts NON-overlapping occurrences, so it called a
@@ -66,7 +66,7 @@ def apply_replacement(content: str, replacement: Replacement) -> str:
         # is a caller bug to refuse.
         raise ReplacementError("old_string must not be empty.")
 
-    occurrences = _count_overlapping(content, replacement.old_string)
+    occurrences = count_overlapping(content, replacement.old_string)
 
     if occurrences == 0:
         raise NoMatch(f"{replacement.old_string!r} does not appear in the file.")

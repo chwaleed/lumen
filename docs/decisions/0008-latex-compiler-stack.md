@@ -7,7 +7,7 @@
 
 Compilation is Phase 1 and blocks every other phase. "Which compiler" turned out to be five
 independent decisions, researched in
-[research/latex-compiler-selection.md](../research/latex-compiler-selection.md):
+[features/compilation/compiler-selection.md](../features/compilation/compiler-selection.md):
 engine, orchestrator, distribution, build-versus-buy, and isolation.
 
 The forces that decided it:

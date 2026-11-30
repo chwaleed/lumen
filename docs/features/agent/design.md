@@ -1054,7 +1054,7 @@ than one $18 one. Raise it per deployment, with evidence.
 
 No bare `os.getenv` outside the `__main__` entrypoint, per `CLAUDE.md`.
 `AGENT_MAX_COMPILES` defaults to 20, which is the order of magnitude
-`docs/product/ai-agent-vision.md` §8 has in mind when it says an agent session
+`docs/features/agent/vision.md` §8 has in mind when it says an agent session
 gets a compile budget.
 
 The default mode is `review`. An agent that silently rewrites a thesis is not a

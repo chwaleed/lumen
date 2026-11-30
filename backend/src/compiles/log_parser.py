@@ -2,7 +2,7 @@
 
 The agent's effectiveness is bounded by this file: a parser that reports the
 wrong line sends it to fix the wrong thing, which is worse than no help at all.
-See docs/plans/latex-compilation.md (M5) for the corpus this was built against.
+See docs/features/compilation/plan.md (M5) for the corpus this was built against.
 
 Assumes the engine ran with `-file-line-error`, which turns most errors into
 `file:line: message`. The hard cases are the ones that carry no location.
