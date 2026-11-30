@@ -1708,7 +1708,30 @@ def test_run_task_sets_a_deadline_when_the_row_has_none(graph_ctx):
 it is NULL, and leaves a non-NULL value alone — a submit-time snapshot must win, because
 that is the limit the run started under.
 
-- [ ] **Step 5: Write `nodes.py` as re-exports, and reconcile §10**
+- [ ] **Step 5: Wire the envelope into `act` — C17's integration half**
+
+Task 8 built `wrap_tool_result` and tested it thoroughly in isolation; Task 4 built `act`.
+Neither brief said who *connects* them, so nothing did, and the envelope shipped wired to
+nothing. The unit tests all passed, which is what made it easy to miss: `act` put raw tool
+output into `tool_results` and C17's claim — that a tool result reaches the model as marked,
+truncated, control-stripped data — was true of a function nobody called.
+
+`act` wraps each result before buffering it. Then the test that would have caught it:
+
+```python
+def test_a_tool_result_reaches_the_model_inside_the_envelope(graph_ctx):
+    # End to end, because both halves passed their own tests while
+    # disconnected. Asserts on the request the stub received -- the only
+    # place that proves the model saw the envelope rather than raw output.
+    stub = StubModel([stub_response(tool_calls=[("read_file", {"path": "main.tex"})]),
+                      stub_response(text="done")])
+    run_graph(stub, ctx)
+    results = [b for m in stub.calls[-1]["messages"] if m["role"] == "user"
+               for b in m["content"] if b.get("type") == "tool_result"]
+    assert results and all(UNTRUSTED_OPEN in str(r["content"]) for r in results)
+```
+
+- [ ] **Step 6: Write `nodes.py` as re-exports, and reconcile §10**
 
 §10 says *"every node execution produces a row"*, so `plan`, `observe` and `finalise` each
 write one. That is why every step-count assertion in this plan filters on
@@ -1716,7 +1739,7 @@ write one. That is why every step-count assertion in this plan filters on
 Task 4's first test. Add one test asserting all four node kinds appear in a finished run's
 transcript.
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 7: Commit**
 
 ---
 
