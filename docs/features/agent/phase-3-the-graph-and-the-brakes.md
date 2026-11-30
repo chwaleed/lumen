@@ -83,6 +83,14 @@ product decision, not a graph one — C4 halts readably instead).
 | `AgentStep` columns | `seq`, `node`, `iteration`, `tool_name`, `tool_input`, `tool_output`, `message`, `tool_args_sha256`, `result_sha256`, `duration_ms`, `error`, all four token counters, `cost_microdollars`. Verified against `models.py` — **every column this phase needs already exists**, which is what makes "no migration" true rather than hopeful. |
 | Counter naming | The task and step rows call them `cache_creation_tokens` / `cache_read_tokens`; the API returns `cache_creation_input_tokens` / `cache_read_input_tokens`. **The names differ by `_input`.** Mapping the wrong pair reads as zero cache activity forever, with no error — so C18 pins the mapping, not just the arithmetic. |
 
+#### Corrected during Task 1: it is nine call sites, not eight
+
+`list_files` had **no `record_step` at all** — so Phase 2's nine tools wrote eight step
+rows between them, and a `list_files` call left no transcript row. It now records one, in
+the **wrapper** rather than in `_list_files`, because `outline` and `search` both call the
+private half and would otherwise log phantom `list_files` calls they never made. That also
+makes `list_files` a sixth contributor to `retrieval_tokens`.
+
 #### The gap this phase has to close first
 
 `record_step` takes `node`, `iteration`, `tool_name`, `tool_input`, `tool_output` and
@@ -1017,6 +1025,14 @@ The one file that talks to Anthropic. C4, C5, C6, C18 and C21 all land here.
 
 ```python
 # src/agent/graph/model.py
+def build_client(settings: Settings): ...
+    # Raises RuntimeError naming ANTHROPIC_API_KEY when it is None. Assigned
+    # here after Task 1 found it ownerless: the plan's C19 step tested
+    # `build_client(keyless_settings())` while no task produced it. The one
+    # place a key is read belongs with the one file that talks to Anthropic,
+    # and the error has to name the variable -- otherwise a missing key
+    # surfaces as an AuthenticationError three frames inside the SDK.
+
 @dataclass(frozen=True)
 class ModelResult:
     content: list            # the WHOLE content list, unmodified

@@ -53,7 +53,7 @@ def stub_response(
     *,
     text: str | None = None,
     tool_calls: list[tuple[str, dict]] = (),
-    stop_reason: str = "end_turn",
+    stop_reason: str | None = None,
     stop_details: object = None,
     thinking: bool = False,
     input_tokens: int = 0,
@@ -69,6 +69,15 @@ def stub_response(
     never returns, so a filter that drops empty thinking would pass against it
     and then drop every real one.
 
+    `stop_reason` DERIVES from `tool_calls` unless you pass one: a response
+    carrying tool_use blocks gets "tool_use", everything else "end_turn". It
+    is not defaulted to "end_turn", because `tool_calls=[...]` with
+    "end_turn" is a response the API never returns, and the failure it causes
+    is silent and misattributed -- the graph reads end_turn, routes to
+    finalise, and a test meant to exercise `act` passes having tested the exit
+    path. Pass `stop_reason` explicitly only to build a shape deliberately,
+    such as a refusal.
+
     `stop_details` stays None even when `stop_reason="refusal"`, because the
     API populates it only on a refusal and may leave it null even then. Branch
     on `stop_reason`; never on the truthiness of `stop_details`.
@@ -80,6 +89,8 @@ def stub_response(
     ever with no error -- so the stub keeps the API spelling and the mapping
     stays something a test can catch.
     """
+    if stop_reason is None:
+        stop_reason = "tool_use" if tool_calls else "end_turn"
     content = []
     if thinking:
         content.append(SimpleNamespace(
@@ -394,10 +405,15 @@ def run_graph(stub: StubModel, ctx: ToolContext) -> AgentTask:
     while the nine tasks written against this file need the name `run_graph`
     fixed now. When the graph lands, this one line is what has to agree with
     it.
-    """
-    from src.agent.graph import run_agent
 
-    run_agent(ctx, client=stub)
+    `run_task(task_id, client, ctx)` is the signature the plan specifies, so it
+    is the one named here. The harness does not get to pick it -- a guessed
+    name costs the graph task either a rename or a silent divergence from the
+    document nine tasks were written against.
+    """
+    from src.agent.graph import run_task
+
+    run_task(ctx.task_id, stub, ctx)
     with ctx.session() as session:
         # Loaded inside the transaction and handed back as a plain detached
         # row: nothing commits after this, so the columns a test reads are
