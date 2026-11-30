@@ -15,6 +15,7 @@ class a test can catch. Everything here is a presence assertion.
 from __future__ import annotations
 
 import inspect
+import json
 
 from src.agent.graph.act import TOOL_REGISTRY
 from src.agent.graph.plan import plan
@@ -118,3 +119,19 @@ class TestTheSpecsMatchTheTools:
         for spec in TOOL_SPECS:
             assert len(spec["description"]) > 80, spec["name"]
             assert spec["input_schema"]["type"] == "object"
+
+    def test_the_cached_prefix_clears_the_512_token_minimum(self) -> None:
+        """Below Opus 5's minimum a breakpoint caches NOTHING, silently.
+
+        `cache_creation_input_tokens` comes back 0 with no error, so the only
+        symptom is a bill. SYSTEM_PROMPT alone is ~568 tokens -- over, but
+        close enough that trimming a paragraph would drop it under. Sending
+        the tool specs on the same prefix puts it near 1,800, and this asserts
+        the margin so a future edit to either one fails loudly instead.
+
+        A byte estimate, not count_tokens: that is a network call, and the
+        Global Constraints forbid one. Bytes are monotone in tokens, which is
+        all a floor needs.
+        """
+        prefix = len(SYSTEM_PROMPT.encode()) + len(json.dumps(TOOL_SPECS).encode())
+        assert prefix / 4 > 1024
