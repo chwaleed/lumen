@@ -124,15 +124,40 @@ Given/when/then, so each can be failed. **Every one of these uses a stub model.*
 **C1. `act` runs exactly one tool call per execution.**
 Given a stub model returning three tool calls in one response;
 when the graph runs;
-then three `agent_steps` rows appear with three distinct `seq` values, **one model call is
-made**, and the two remaining calls were carried in state rather than re-requested.
+then **three steps with `tool_name` set** appear with three distinct `seq` values, **one
+model call is made**, and the two remaining calls were carried in state rather than
+re-requested.
+
+Count `tool_name is not None`, not rows. Every tool already writes its own
+`node="tool"` row from inside its own transaction — eight call sites across six modules —
+and `plan`, `observe` and `finalise` write rows of their own per §10. A bare
+`len(steps) == 3` fails against a correct implementation, which is the worse direction for
+an assertion to fail in.
+
+**C1b. Every `tool_use` block is answered before the next model call.**
+Given the same three-call response;
+when the request after the first `act` is built;
+then either **no** `tool_result` has been sent yet, or **every** `tool_use` id in the last
+assistant turn has a matching `tool_result`.
+
+The API rejects a follow-up where any `tool_use` id lacks a matching `tool_result`, and
+parallel results must arrive in **one** user message. One-call-per-`act` is therefore only
+safe if results are **buffered** in state and flushed as a single turn once `pending_calls`
+is empty. Emitting one `tool_result` per `act` is a 400 at runtime that **no stub can
+catch**, because the stub accepts any kwargs — so this asserts over the built request.
 
 **C2. A node interrupted mid-tool re-runs at most one tool.**
 Given a run interrupted after `act` has executed one of three pending calls;
 when it resumes;
-then the already-executed call is not executed again, and the transcript has no duplicate
-`(iteration, tool_name, tool_args_sha256)` for it. LangGraph re-executes an incomplete node
-**from the top**, which is the entire reason `act` runs one tool.
+then the already-executed call **is not executed again**.
+
+Deliberately *not* asserted: that the transcript has no duplicate
+`(iteration, tool_name, tool_args_sha256)`. It will. `seq` is `max+1`, so a replayed step
+writes a second row, and the replay guard stops the side effect rather than the row. Two
+consequences the plan has to own rather than discover: the earlier draft of this test
+asserted the opposite of Task 4's own note, and **the no-progress detectors must dedupe on
+`(iteration, tool_name, tool_args_sha256)` before counting consecutive repeats** — or one
+crash-resume manufactures a stall out of ordinary work.
 
 **C3. A replayed compile returns the recorded result instead of enqueuing a second job.**
 Given a step that already recorded a compile for `(iteration, tool_args_sha256)`;
@@ -162,17 +187,25 @@ erroring, which is why this has its own test. A filter like
 **C6. Cache breakpoints are placed within the limits that make a hit possible.**
 Given a transcript grown past 40 content blocks;
 when the wrapper builds the request;
-then the **built request** carries at most **4** `cache_control` markers, no two
-consecutive markers are more than **20** blocks apart, and the prefix before the first
-marker is at least **512** tokens by `count_tokens`.
+then the **built request** carries **at least 2 and at most 4** `cache_control` markers, no
+two consecutive markers are more than **20** blocks apart, and the **last** marker is
+within 20 blocks of the final block.
+
+The lower bound is the load-bearing half, and the first draft of this test did not have it.
+`len(marked) <= 4` passes at zero markers, and `all(b - a <= 20 for a, b in zip(marked,
+marked[1:]))` is `all([])` — vacuously true — for any list of one or fewer. So an
+implementation marking a single block, or none, passed all three assertions while placing
+no intermediate breakpoints at all, which is exactly the failure §5 describes: a turn
+appending many `tool_use`/`tool_result` pairs misses the cache with no error. Place markers
+**every ~15 blocks** and assert the 20-block bound, so a turn that appends a pair still has
+slack.
 
 A stub cannot prove a cache *hit* — `cache_read_input_tokens` would be whatever the stub
-chose to return, so an assertion on it passes against a wrapper that places no breakpoints
-at all. So C6 asserts the three documented limits against the request the wrapper actually
-built, and the stub records its kwargs for the test to read. **The hit itself is Gate 3
-evidence** — one observed run against the real key, reporting `cache_read_input_tokens`
-from a second identical-prefix request. Hold the mutant test to that standard too: deleting
-the breakpoint placement must fail C6.
+chose to return. **The hit itself is Gate 3 evidence**: one observed run against the real
+key, reporting `cache_read_input_tokens` from a second identical-prefix request. Do not
+assert a 512-token prefix with `count_tokens` — that is `client.beta.messages.count_tokens`,
+a network call the Global Constraints forbid. The 512-token minimum is a fact the
+*placement* must respect and Gate 3 confirms, not something a stubbed test can measure.
 
 **C7. Each hard ceiling halts with its own `halt_reason`.**
 Given a stub model that never stops;
@@ -200,19 +233,52 @@ Four consecutive identical `(tool_name, tool_args_sha256, result_sha256)` triple
 **C12. A/B alternation.** `[A,B,A,B,A,B]` by even/odd index trips at 6.
 
 **C13. Identical diagnostic signature across compiles.**
-Three consecutive compiles whose **full deduplicated** `(file, line, message)` set hashes
-identically trip it — hashed over the whole set, not the ranked top-N the agent sees, or
-genuine progress below the display cut reads as stagnation.
+Three consecutive compiles whose **full deduplicated** diagnostic set hashes identically
+trip it — hashed over the whole set, not the ranked top-N the agent sees, or genuine
+progress below the display cut reads as stagnation.
+
+**The signature does not exist yet, and this phase must persist it.** Checked against the
+code: `run_compile` writes `tool_output={"job_id","status","error_count","duration_ms"}`
+(`compiling.py:90-92`) and `read_log` writes `{"job_id","diagnostics": <count>,
+"result_bytes"}` (`compiling.py:211-219`) — a *count*, not the records. `_read_log` also
+truncates with `parse_log(text)[:limit]` (`compiling.py:207`), so even in memory the value
+is the ranked top-N this test forbids hashing.
+
+So a "pure function over step rows" has **nothing to hash**, and a fixture supplying a
+field no production writer sets would pass while the detector stayed dead in production —
+test-that-cannot-fail and fixture-prettier-than-production at once. Task 6 therefore
+depends on `_record_compile` persisting `tool_output["diagnostic_sha256"]` over the **full**
+`parse_log(text)` set plus `tool_output["error_count"]`, which means `run_compile` parses
+the log rather than reading `job.error_count`. `Diagnostic.as_dict` carries
+`severity, message, file, line, context` — hash the dict, not a three-field projection of
+it, and note that `raw` is `compare=False` and omitted from `as_dict`, so the verbatim log
+cannot move the digest.
 
 **C14. Identical arguments with DIFFERING results does NOT trip.**
 Given four reads of a file whose content changes between them;
 then no brake fires. Keying on arguments alone flags legitimate work as a loop; that exact
 false positive had to be fixed in a shipped detector.
 
-**C15. A strictly decreasing error count does NOT trip, even with an identical signature.**
-Given compiles reporting 50, 40, 30, 20 errors with a near-identical diagnostic signature;
-then no brake fires. An agent clearing fifty errors one at a time is making exactly the
-progress we asked for.
+**C15. A strictly decreasing error count does NOT trip *any* detector.**
+Given compiles reporting 50, 40, 30, 20 errors, and a run whose `(tool_name, args, result)`
+triples are otherwise identical enough to trip `repeated_calls`;
+then **`no_progress(...)` returns None**, while at least one individual detector on the
+same rows returns non-None.
+
+Two corrections to the earlier phrasing, both of which made it unable to fail:
+
+- §8's exemption is **global** — "none of the above fires while the error count is strictly
+  decreasing" covers the repeat, repeat-error and alternation signals too, not just the
+  diagnostic signature. An implementation applying it inside `stagnant_diagnostics` only
+  would still halt an agent clearing fifty errors one at a time with the same
+  `(edit_file, args, result)` shape. So the exemption is a guard in `no_progress`, and the
+  assertion is on `no_progress`.
+- "near-identical signature" was incoherent given C13. If the signature hashes the full
+  dedup set, an identical hash **implies an identical set**, which implies an identical
+  error count — so a fixture whose count drops necessarily hashes differently and
+  `stagnant_diagnostics` returns None whether or not any exemption was ever written. The
+  second clause above is what makes the test discriminate: some detector must fire on these
+  rows, and the exemption must be what suppresses it.
 
 **C16. The first stall re-plans and continues; only the second halts.**
 Given a run that trips a no-progress signal;
@@ -230,31 +296,81 @@ cheap part that is worth doing.
 
 **C18. All four token counters are recorded per step, and cost is derived from `Settings`.**
 Given a stub response with known `input_tokens`, `cache_creation_input_tokens`,
-`cache_read_input_tokens` and `output_tokens`;
-then all four land on the step row, `cost_microdollars` matches the four `Settings` prices
-and multipliers, and the task row's totals are their sum. `input_tokens` is the **uncached
-remainder only** — adding it to the cache counters double-counts nothing, but treating it
-as the total undercounts.
+`cache_read_input_tokens` and `output_tokens`, **priced with a non-default `Settings`**;
+then all four land on the `plan` step row under the row's own names,
+`cost_microdollars` matches those prices, and the task row's totals are their sum.
+
+**The prices must be non-default** (e.g. 7.0 / 31.0 / 2.0 / 0.5). The earlier draft
+computed `expected` from the literals 5.00/25.00/1.25/0.10 — the `Settings` defaults — so
+it passed identically against an implementation that ignored its `settings` argument and
+read module constants, which is the one mistake Task 3 explicitly forbids. A test that
+cannot distinguish the property it protects is not protecting it.
+
+`input_tokens` is the **uncached remainder only** — adding it to the cache counters
+double-counts nothing, but treating it as the total undercounts. And the row's names are
+`cache_creation_tokens` / `cache_read_tokens` against the API's
+`cache_creation_input_tokens` / `cache_read_input_tokens`, so assert the mapping on the
+**row**, not just inside the wrapper's dataclass.
 
 **C19. Importing the agent package without a key still works.**
-Given `ANTHROPIC_API_KEY` unset;
+Given a `Settings` whose `anthropic_api_key` is None;
 when `src.agent` and `src.agent.tools` are imported and the whole non-agent suite runs;
-then nothing fails. The key is needed to *call* the model, not to load the code.
+then nothing fails, and the *worker* entrypoint raises one clear error naming the missing
+key. The key is needed to *call* the model, not to load the code.
 
-**C20. Suites green.** Full suite passes with `ANTHROPIC_API_KEY` **unset**; `-m texlive` passes.
+**`env -u ANTHROPIC_API_KEY` does not express this, and neither does the obvious fix.**
+`Settings.model_config` sets `env_file=(BACKEND_DIR/".env", REPO_ROOT/".env")`
+(`config.py:14`), so pydantic-settings reads `.env` whether or not the variable is in the
+environment — verified: with `env -u JWT_SECRET_KEY`, `Settings().jwt_secret_key` is still
+populated from `.env`. `ANTHROPIC_API_KEY` is **already in this repo's `.env`**, so the
+unset-variable form proves nothing from Task 1 onward.
+
+`Settings(_env_file=None)` does not work either — also verified: it raises `ValidationError`
+because `s3_bucket_name` and `s3_region` are required with no defaults and come only from
+`.env`. So C19 constructs the object explicitly:
+`Settings(_env_file=None, s3_bucket_name="x", s3_region="y", jwt_secret_key="x", …)`, or a
+fixture builds that once. Whichever is chosen, **the gate command must be one that can
+actually fail** — an `env -u` run that passes because `.env` supplied the key is a green
+test asserting nothing.
+
+**C20. Suites green.** Full suite and `-m texlive` both pass with no real model call —
+enforced by C19's constructed `Settings`, not by an environment variable.
 
 **C21. The request we build is the request we meant.**
 Given any `plan` call;
 then the kwargs the stub received have `model == "claude-opus-5"`,
-`thinking["type"] == "adaptive"`, an `output_config["effort"]`, **no** `budget_tokens`,
-**no** `temperature`, **no** `top_p`, **no** `top_k`, and a `max_tokens` at or above the
-configured floor with headroom over the expected answer length.
+`thinking["type"] == "adaptive"`, an `output_config["effort"]`, and **none** of
+`budget_tokens`, `temperature`, `top_p`, `top_k`.
 
 This is the cheapest test in the plan and it guards the four shapes an implementer is most
 likely to reproduce from memory, each of which is a **400 at runtime and nowhere in the
-test suite** otherwise — the stub accepts anything. `max_tokens` is in here because
-thinking is on by default on Opus 5 and `max_tokens` bounds thinking plus text together,
-so a value sized to the answer alone truncates the answer.
+test suite** otherwise — the stub accepts anything.
+
+**No `max_tokens` assertion here.** `max_tokens >= settings.agent_max_tokens_per_call` is
+satisfied by equality, so it passes against every implementation and tests nothing; the
+"headroom over the expected answer length" it advertised related `max_tokens` to no
+measurable quantity. The real constraint is a *configuration* one and belongs in Task 1's
+comment: thinking is on by default and `max_tokens` bounds thinking plus text together, and
+because this phase deliberately skips streaming, the SDK raises `ValueError` on a
+non-streaming request whose `max_tokens` it estimates will exceed ~10 minutes. The 16,000
+default is safe; `xhigh`/`max` effort with the 64,000 `max_tokens` that agentic work wants
+is not, without the streaming path Phase 5 adds.
+
+**C22. A cancelled task halts on the next `observe`.**
+Given a task whose status is set to `cancelled` mid-run;
+when `observe` next runs;
+then the run halts with a `halt_reason` naming the cancellation, rather than continuing to
+its ceiling. §5 lists cancellation as `observe`'s job alongside the counters, and §11 says
+`observe` sees the status on its next pass — the HTTP route that *sets* it is Phase 5, but
+the graph side that notices is this phase or the cancel button does nothing.
+
+**C23. The wall-clock deadline has a source.**
+Given a task row whose `deadline_at` is NULL;
+when `run_task` starts it;
+then `deadline_at` is set from `agent_max_wall_seconds`, and C7's deadline brake fires
+against it. `deadline_at` is nullable and snapshotted at submit, which is Phase 5 — so
+without this, C7's deadline row passes only because its fixture sets the column by hand,
+and the wall-clock brake is `None` and never fires in a real Phase 4 run.
 
 ---
 
@@ -264,8 +380,12 @@ so a value sized to the answer alone truncates the answer.
 |---|---|
 | `backend/src/agent/graph/__init__.py` | The compiled graph and `run_task`, the one entry point Phase 4's worker will call. |
 | `backend/src/agent/graph/state.py` | The state `TypedDict`, `RemainingSteps`, and the reducers. |
-| `backend/src/agent/graph/model.py` | The Anthropic client wrapper: one call, refusal handling, cache breakpoints, token extraction, cost. |
-| `backend/src/agent/graph/nodes.py` | `plan`, `act`, `observe`, `finalise`. |
+| `backend/src/agent/graph/model.py` | The Anthropic client wrapper: one call, refusal handling, cache breakpoints, token extraction, cost. **Not a node** — the node is `plan.py`. |
+| `backend/src/agent/graph/plan.py` | The `plan` node: transcript append, the model call, refusal, `pending_calls`, the counters' step row. |
+| `backend/src/agent/graph/act.py` | The `act` node. |
+| `backend/src/agent/graph/observe.py` | The `observe` node. |
+| `backend/src/agent/graph/finalise.py` | The `finalise` node. |
+| `backend/src/agent/graph/nodes.py` | Re-exports the four nodes, so importers have one name to use. Written in Task 9; holds no logic. |
 | `backend/src/agent/graph/progress.py` | No-progress detection. Pure functions over step rows. |
 | `backend/src/agent/graph/envelope.py` | The untrusted-channel envelope: marking, truncation, control-character stripping. |
 | `backend/src/agent/graph/prompts.py` | The system prompt and the stall nudge. |
@@ -277,24 +397,41 @@ so a value sized to the answer alone truncates the answer.
 
 ## Tasks
 
-| # | Task | Acceptance tests | Parallel-safe with |
-|---|---|---|---|
-| 1 | Dependencies, settings, step hashing, `record_step`, the stub model | C19, C20 | — must be first |
-| 2 | State, `finalise`, and the reconciliations | C9 | — |
-| 3 | The model wrapper: refusal, whole content, cache, cost | C4, C5, C6, C18, C21 | 5, 6, 8 |
-| 4 | `act`: one tool call, replay-safe compile | C1, C2, C3 | 5, 6, 8 |
-| 5 | `observe`: counters and the hard ceilings | C7 | 3, 4, 6, 8 |
-| 6 | No-progress detection | C10–C16 | 3, 4, 5, 8 |
-| 7 | Graph assembly: `RemainingSteps` and the fuse | C8 | — needs 2–6 |
-| 8 | The untrusted-channel envelope | C17 | 3, 4, 5, 6 |
-| 9 | Gate 3 | all | — last |
+One module per node, so that the parallel claim below is true rather than aspirational.
+
+| # | Task | File it owns | Acceptance tests | Parallel-safe with |
+|---|---|---|---|---|
+| 1 | Deps, settings, hashing, the 8 call sites, the harness | `base.py`, `config.py`, `graph/conftest.py` | C19, C20 | — must be first |
+| 2 | State and `finalise`; the reconciliations | `state.py`, `finalise.py` | C9 | — second |
+| 3 | The model wrapper | `model.py` | C4, C6, C21 | 4, 5, 6, 8 |
+| 4 | `act`: one call, buffered results, replay-safe compile | `act.py` | C1, C1b, C2, C3 | 3, 5, 6, 8 |
+| 5 | `observe`: counters, ceilings, cancellation | `observe.py` | C7, C22 | 3, 4, 6, 8 |
+| 6 | No-progress detection | `progress.py` | C10–C16 | 3, 4, 5, 8 |
+| 7 | **`plan`: the model call as a node** | `plan.py` | C5, C18 | — needs 3 |
+| 8 | The untrusted-channel envelope and the prompts | `envelope.py`, `prompts.py` | C17 | 3, 4, 5, 6 |
+| 9 | Graph assembly: `RemainingSteps`, the fuse, `run_task` | `graph/__init__.py` | C8, C23 | — needs 2–8 |
+| 10 | Gate 3 | tests, evidence doc | all | — last |
+
+**Task 7 exists because the first draft of this plan had no `plan` node at all.** The File
+Structure listed `plan` in `nodes.py`; Task 2 built `finalise`, Task 4 `act`, Task 5
+`observe`, and Task 3 built a *wrapper* — `call_model`, which is not a node. So the node
+every one of C4, C5, C18 and C21 is phrased against ("when `plan` runs") was owned by
+nobody, and C18's step-row and task-row-sum halves were asserted by no test: Task 3's
+tests stopped at the `ModelResult` dataclass and Task 5's at `halt_reason`. Splitting the
+wrapper (Task 3) from the node (Task 7) keeps the Anthropic surface in one testable file
+and gives the transcript append, the refusal → `halt_reason` path, `tool_calls` →
+`pending_calls`, the buffered-result flush, and the `record_step(node="plan", …)` that
+carries the four counters a single owner.
+
+**One node per file, not one `nodes.py`.** The earlier table called Tasks 4 and 5
+parallel-safe while Task 4 *created* `nodes.py` and Task 5 *modified* it — the same file,
+with "modify" presupposing the other task had already finished. Two implementers in
+separate worktrees would have conflicted on the import block at minimum. `nodes.py` remains
+only as a re-export, written in Task 9.
 
 **Task 1 is first and nothing else can start before it**, for the same reason Phase 2 built
-its fixtures up front: the stub model is the shared harness every other task tests against,
-and eight tasks each inventing their own would drift eight ways.
-
-**Tasks 3, 4, 5, 6 and 8 are parallel-safe** — separate modules, no shared files. Tasks 2
-and 7 bracket them.
+its fixtures up front: the stub *and the database harness* are what the other nine tasks
+test against, and nine tasks each inventing their own would drift nine ways.
 
 ---
 
