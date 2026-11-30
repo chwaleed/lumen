@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 from collections.abc import Callable
 from contextlib import AbstractContextManager as ContextManager
@@ -96,6 +97,45 @@ def result_bytes(result: object) -> int:
     )
 
 
+def canonical_json(value: object) -> str:
+    """The one serialisation every digest in this project is taken over.
+
+    All four arguments are deliberate and all four defaults are wrong for a
+    hash: unsorted keys, ", "/": " separators and \\uXXXX escaping each give two
+    writers two digests for one value. A digest that disagrees across writers
+    makes every repeat look novel, so the no-progress detector silently never
+    fires -- and nothing fails, which is the part that makes it expensive.
+    """
+    return json.dumps(
+        value, default=_jsonable, sort_keys=True,
+        separators=(",", ":"), ensure_ascii=False,
+    )
+
+
+def _sha256(value: object) -> str:
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def args_hash(tool_input: dict | None) -> str | None:
+    """A tool call's arguments, or None for a step that made no call.
+
+    None rather than the digest of `null`: a plan step has no arguments, and
+    giving every one of them the same digest would make the repeat detector
+    read consecutive model turns as a repeated tool call.
+    """
+    return None if tool_input is None else _sha256(tool_input)
+
+
+def result_hash(result: object) -> str | None:
+    """A tool result, over the same serialisation `result_bytes` measures.
+
+    Same `_jsonable`, so `Diagnostic.as_dict`'s omission of `raw` holds here
+    too: the verbatim log never reaches the model, so it must not be able to
+    change the digest the detector compares.
+    """
+    return None if result is None else _sha256(result)
+
+
 def next_seq(session: Session, task_id: int) -> int:
     """The next step sequence number for this task.
 
@@ -122,12 +162,31 @@ def record_step(
     tool_input: dict | None = None,
     tool_output: dict | None = None,
     message: str | None = None,
+    # New in Phase 3. All keyword-only and all defaulted, so Phase 2's five
+    # existing call sites keep compiling untouched.
+    tool_args_sha256: str | None = None,
+    result_sha256: str | None = None,
+    input_tokens: int | None = None,
+    cache_creation_tokens: int | None = None,
+    cache_read_tokens: int | None = None,
+    output_tokens: int | None = None,
+    cost_microdollars: int | None = None,
+    duration_ms: int | None = None,
+    error: str | None = None,
 ) -> AgentStep:
     """Append one step. The tool commits; this never does.
 
     The commit stays with the tool so a step row and whatever it staged land in
     the same transaction -- a crash between them would otherwise leave a step
     claiming an edit that is not there.
+
+    The hashes are passed in rather than derived from `tool_input` and
+    `tool_output` here, because what a tool RETURNS is not what it records: the
+    `tool_output` column holds a summary (counts and `result_bytes`), while the
+    digest the no-progress detector compares has to be over the full result the
+    model was handed. Deriving them here would hash the summary, and two calls
+    returning different documents with the same line count would then look
+    identical.
     """
     step = AgentStep(
         task_id=task.id,
@@ -138,6 +197,15 @@ def record_step(
         tool_input=tool_input,
         tool_output=tool_output,
         message=message,
+        tool_args_sha256=tool_args_sha256,
+        result_sha256=result_sha256,
+        input_tokens=input_tokens,
+        cache_creation_tokens=cache_creation_tokens,
+        cache_read_tokens=cache_read_tokens,
+        output_tokens=output_tokens,
+        cost_microdollars=cost_microdollars,
+        duration_ms=duration_ms,
+        error=error,
     )
     session.add(step)
     return step
