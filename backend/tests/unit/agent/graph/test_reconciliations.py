@@ -86,3 +86,38 @@ class TestLocateRecordsEveryPath:
             unreadable, answered = tool_steps_for(session, task_id)
         assert unreadable.tool_args_sha256 == answered.tool_args_sha256
         assert unreadable.result_sha256 != answered.result_sha256
+class TestScopeMatched:
+    def test_a_scope_matching_no_files_is_distinguishable_from_no_hits(
+            self, graph_ctx) -> None:
+        # Both return zero hits. Only one of them means the agent's path was
+        # wrong -- and an empty result it cannot tell apart is exactly what the
+        # repeat detector counts four times before anything halts.
+        ctx, _, _ = graph_ctx
+        missing = search(ctx, "x", scope=("chapters/nope.tex", 1))
+        assert missing.hits == []
+        assert missing.scope_matched == 0
+
+        # `scope` is (path, heading_line) or (path, (start, end)) -- search.py's
+        # `second` branch. Line 1 of main.tex is its \section, which is the
+        # heading form a scope from outline() carries.
+        present = search(ctx, "zzz-not-present", scope=("main.tex", 1))
+        assert present.hits == []
+        assert present.scope_matched == 1
+
+    def test_an_unscoped_search_reports_every_file_it_read(self, graph_ctx) -> None:
+        # Without a scope every source file is selected, so the field stays
+        # meaningful rather than being 0 or None on the common path -- the graph
+        # branches on zero-with-a-scope-set and must not see a sentinel.
+        ctx, _, _ = graph_ctx
+        assert search(ctx, "the").scope_matched == 2
+
+    def test_the_count_is_files_selected_and_not_files_with_hits(
+            self, graph_ctx) -> None:
+        """The distinction the whole field exists for.
+
+        A scope that resolved to a real file and found nothing must read as 1,
+        not 0: counting only files that produced a hit would collapse it back
+        into the empty result it is meant to be told apart from.
+        """
+        ctx, _, _ = graph_ctx
+        assert search(ctx, "zzz-not-present").scope_matched == 2

@@ -60,6 +60,20 @@ class Hit:
 class SearchResult:
     hits: list[Hit]
     capped: bool
+    # How many files the scope actually selected. A `scope` naming a path that
+    # does not exist returns no hits, and so does a scope that resolved
+    # perfectly and found nothing -- without this they are the same answer, and
+    # an empty result the agent cannot tell apart from a typo is exactly the
+    # input §8's repeat detector counts four times before anything halts.
+    #
+    # The alternative was raising on an unmatched scope. Worse: a scope is
+    # often a prefix the agent inferred from `outline`, and refusing the call
+    # teaches it to stop narrowing -- which is the whole cost argument for
+    # `scope` existing. Zero-with-a-scope-set is a message, not a failure.
+    #
+    # Files SELECTED, not files with hits: counting the latter would collapse
+    # straight back into the empty result this distinguishes.
+    scope_matched: int
 
 
 def classify_line(line: str, is_first_para: bool) -> str:
@@ -133,6 +147,7 @@ def _search(
 
     creates = overlay_creates(session, task.id)
     hits: list[Hit] = []
+    selected = 0
 
     for info in _list_files(session, task):
         if info.is_asset:
@@ -141,6 +156,7 @@ def _search(
             continue
         if scope_path is not None and info.path != scope_path:
             continue
+        selected += 1
 
         if info.staged_create:
             text = creates.get(info.path, "")
@@ -177,7 +193,7 @@ def _search(
     capped = len(hits) > cap
     hits = hits[:cap]
 
-    found = SearchResult(hits=hits, capped=capped)
+    found = SearchResult(hits=hits, capped=capped, scope_matched=selected)
     args = {"pattern": pattern, "scope": list(scope) if scope else None,
             "path_glob": path_glob, "max_results": cap}
     record_step(
@@ -192,6 +208,7 @@ def _search(
         # text alone: a hit's path, line number and bucket are ~40 bytes of
         # context each, which undercounted a 200-hit search by ~8 KB.
         tool_output={"hits": len(hits), "capped": capped,
+                     "scope_matched": selected,
                      "result_bytes": result_bytes(found)},
     )
     return found
