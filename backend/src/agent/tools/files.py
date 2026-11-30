@@ -105,11 +105,11 @@ def list_files(ctx: ToolContext) -> list[FileInfo]:
     a detached object is the symptom; "tools return data" is the rule, and it is
     also what keeps a tool's result serialisable for the transcript.
 
-    Nothing is staged here, so the commit is only for consistency of shape:
-    "when does a tool commit" has to have one answer rather than nine. Most
-    tools are read-only -- only `edit_file` and `write_file` stage, and
+    Nothing is STAGED here, but the commit is no longer empty either: it now
+    carries this call's step row. "When does a tool commit" still has one
+    answer rather than nine -- only `edit_file` and `write_file` stage, and
     `run_compile` deliberately uses several short transactions because it
-    blocks -- so the empty commit buys uniformity, not a write.
+    blocks.
     """
     with ctx.session() as session:
         task = session.get(AgentTask, ctx.task_id)
