@@ -296,6 +296,536 @@ and eight tasks each inventing their own would drift eight ways.
 **Tasks 3, 4, 5, 6 and 8 are parallel-safe** — separate modules, no shared files. Tasks 2
 and 7 bracket them.
 
+---
+
+### Task 1: Dependencies, settings, step hashing, `record_step`, and the stub model
+
+Everything shared. Nothing else starts until this lands, because the stub model and the
+hashing are what the other eight tasks are written against.
+
+**Files:**
+- Modify: `backend/requirements.txt`
+- Modify: `backend/src/core/config.py:151-163` (the Agent block)
+- Modify: `backend/src/agent/tools/base.py` (add hashing; extend `record_step`)
+- Create: `backend/tests/unit/agent/graph/__init__.py` (empty)
+- Create: `backend/tests/unit/agent/graph/conftest.py`
+- Create: `backend/tests/unit/agent/test_step_hashing.py`
+
+**Interfaces — Produces:**
+
+```python
+# src/agent/tools/base.py
+def canonical_json(value: object) -> str: ...
+def args_hash(tool_input: dict | None) -> str | None: ...
+def result_hash(result: object) -> str | None: ...
+
+def record_step(
+    session: Session,
+    task: AgentTask,
+    *,
+    node: str,
+    iteration: int,
+    tool_name: str | None = None,
+    tool_input: dict | None = None,
+    tool_output: dict | None = None,
+    message: str | None = None,
+    # New in Phase 3. All keyword-only and all defaulted, so Phase 2's five
+    # existing call sites keep compiling untouched.
+    tool_args_sha256: str | None = None,
+    result_sha256: str | None = None,
+    input_tokens: int | None = None,
+    cache_creation_tokens: int | None = None,
+    cache_read_tokens: int | None = None,
+    output_tokens: int | None = None,
+    cost_microdollars: int | None = None,
+    duration_ms: int | None = None,
+    error: str | None = None,
+) -> AgentStep: ...
+```
+
+```python
+# tests/unit/agent/graph/conftest.py
+class StubModel:
+    """Scripted responses, and a record of every request it was handed."""
+    def __init__(self, responses: list[StubResponse]) -> None: ...
+    calls: list[dict]          # the kwargs of each create(), for C6 and C21
+    def create(self, **kwargs) -> StubResponse: ...
+
+def stub_response(
+    *,
+    text: str | None = None,
+    tool_calls: list[tuple[str, dict]] = (),
+    stop_reason: str = "end_turn",
+    stop_details: object = None,
+    thinking: bool = False,          # an EMPTY-TEXT thinking block, per C5
+    input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+    output_tokens: int = 0,
+) -> StubResponse: ...
+```
+
+- [ ] **Step 1: Pin the two dependencies**
+
+```bash
+cd backend && pip install anthropic langgraph
+pip show anthropic langgraph | grep -E '^(Name|Version)'
+```
+
+Append the **resolved** versions to `requirements.txt`, pinned with `==`. Do not invent a
+version number — install, read it back, pin what you got. Then rebuild, because
+`requirements.txt` changed:
+
+```bash
+docker compose up -d --build backend
+```
+
+- [ ] **Step 2: Add the §12 settings fields**
+
+Append to the Agent block in `src/core/config.py`. Every field keeps the spec's alias so
+`.env` matches §12, and every one has a default so an import without `.env` still works:
+
+```python
+    # The model. Required for the worker, optional for everything else -- 591
+    # tests import this package with no key, and C19 pins that.
+    anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")
+    agent_model: str = Field(default="claude-opus-5", alias="AGENT_MODEL")
+    # Depth, not a token budget: `budget_tokens` is removed on Opus 5 and
+    # returns 400. low | medium | high | xhigh | max.
+    agent_effort: str = Field(default="high", alias="AGENT_EFFORT")
+    # Per-call output ceiling. Opus 5 counts thinking AND text against this, and
+    # thinking is on by default, so a value sized to the answer truncates the
+    # answer. C21 asserts the headroom.
+    agent_max_tokens_per_call: int = Field(default=16_000, alias="AGENT_MAX_TOKENS_PER_CALL")
+
+    # Cost. Four numbers because the four counters are priced differently: a
+    # cache read is ~0.1x input and a cache write ~1.25x.
+    agent_input_cost_per_mtok: float = Field(default=5.00, alias="AGENT_INPUT_COST_PER_MTOK")
+    agent_output_cost_per_mtok: float = Field(default=25.00, alias="AGENT_OUTPUT_COST_PER_MTOK")
+    agent_cache_write_multiplier: float = Field(default=1.25, alias="AGENT_CACHE_WRITE_MULTIPLIER")
+    agent_cache_read_multiplier: float = Field(default=0.10, alias="AGENT_CACHE_READ_MULTIPLIER")
+
+    # The four hard ceilings. Snapshotted onto the task row at submit, so these
+    # are only the defaults a new run inherits -- a running task reads its own.
+    agent_max_iterations: int = Field(default=25, alias="AGENT_MAX_ITERATIONS")
+    agent_max_compiles: int = Field(default=20, alias="AGENT_MAX_COMPILES")
+    agent_max_tokens: int = Field(default=2_000_000, alias="AGENT_MAX_TOKENS")
+    agent_max_wall_seconds: int = Field(default=1800, alias="AGENT_MAX_WALL_SECONDS")
+
+    # No-progress detection.
+    agent_repeat_limit: int = Field(default=4, alias="AGENT_REPEAT_LIMIT")
+    agent_repeat_error_limit: int = Field(default=4, alias="AGENT_REPEAT_ERROR_LIMIT")
+    agent_alternation_limit: int = Field(default=6, alias="AGENT_ALTERNATION_LIMIT")
+    agent_no_progress_limit: int = Field(default=3, alias="AGENT_NO_PROGRESS_LIMIT")
+    # Re-plan on the first stall, halt on the second. See C16.
+    agent_stall_limit: int = Field(default=2, alias="AGENT_STALL_LIMIT")
+
+    # The untrusted-channel ceiling (C17), and the outline/locate limits §12
+    # names that Phase 2 never added.
+    agent_step_payload_max_bytes: int = Field(default=8192, alias="AGENT_STEP_PAYLOAD_MAX_BYTES")
+    agent_outline_max_headings: int = Field(default=2000, alias="AGENT_OUTLINE_MAX_HEADINGS")
+    agent_locate_context_lines: int = Field(default=40, alias="AGENT_LOCATE_CONTEXT_LINES")
+```
+
+Add the same keys to `.env.example` with **placeholder** values. `ANTHROPIC_API_KEY=` stays
+empty there — a real key never enters a tracked file.
+
+- [ ] **Step 3: Write the failing hashing tests**
+
+`tests/unit/agent/test_step_hashing.py`. These are the mutation tests for the four
+`json.dumps` arguments, so each one names the default it defends:
+
+```python
+from src.agent.tools.base import args_hash, canonical_json, result_hash
+
+
+def test_key_order_does_not_change_the_hash():
+    # sort_keys=True. Without it, two writers building the same dict in a
+    # different order produce different digests and every repeat looks novel.
+    assert args_hash({"a": 1, "b": 2}) == args_hash({"b": 2, "a": 1})
+
+
+def test_whitespace_does_not_change_the_hash():
+    # separators=(",", ":"). json.dumps defaults to ", " and ": ".
+    assert canonical_json({"a": 1}) == '{"a":1}'
+
+
+def test_non_ascii_is_not_escaped():
+    # ensure_ascii=False. The default would hash "é" and a UTF-8 writer
+    # would hash the byte -- same text, two digests.
+    assert canonical_json({"a": "é"}) == '{"a":"é"}'
+
+
+def test_distinct_arguments_hash_distinctly():
+    assert args_hash({"path": "a.tex"}) != args_hash({"path": "b.tex"})
+
+
+def test_none_hashes_to_none():
+    # A step with no tool call must leave the column NULL, not hash "null" --
+    # otherwise every plan step shares one digest and the repeat detector
+    # counts model turns as repeated tool calls.
+    assert args_hash(None) is None
+    assert result_hash(None) is None
+
+
+def test_result_hash_uses_the_same_serialisation_as_result_bytes():
+    # Both go through _jsonable, so a Diagnostic's omitted `raw` is omitted
+    # from the digest too -- a result the model never saw must not change it.
+    from src.agent.tools.compiling import Diagnostic
+    d = Diagnostic(file="a.tex", line=1, message="m", raw="VERBATIM LOG")
+    first = result_hash(d)
+    d2 = Diagnostic(file="a.tex", line=1, message="m", raw="DIFFERENT LOG")
+    assert result_hash(d2) == first
+```
+
+- [ ] **Step 4: Run them and confirm they fail**
+
+```bash
+cd backend && pytest tests/unit/agent/test_step_hashing.py -v
+```
+
+Expected: `ImportError: cannot import name 'args_hash'`. Check the `Diagnostic` signature
+against `src/agent/tools/compiling.py` before writing the last test — if its fields differ
+from the above, use the real ones.
+
+- [ ] **Step 5: Implement the hashing in `base.py`**
+
+```python
+def canonical_json(value: object) -> str:
+    """The one serialisation every digest in this project is taken over.
+
+    All four arguments are deliberate and all four defaults are wrong for a
+    hash: unsorted keys, ", "/": " separators and \\uXXXX escaping each give two
+    writers two digests for one value. A digest that disagrees across writers
+    makes every repeat look novel, so the no-progress detector silently never
+    fires -- and nothing fails, which is the part that makes it expensive.
+    """
+    return json.dumps(
+        value, default=_jsonable, sort_keys=True,
+        separators=(",", ":"), ensure_ascii=False,
+    )
+
+
+def _sha256(value: object) -> str:
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def args_hash(tool_input: dict | None) -> str | None:
+    """A tool call's arguments, or None for a step that made no call.
+
+    None rather than the digest of `null`: a plan step has no arguments, and
+    giving every one of them the same digest would make the repeat detector
+    read consecutive model turns as a repeated tool call.
+    """
+    return None if tool_input is None else _sha256(tool_input)
+
+
+def result_hash(result: object) -> str | None:
+    """A tool result, over the same serialisation `result_bytes` measures.
+
+    Same `_jsonable`, so `Diagnostic.as_dict`'s omission of `raw` holds here
+    too: the verbatim log never reaches the model, so it must not be able to
+    change the digest the detector compares.
+    """
+    return None if result is None else _sha256(result)
+```
+
+Add `import hashlib` at the top. Then extend `record_step` with the keyword-only
+parameters from the Interfaces block, passing each straight to `AgentStep(...)`.
+
+- [ ] **Step 6: Run the hashing tests, then the whole Phase 2 suite**
+
+```bash
+pytest tests/unit/agent/test_step_hashing.py -v
+pytest tests/unit/agent -q
+```
+
+Both pass. The second matters more: `record_step` gained parameters, and all five Phase 2
+recorders call it positionally-by-keyword. Every new parameter is defaulted, so they must
+be untouched — if any Phase 2 test fails here, the signature was changed rather than
+extended.
+
+- [ ] **Step 7: Build the stub model**
+
+`tests/unit/agent/graph/conftest.py`. The one piece of shared harness, so it is worth
+saying what it must and must not do:
+
+- It records **every** request in `self.calls` as the raw kwargs dict. C6 and C21 read that
+  list; without it they would have nothing to assert against and would degrade into
+  asserting the stub's own return values.
+- `stub_response(thinking=True)` produces a thinking block whose text is **empty**, because
+  `display` defaults to `"omitted"` on Opus 5. A prose-filled block is a shape production
+  never returns, and C5 exists to catch a `if b.text` filter.
+- `stop_details` defaults to `None` and stays `None` even when `stop_reason="refusal"`,
+  per C4.
+- It raises on an unscripted call rather than returning a default. A stub that invents a
+  response when the script runs out turns "the graph looped once more than we expected"
+  into a passing test.
+- Blocks are plain objects with `.type` and the fields that type carries, duck-typed
+  against what the wrapper reads. Do **not** import `anthropic`'s pydantic models to build
+  them: the test would then assert the SDK's validation rather than our handling, and an
+  SDK upgrade would fail tests that have nothing to do with the change.
+
+- [ ] **Step 8: Prove the no-key path (C19)**
+
+```bash
+cd backend && env -u ANTHROPIC_API_KEY python -c "
+import src.agent, src.agent.tools, src.agent.tools.base
+from src.core.config import Settings
+assert Settings().anthropic_api_key is None
+print('imported with no key')"
+env -u ANTHROPIC_API_KEY pytest tests/unit -q
+```
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add requirements.txt src/core/config.py src/agent/tools/base.py \
+        tests/unit/agent/graph/ tests/unit/agent/test_step_hashing.py .env.example
+git commit -m "Add the shared Phase 3 harness: hashing, settings, stub model"
+```
+
+---
+
+### Task 2: State, `finalise`, and the two reconciliations
+
+**Files:**
+- Create: `backend/src/agent/graph/__init__.py`, `state.py`
+- Create: `backend/tests/unit/agent/graph/test_state.py`, `test_finalise.py`
+- Modify: `backend/src/core/config.py` (the read-ceiling ruling)
+- Modify: `backend/src/agent/tools/locate.py` (the missing step rows)
+- Modify: `backend/docs/features/agent/design.md:1022` — §12's stale name
+
+**Interfaces — Produces:**
+
+```python
+# src/agent/graph/state.py
+class AgentState(TypedDict):
+    task_id: int
+    iteration: int
+    messages: Annotated[list, add_messages_whole]   # appends content WHOLE
+    pending_calls: list[dict]      # the queue that makes `act` one-call-at-a-time
+    halt_reason: str | None
+    stalls: int
+    remaining_steps: RemainingSteps
+
+def finalise(state: AgentState, ctx: ToolContext) -> AgentState: ...
+```
+
+- [ ] **Step 1: Settle the read-ceiling drift, in writing**
+
+§12 says `AGENT_READ_MAX_BYTES`, default 65,536. Phase 2 shipped `AGENT_MAX_READ_BYTES` at
+262,144. Both the name and the value differ, and the plan's rule is to pick one and amend
+the other rather than keep both.
+
+**The ruling: the shipped name and the shipped value win. Amend §12.**
+
+- The name, because `AGENT_MAX_READ_BYTES` matches `AGENT_MAX_FILE_BYTES` beside it, is
+  already in `config.py`, already in the tests, and renaming it buys nothing but a diff.
+- The value, because `read_file` **refuses** rather than truncates. The failure mode of too
+  low a ceiling is therefore a legitimate chapter the agent cannot read at all, not a
+  degraded read — and 64 KB is inside the range a real thesis chapter reaches. 256 KB is
+  the safer side of a ceiling whose job is to stop a runaway, not to ration normal work.
+
+Edit `design.md:1022` to read `AGENT_MAX_READ_BYTES   default 262_144`, with a line saying
+why the spec moved rather than the code.
+
+- [ ] **Step 2: Give `locate` a step on every path (failing test first)**
+
+```python
+def test_locate_records_a_step_when_there_is_no_compile(compiled_ctx):
+    # Previously: locate recorded only on its answering path, so a run that
+    # asked before any compile existed left no transcript row at all -- and a
+    # reconstructed run could not show that the agent had asked.
+    with pytest.raises(ToolError):
+        locate(ctx_without_compile, page=3)
+    steps = steps_for(task_id)
+    assert [s.tool_name for s in steps] == ["locate"]
+    assert steps[0].error is not None
+```
+
+One such test per non-answering path: no compile, and an unreadable SyncTeX index. Run
+them, watch them fail on an empty `steps` list, then add the `record_step` call to each
+return path in `locate.py` — with `error=` set, now that `record_step` takes it.
+
+- [ ] **Step 3: The state TypedDict and its reducer**
+
+The reducer is the whole point of this file, so it carries the comment:
+
+```python
+def add_messages_whole(left: list, right: list) -> list:
+    """Append turns verbatim. Never rebuild a message from its parts.
+
+    LangGraph's own `add_messages` is not used here: this transcript is
+    Anthropic content blocks, and compaction state rides in blocks that are
+    neither text nor tool_use. Reconstructing a message from the blocks we
+    recognise drops the ones we do not -- silently, with no error, and the
+    symptom appears many turns later as a conversation that will not compact.
+    C5 is this function's test.
+    """
+    return [*left, *right]
+```
+
+`pending_calls` gets its own note: it exists so `act` can execute one call and leave the
+rest in state, which is what makes C1 and C2 both true.
+
+- [ ] **Step 4: `finalise`, and C9**
+
+`finalise` is the single exit. Its one real decision is the C9 one:
+
+```python
+def finalise(state, ctx):
+    """The only way out of the graph. Sets status, halt_reason, finished_at.
+
+    A brake is not a failure. A run that hit a ceiling with pending edits
+    lands in `awaiting_review` with its `halt_reason` recorded, because the
+    overlay holds real work a human can still accept -- throwing it away
+    because the agent ran out of iterations punishes the user for our limit.
+    `failed` is for a run with nothing to show.
+    """
+```
+
+Test both branches: ceiling-with-pending-edits → `awaiting_review` and `halt_reason` set;
+ceiling-with-empty-overlay → `failed` and `halt_reason` set. Both assert `finished_at` is
+not None, because a task left without one is what Phase 4's sweeper will have to guess at.
+
+- [ ] **Step 5: Run, then commit**
+
+```bash
+pytest tests/unit/agent -q
+git commit -m "Add graph state and finalise; settle the read-ceiling drift"
+```
+
+---
+
+### Task 3: The model wrapper
+
+The one file that talks to Anthropic. C4, C5, C6, C18 and C21 all land here.
+
+**Files:**
+- Create: `backend/src/agent/graph/model.py`
+- Create: `backend/tests/unit/agent/graph/test_model.py`
+
+**Interfaces — Produces:**
+
+```python
+# src/agent/graph/model.py
+@dataclass(frozen=True)
+class ModelResult:
+    content: list            # the WHOLE content list, unmodified
+    stop_reason: str
+    refused: bool
+    text: str | None
+    tool_calls: list[dict]
+    input_tokens: int
+    cache_creation_tokens: int   # from cache_creation_INPUT_tokens
+    cache_read_tokens: int       # from cache_read_INPUT_tokens
+    output_tokens: int
+    cost_microdollars: int
+
+def call_model(client, messages: list, tools: list, settings: Settings) -> ModelResult: ...
+def cost_microdollars(usage, settings: Settings) -> int: ...
+def with_cache_breakpoints(messages: list, settings: Settings) -> list: ...
+```
+
+- [ ] **Step 1: Write the five failing tests**
+
+```python
+def test_a_refusal_is_detected_without_reading_content(stub):
+    # stop_details is None here on purpose: it is populated only on a refusal
+    # and may be null even then, so code that detects a refusal by testing
+    # `stop_details` truthiness passes a happier fixture and fails this one.
+    stub = StubModel([stub_response(stop_reason="refusal", stop_details=None)])
+    result = call_model(stub, [], [], settings)
+    assert result.refused is True
+    assert result.text is None          # and no IndexError on content[0]
+
+
+def test_content_is_appended_whole_including_an_empty_thinking_block(stub):
+    stub = StubModel([stub_response(text="hi", thinking=True)])
+    result = call_model(stub, [], [], settings)
+    # Two blocks, in order, with the empty-text thinking block kept. A
+    # `[b for b in content if b.text]` filter passes every other test here.
+    assert [b.type for b in result.content] == ["thinking", "text"]
+
+
+def test_the_request_shape_is_what_opus_5_accepts(stub):
+    call_model(stub, [], [], settings)
+    sent = stub.calls[-1]
+    assert sent["model"] == "claude-opus-5"
+    assert sent["thinking"] == {"type": "adaptive"}
+    assert sent["output_config"]["effort"] == settings.agent_effort
+    # Each of these four is a 400 at runtime and invisible to a stub, which is
+    # why they are asserted absent rather than trusted absent.
+    for removed in ("budget_tokens", "temperature", "top_p", "top_k"):
+        assert removed not in sent
+    assert sent["max_tokens"] >= settings.agent_max_tokens_per_call
+
+
+def test_cache_breakpoints_respect_all_three_documented_limits():
+    messages = _transcript_of(45)      # past the 20-block lookback, twice over
+    sent = with_cache_breakpoints(messages, settings)
+    marked = [i for i, b in enumerate(_blocks(sent)) if "cache_control" in b]
+    assert len(marked) <= 4                               # the per-request max
+    assert all(b - a <= 20 for a, b in zip(marked, marked[1:]))   # the lookback
+    # Below 512 tokens on Opus 5 a breakpoint silently does nothing, so a
+    # wrapper that marks a tiny prefix "has breakpoints" and no cache.
+    assert _tokens_before(sent, marked[0]) >= 512
+
+
+def test_all_four_counters_land_and_cost_is_derived(stub):
+    stub = StubModel([stub_response(
+        input_tokens=1000, cache_creation_input_tokens=2000,
+        cache_read_input_tokens=3000, output_tokens=400)])
+    r = call_model(stub, [], [], settings)
+    # The API says cache_creation_INPUT_tokens; the row says
+    # cache_creation_tokens. The names differ by one word and the wrong
+    # mapping reads as zero cache activity forever, with no error.
+    assert (r.input_tokens, r.cache_creation_tokens,
+            r.cache_read_tokens, r.output_tokens) == (1000, 2000, 3000, 400)
+    expected = round(
+        (1000 * 5.00 + 2000 * 5.00 * 1.25 + 3000 * 5.00 * 0.10
+         + 400 * 25.00) / 1_000_000 * 1_000_000)
+    assert r.cost_microdollars == expected
+```
+
+- [ ] **Step 2: Run them and confirm each fails for its own reason**
+
+```bash
+pytest tests/unit/agent/graph/test_model.py -v
+```
+
+Five failures, all `ImportError` at this point. Re-run after the implementation and then
+**mutate each one**, because four of these five test a silent failure:
+
+| Mutation | Must fail |
+|---|---|
+| detect refusal via `if response.stop_details:` | the refusal test |
+| `content = [b for b in response.content if getattr(b, "text", None)]` | the whole-content test |
+| drop the breakpoint placement entirely | the cache test |
+| map `usage.cache_creation_input_tokens` onto `cache_read_tokens` | the counter test |
+| add `temperature=0` to the request | the request-shape test |
+
+A mutation that leaves the suite green means the test asserts something other than what it
+claims, and the fix is the test.
+
+- [ ] **Step 3: Implement**
+
+One call per invocation, no retry loop here — retry is the graph's decision, not the
+wrapper's. `cost_microdollars` takes `Settings` rather than reading module constants, so a
+test can price a run without a process-wide patch. Build the request with
+`client.beta.messages.create(betas=["compact-2026-01-12"], context_management={"edits":
+[{"type": "compact_20260112"}]}, ...)`.
+
+- [ ] **Step 4: Run, mutate, commit**
+
+```bash
+pytest tests/unit/agent/graph -q
+git commit -m "Add the model wrapper: refusal, whole content, cache, cost"
+```
+
+---
+
 ### What this phase deliberately does NOT build
 
 - **DBOS, recovery, the sweeper** (§7) — Phase 4. `run_task` is a plain function here; Phase 4 wraps it.
