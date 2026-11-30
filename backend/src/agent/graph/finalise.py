@@ -1,0 +1,72 @@
+"""The `finalise` node: the graph's single exit."""
+from __future__ import annotations
+
+from sqlmodel import Session, select
+
+from src.agent.graph.state import AgentState
+from src.agent.models import (
+    EDIT_PENDING,
+    TASK_AWAITING_REVIEW,
+    TASK_COMPLETED,
+    TASK_FAILED,
+    AgentFileEdit,
+    AgentTask,
+)
+from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.core.security import utc_now
+
+
+def _has_pending_edits(session: Session, task_id: int) -> bool:
+    """Whether this run staged anything a human could still accept.
+
+    Pending only. An applied row is already in the project and a rejected one
+    was discarded, so counting either would send a run whose overlay is entirely
+    settled back into review with nothing in it.
+    """
+    return session.exec(
+        select(AgentFileEdit.id).where(
+            AgentFileEdit.task_id == task_id,
+            AgentFileEdit.status == EDIT_PENDING,
+        )
+    ).first() is not None
+
+
+def finalise(state: AgentState, ctx: ToolContext) -> AgentState:
+    """The only way out of the graph. Sets status, halt_reason, finished_at.
+
+    A brake is not a failure. A run that hit a ceiling with pending edits
+    lands in `awaiting_review` with its `halt_reason` recorded, because the
+    overlay holds real work a human can still accept -- throwing it away
+    because the agent ran out of iterations punishes the user for our limit.
+    `failed` is for a run with nothing to show.
+
+    So the overlay decides the status and `halt_reason` only explains it. That
+    is also why an empty overlay with a `halt_reason` is `failed` rather than
+    review: `awaiting_review` holds the project's one active slot until the
+    sweeper's TTL expires it, and holding it for nothing is the worse error.
+    """
+    with ctx.session() as session:
+        task = session.get(AgentTask, state["task_id"])
+        if task is None:
+            raise ToolError("This agent task no longer exists.")
+
+        halt_reason = state.get("halt_reason")
+        if _has_pending_edits(session, task.id):
+            task.status = TASK_AWAITING_REVIEW
+        else:
+            task.status = TASK_FAILED if halt_reason else TASK_COMPLETED
+        task.halt_reason = halt_reason
+        # Every exit sets one: a terminal task without `finished_at` is
+        # indistinguishable from a crashed one, and the sweeper would have to
+        # guess.
+        task.finished_at = utc_now()
+        session.add(task)
+
+        # §10 -- every node execution produces a row, because a run has to be
+        # reconstructable from `agent_steps` alone, and why it ended is the
+        # part a user asks about.
+        record_step(session, task, node="finalise", iteration=state["iteration"],
+                    message=halt_reason)
+        session.commit()
+
+    return state
