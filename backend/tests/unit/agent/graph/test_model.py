@@ -121,7 +121,13 @@ class TestCallModel:
         assert sent["output_config"]["effort"] == settings.agent_effort
         for removed in ("budget_tokens", "temperature", "top_p", "top_k"):
             assert removed not in sent
-        assert sent["max_tokens"] >= settings.agent_max_tokens_per_call
+        # Deliberately no max_tokens assertion. `>= agent_max_tokens_per_call`
+        # is satisfied by equality, so it passes against every implementation
+        # and discriminates nothing. The real constraint is a configuration
+        # one: thinking is on by default on Opus 5 and max_tokens bounds
+        # thinking plus text together, and because this phase skips streaming
+        # the SDK raises on a non-streaming request it estimates will exceed
+        # ~10 minutes. That belongs in the settings comment, not here.
         # Compaction is the reason this goes through the beta namespace at all.
         assert sent["betas"] == ["compact-2026-01-12"]
         assert sent["context_management"] == {

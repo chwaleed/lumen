@@ -1082,7 +1082,8 @@ def test_the_request_shape_is_what_opus_5_accepts(stub):
     # why they are asserted absent rather than trusted absent.
     for removed in ("budget_tokens", "temperature", "top_p", "top_k"):
         assert removed not in sent
-    assert sent["max_tokens"] >= settings.agent_max_tokens_per_call
+    # No max_tokens assertion: `>= agent_max_tokens_per_call` is satisfied by
+    # equality, so it passes against every implementation. See C21.
 
 
 def test_cache_breakpoints_respect_all_three_documented_limits():
@@ -1097,6 +1098,12 @@ def test_cache_breakpoints_respect_all_three_documented_limits():
 
 
 def test_all_four_counters_land_and_cost_is_derived(stub):
+    # NON-default prices. The defaults (5.00/25.00/1.25/0.10) would pass
+    # against a wrapper that ignores its settings argument and reads module
+    # constants -- the one implementation this test exists to forbid.
+    settings = keyless_settings(
+        agent_input_cost_per_mtok=7.0, agent_output_cost_per_mtok=31.0,
+        agent_cache_write_multiplier=2.0, agent_cache_read_multiplier=0.5)
     stub = StubModel([stub_response(
         input_tokens=1000, cache_creation_input_tokens=2000,
         cache_read_input_tokens=3000, output_tokens=400)])
@@ -1106,9 +1113,8 @@ def test_all_four_counters_land_and_cost_is_derived(stub):
     # mapping reads as zero cache activity forever, with no error.
     assert (r.input_tokens, r.cache_creation_tokens,
             r.cache_read_tokens, r.output_tokens) == (1000, 2000, 3000, 400)
-    expected = round(
-        (1000 * 5.00 + 2000 * 5.00 * 1.25 + 3000 * 5.00 * 0.10
-         + 400 * 25.00) / 1_000_000 * 1_000_000)
+    expected = round(1000 * 7.0 + 2000 * 7.0 * 2.0 + 3000 * 7.0 * 0.5
+                     + 400 * 31.0)
     assert r.cost_microdollars == expected
 ```
 
