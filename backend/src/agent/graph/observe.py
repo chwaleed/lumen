@@ -1,0 +1,141 @@
+"""The `observe` node: counters onto the row, then the brakes that read them.
+
+One node owns both halves on purpose. A ceiling is a comparison between a
+counter and a limit, and if the counter is written in one place and compared in
+another the two drift -- the comparison then reads a figure nobody updated,
+which is a brake that never fires and nothing that fails.
+"""
+from __future__ import annotations
+
+from sqlmodel import Session, select
+
+from src.agent.graph.state import AgentState
+from src.agent.models import TASK_CANCELLED, AgentStep, AgentTask
+from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.core.security import ensure_utc, utc_now
+
+# Each brake gets its OWN reason, and each reason LEADS with the name of the
+# ceiling that fired. "The agent stopped" is not something a user can act on;
+# "it ran out of compiles" is, and so is "it ran out of time". The prefix is
+# what Phase 5 can branch on without parsing prose, and the sentence after it
+# is what a human reads.
+HALT_CANCELLED = "cancelled: this run was cancelled."
+HALT_DEADLINE = "deadline: ran out of time before finishing."
+HALT_MAX_ITERATIONS = "max_iterations: stopped after {used} iterations without finishing."
+HALT_MAX_COMPILES = "max_compiles: stopped after {used} compiles without finishing."
+HALT_MAX_TOKENS = "max_tokens: stopped after {used} tokens without finishing."
+
+
+def _accumulate(session: Session, task: AgentTask) -> None:
+    """Re-total the transcript onto the task row.
+
+    SUMMED from `agent_steps` rather than added per call, because Phase 4
+    replays an interrupted node from the top: `+=` would charge the same step's
+    tokens once per crash, and an over-reported total trips a ceiling that was
+    never actually reached. Recomputing is idempotent, and `agent_steps` is
+    append-only, so it is also the same answer every time.
+
+    The rows are summed in Python, not SQL: `result_bytes` lives inside the
+    `tool_output` JSON column and summing that portably across SQLite and
+    Postgres is more code than the loop. A run is bounded by `max_iterations`
+    at a handful of steps each, so the scan is small.
+    """
+    rows = session.exec(
+        select(
+            AgentStep.input_tokens,
+            AgentStep.cache_creation_tokens,
+            AgentStep.cache_read_tokens,
+            AgentStep.output_tokens,
+            AgentStep.cost_microdollars,
+            AgentStep.tool_output,
+        ).where(AgentStep.task_id == task.id)
+    ).all()
+
+    task.input_tokens = sum(row[0] or 0 for row in rows)
+    task.cache_creation_tokens = sum(row[1] or 0 for row in rows)
+    task.cache_read_tokens = sum(row[2] or 0 for row in rows)
+    task.output_tokens = sum(row[3] or 0 for row in rows)
+    task.cost_microdollars = sum(row[4] or 0 for row in rows)
+    # §1.1's instrument: what retrieval put into context, so the cost/benefit
+    # rule has a number. Only retrieving tools record `result_bytes`, so
+    # everything else contributes nothing without having to be filtered out.
+    task.retrieval_tokens = sum(
+        (row[5] or {}).get("result_bytes", 0) for row in rows
+    )
+
+
+def _tokens_used(task: AgentTask) -> int:
+    """All four counters. Cache reads are a tenth of the price, not free.
+
+    `max_tokens` is a budget on what the model processed, which is the sum of
+    the three input fields plus output -- `input_tokens` from the API is the
+    uncached remainder only. Weighting them differently is
+    `cost_microdollars`'s job, and conflating the two would let a
+    heavily-cached run grow its context without limit.
+    """
+    return (task.input_tokens + task.cache_creation_tokens
+            + task.cache_read_tokens + task.output_tokens)
+
+
+def _halt_reason(task: AgentTask) -> str | None:
+    """The first brake that has tripped, or None to keep going.
+
+    Cancellation is checked first because the user asked for the stop: a run
+    that is both cancelled and out of iterations must report theirs, not ours.
+    The status is re-read from the row, for the same reason the counters are --
+    the state dict was built before the cancellation was written, so it cannot
+    know about it.
+    """
+    if task.status == TASK_CANCELLED:
+        return HALT_CANCELLED
+    # Time first among the ceilings: it is the only one the run cannot stop
+    # spending by doing less.
+    if task.deadline_at is not None and utc_now() >= ensure_utc(task.deadline_at):
+        return HALT_DEADLINE
+    if task.iterations_used >= task.max_iterations:
+        return HALT_MAX_ITERATIONS.format(used=task.iterations_used)
+    if task.compiles_used >= task.max_compiles:
+        return HALT_MAX_COMPILES.format(used=task.compiles_used)
+    if _tokens_used(task) >= task.max_tokens:
+        return HALT_MAX_TOKENS.format(used=_tokens_used(task))
+    return None
+
+
+def observe(state: AgentState, ctx: ToolContext) -> dict:
+    """Close one iteration: write the counters, then decide whether to stop.
+
+    Returns only the keys it changes, not the whole state: `messages` carries
+    an appending reducer, so a node handing the transcript back would duplicate
+    every turn in it.
+
+    `iterations_used` increments HERE rather than in `plan`, so a `plan` that
+    was interrupted cannot charge an iteration it never completed -- the
+    iteration is only spent once the loop has come all the way round.
+    """
+    with ctx.session() as session:
+        task = session.get(AgentTask, state["task_id"])
+        if task is None:
+            raise ToolError("This agent task no longer exists.")
+
+        _accumulate(session, task)
+        task.iterations_used += 1
+        halt_reason = _halt_reason(task)
+        if halt_reason is not None:
+            # Written to the row by `finalise`, which owns the terminal status;
+            # this node only decides that the run is over and why.
+            task.halt_reason = halt_reason
+        session.add(task)
+
+        # §10 -- every node execution produces a row, because a run has to be
+        # reconstructable from `agent_steps` alone.
+        record_step(session, task, node="observe", iteration=state["iteration"],
+                    message=halt_reason)
+        session.commit()
+
+    # TODO(task-6): the no-progress detector lands in
+    # `src/agent/graph/progress.py` and is called from HERE, once, on the
+    # transcript this node just totalled -- it reads the hashes the brakes
+    # above do not. It sets `stalls` and may add its own `halt_reason`; the
+    # hard ceilings above are deliberately independent of it.
+
+    return {"iteration": state["iteration"] + 1, "halt_reason": halt_reason}
