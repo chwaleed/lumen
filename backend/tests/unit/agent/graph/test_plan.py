@@ -149,24 +149,20 @@ class TestRequest:
         # the next request is rebuilt from `messages`.
         assert out["messages"][0]["role"] == "user"
 
-    def test_a_stall_injects_the_shared_nudge(self, graph_ctx) -> None:
-        """C16's half: the nudge text comes from `prompts.stall_nudge`.
+    def test_plan_does_not_add_a_second_stall_nudge(self, graph_ctx) -> None:
+        """`observe` appends the nudge; this node must not say it again.
 
-        Asserted on the literal "already tried" rather than on the whole
-        sentence, so rewording the prompt does not fail this -- but writing a
-        second nudge in the node does.
+        `stalls` stays non-zero until progress resets it, so a nudge injected
+        here on a non-zero counter would be repeated on every turn of a stalled
+        run -- and duplicated on the first one, where observe already said it.
         """
         ctx, _engine, task_id = graph_ctx
         stub = StubModel([stub_response(text="ok")])
 
-        plan(_state(task_id=task_id, stalls=1), ctx, stub)
+        out = plan(_state(task_id=task_id, stalls=1), ctx, stub)
 
-        sent = "".join(
-            block.get("text", "")
-            for turn in stub.calls[-1]["messages"] if turn["role"] == "user"
-            for block in turn["content"] if isinstance(block, dict)
-        )
-        assert "already tried" in sent
+        assert out["messages"] == [
+            {"role": "assistant", "content": out["messages"][-1]["content"]}]
 
 
 class TestCounters:

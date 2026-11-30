@@ -28,13 +28,10 @@ from __future__ import annotations
 
 import time
 
-from sqlmodel import select
-
 from src.agent.graph.model import ModelResult, build_client, call_model
-from src.agent.graph.prompts import stall_nudge
 from src.agent.graph.state import AgentState
-from src.agent.models import AgentStep, AgentTask
-from src.agent.tools.base import ToolContext, ToolError, canonical_json, record_step
+from src.agent.models import AgentTask
+from src.agent.tools.base import ToolContext, ToolError, record_step
 
 # Leads with the name of the brake that fired, like `observe`'s reasons:
 # Phase 5 branches on the prefix without parsing prose, and the sentence after
@@ -65,7 +62,7 @@ def plan(state: AgentState, ctx: ToolContext, client=None,
     if client is None:
         client = build_client(ctx.settings)
 
-    flushed = _flush(state, ctx)
+    flushed = _flush(state)
     started = time.monotonic()
     result = call_model(client, [*state["messages"], *flushed], tools or [],
                         ctx.settings)
@@ -91,48 +88,21 @@ def plan(state: AgentState, ctx: ToolContext, client=None,
     return out
 
 
-def _flush(state: AgentState, ctx: ToolContext) -> list[dict]:
-    """The buffered results and any nudge, as AT MOST ONE user turn.
+def _flush(state: AgentState) -> list[dict]:
+    """The buffered results as ONE user turn, or no turn at all.
 
-    One turn and not two: the tool results have to travel together, and a
-    second user message would be a second turn to no purpose -- the API
-    combines consecutive same-role turns anyway.
+    One turn and not one per result: a `tool_use` id whose `tool_result`
+    arrives in its own message is a 400, and splitting parallel results also
+    teaches the model to stop making parallel calls.
+
+    The stall nudge is deliberately NOT injected here. `observe` appends it to
+    `messages` itself when the counter trips, so adding it on a non-zero
+    `stalls` would both duplicate the text and repeat it on every later turn --
+    the counter stays up until progress resets it, while the nudge is meant to
+    be said once.
     """
-    content = list(state.get("tool_results") or ())
-    if state.get("stalls"):
-        # The node decides WHEN to nudge; `prompts.stall_nudge` decides what it
-        # says, so there is exactly one wording of it. `observe` owns the
-        # counting and the reset -- a non-zero `stalls` means "still stuck".
-        content.append({"type": "text", "text": stall_nudge(_tried(state, ctx))})
-    return [{"role": "user", "content": content}] if content else []
-
-
-def _tried(state: AgentState, ctx: ToolContext) -> list[str]:
-    """What the run has already tried, newest last, for the nudge.
-
-    Read off `agent_steps` rather than the transcript: the rows carry the
-    arguments as JSON already, while the transcript holds SDK block objects
-    whose shape this node would otherwise have to know. Repeats are collapsed
-    -- naming the same call four times is noise in a message whose whole point
-    is "stop doing this one thing".
-    """
-    with ctx.session() as session:
-        rows = session.exec(
-            select(AgentStep.tool_name, AgentStep.tool_input)
-            .where(
-                AgentStep.task_id == state["task_id"],
-                AgentStep.tool_name.is_not(None),
-            )
-            .order_by(AgentStep.seq.desc())
-            .limit(ctx.settings.agent_repeat_limit)
-        ).all()
-
-    tried: list[str] = []
-    for name, arguments in reversed(rows):
-        attempt = f"{name}({canonical_json(arguments or {})})"
-        if attempt not in tried:
-            tried.append(attempt)
-    return tried
+    buffered = list(state.get("tool_results") or ())
+    return [{"role": "user", "content": buffered}] if buffered else []
 
 
 def _record(state: AgentState, ctx: ToolContext, result: ModelResult,
