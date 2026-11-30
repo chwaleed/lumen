@@ -133,6 +133,26 @@ def stub_response(
     )
 
 
+def never_stops(count: int = 60) -> list[StubResponse]:
+    """`count` responses that each ask for one more tool call and never finish.
+
+    For the brakes: a model that always wants another tool is the only way to
+    reach a ceiling, since every other script ends by returning text.
+
+    It CYCLES three distinct tools rather than repeating one, because a repeat
+    would be stopped by the no-progress detector instead of by the ceiling
+    under test -- `repeated_calls` fires on four identical consecutive calls
+    and `alternating` on two tools cycling for six, so a period of three trips
+    neither. The count is generous on purpose: `StubModel` raises when its
+    script runs out, and that exception would be caught by `run_task` and
+    reported as a halt, turning "the graph looped further than expected" into
+    a passing test.
+    """
+    cycle = [("read_file", {"path": "main.tex"}), ("outline", {}), ("list_files", {})]
+    return [stub_response(tool_calls=[cycle[index % len(cycle)]])
+            for index in range(count)]
+
+
 class StubModel:
     """Scripted responses, and a record of every request it was handed.
 
