@@ -162,6 +162,46 @@ class Settings(BaseSettings):
         default=1, alias="AGENT_MAX_CONCURRENT_COMPILES_PER_USER"
     )
 
+    # The model. Required for the worker, optional for everything else -- 591
+    # tests import this package with no key, and C19 pins that.
+    anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")
+    agent_model: str = Field(default="claude-opus-5", alias="AGENT_MODEL")
+    # Depth, not a token budget: `budget_tokens` is removed on Opus 5 and
+    # returns 400. low | medium | high | xhigh | max.
+    agent_effort: str = Field(default="high", alias="AGENT_EFFORT")
+    # Per-call output ceiling. Opus 5 counts thinking AND text against this, and
+    # thinking is on by default, so a value sized to the answer truncates the
+    # answer. C21 asserts the headroom.
+    agent_max_tokens_per_call: int = Field(default=16_000, alias="AGENT_MAX_TOKENS_PER_CALL")
+
+    # Cost. Four numbers because the four counters are priced differently: a
+    # cache read is ~0.1x input and a cache write ~1.25x.
+    agent_input_cost_per_mtok: float = Field(default=5.00, alias="AGENT_INPUT_COST_PER_MTOK")
+    agent_output_cost_per_mtok: float = Field(default=25.00, alias="AGENT_OUTPUT_COST_PER_MTOK")
+    agent_cache_write_multiplier: float = Field(default=1.25, alias="AGENT_CACHE_WRITE_MULTIPLIER")
+    agent_cache_read_multiplier: float = Field(default=0.10, alias="AGENT_CACHE_READ_MULTIPLIER")
+
+    # The four hard ceilings. Snapshotted onto the task row at submit, so these
+    # are only the defaults a new run inherits -- a running task reads its own.
+    agent_max_iterations: int = Field(default=25, alias="AGENT_MAX_ITERATIONS")
+    agent_max_compiles: int = Field(default=20, alias="AGENT_MAX_COMPILES")
+    agent_max_tokens: int = Field(default=2_000_000, alias="AGENT_MAX_TOKENS")
+    agent_max_wall_seconds: int = Field(default=1800, alias="AGENT_MAX_WALL_SECONDS")
+
+    # No-progress detection.
+    agent_repeat_limit: int = Field(default=4, alias="AGENT_REPEAT_LIMIT")
+    agent_repeat_error_limit: int = Field(default=4, alias="AGENT_REPEAT_ERROR_LIMIT")
+    agent_alternation_limit: int = Field(default=6, alias="AGENT_ALTERNATION_LIMIT")
+    agent_no_progress_limit: int = Field(default=3, alias="AGENT_NO_PROGRESS_LIMIT")
+    # Re-plan on the first stall, halt on the second. See C16.
+    agent_stall_limit: int = Field(default=2, alias="AGENT_STALL_LIMIT")
+
+    # The untrusted-channel ceiling (C17), and the outline/locate limits §12
+    # names that Phase 2 never added.
+    agent_step_payload_max_bytes: int = Field(default=8192, alias="AGENT_STEP_PAYLOAD_MAX_BYTES")
+    agent_outline_max_headings: int = Field(default=2000, alias="AGENT_OUTLINE_MAX_HEADINGS")
+    agent_locate_context_lines: int = Field(default=40, alias="AGENT_LOCATE_CONTEXT_LINES")
+
 
 @lru_cache
 def get_settings() -> Settings:
