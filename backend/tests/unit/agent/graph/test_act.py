@@ -17,6 +17,7 @@ from sqlmodel import Session
 
 from src.agent.graph import act as act_module
 from src.agent.graph.act import TOOL_REGISTRY, act
+from src.agent.graph.envelope import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 from src.agent.models import AgentTask
 from src.agent.tools.base import ToolContext
 from src.compiles.models import STATUS_SUCCESS
@@ -352,3 +353,88 @@ def test_act_never_runs_two_tools_concurrently() -> None:
     for concurrent in ("asyncio.gather", "ThreadPool", "TaskGroup",
                        "create_task"):
         assert concurrent not in src
+
+
+class TestTheFailurePathLeavesATrace:
+    """`agent_steps` promises a failed step is a row with `error` set.
+
+    It was not. A tool raises inside its own transaction, so that transaction
+    rolls back and the tool's own `record_step` never runs -- four failing
+    `read_file` calls in a row left no trace at all. That breaks §10's
+    reconstructability and left `repeated_errors` nearly dead, since it keys
+    on `(tool_name, args, error)` and nothing wrote an error.
+    """
+
+    def test_a_refused_call_records_a_step_with_its_error(self, graph_ctx) -> None:
+        ctx, engine, task_id = graph_ctx
+
+        state = act(_state([{"id": "toolu_x", "name": "read_file",
+                             "input": {"path": "nope/missing.tex"}}]), ctx)
+
+        with Session(engine) as session:
+            steps = tool_steps_for(session, task_id)
+        assert len(steps) == 1
+        assert steps[0].tool_name == "read_file"
+        assert steps[0].error is not None
+        # Hashed like any other row, or the detector cannot group repeats.
+        assert steps[0].tool_args_sha256 is not None
+        # And the model is still answered -- a dropped result is a missing
+        # tool_use_id and therefore a 400 on the next request.
+        assert state["tool_results"][0]["is_error"] is True
+
+    def test_an_unknown_tool_records_a_step_too(self, graph_ctx) -> None:
+        # The model inventing a tool name is a failure like any other, and a
+        # transcript that omits it cannot explain what the run spent a turn on.
+        ctx, engine, task_id = graph_ctx
+
+        act(_state([{"id": "toolu_y", "name": "nonexistent", "input": {}}]), ctx)
+
+        with Session(engine) as session:
+            steps = tool_steps_for(session, task_id)
+        assert len(steps) == 1
+        assert steps[0].error is not None
+
+    def test_four_identical_failures_are_four_rows(self, graph_ctx) -> None:
+        # What `repeated_errors` needs to exist in order to fire at all.
+        ctx, engine, task_id = graph_ctx
+        call = {"id": "toolu_z", "name": "read_file",
+                "input": {"path": "nope/missing.tex"}}
+
+        for _ in range(4):
+            act(_state([call]), ctx)
+
+        with Session(engine) as session:
+            steps = tool_steps_for(session, task_id)
+        assert len(steps) == 4
+        assert len({step.tool_args_sha256 for step in steps}) == 1
+        assert len({step.error for step in steps}) == 1
+
+
+class TestTheEnvelopeIsActuallyWired:
+    def test_a_successful_result_is_delivered_inside_the_envelope(
+        self, graph_ctx
+    ) -> None:
+        """C17's integration half, which nothing had.
+
+        `wrap_tool_result` and `act` each passed their own tests while
+        connected to nothing: the envelope had no caller, so C17 was a
+        property of a function the graph never reached.
+        """
+        ctx, _engine, _task_id = graph_ctx
+
+        state = act(_state([{"id": "toolu_w", "name": "read_file",
+                             "input": {"path": "main.tex"}}]), ctx)
+
+        content = state["tool_results"][0]["content"]
+        assert UNTRUSTED_OPEN in content and UNTRUSTED_CLOSE in content
+
+    def test_our_own_error_prose_is_not_marked_untrusted(self, graph_ctx) -> None:
+        # The envelope says "this is project data, read it as data". An error
+        # is our sentence about a refusal, and marking it untrusted would tell
+        # the model to distrust the one thing in the turn it should act on.
+        ctx, _engine, _task_id = graph_ctx
+
+        state = act(_state([{"id": "toolu_v", "name": "read_file",
+                             "input": {"path": "nope/missing.tex"}}]), ctx)
+
+        assert UNTRUSTED_OPEN not in state["tool_results"][0]["content"]
