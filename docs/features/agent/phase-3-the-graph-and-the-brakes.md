@@ -444,6 +444,9 @@ hashing are what the other eight tasks are written against.
 - Modify: `backend/requirements.txt`
 - Modify: `backend/src/core/config.py:151-163` (the Agent block)
 - Modify: `backend/src/agent/tools/base.py` (add hashing; extend `record_step`)
+- Modify: **all eight `record_step` call sites** — `files.py:222`, `compiling.py:87`,
+  `compiling.py:209`, `locate.py:153`, `search.py:174`, `outline.py:174`,
+  `writes.py:118`, `writes.py:160`
 - Create: `backend/tests/unit/agent/graph/__init__.py` (empty)
 - Create: `backend/tests/unit/agent/graph/conftest.py`
 - Create: `backend/tests/unit/agent/test_step_hashing.py`
@@ -483,9 +486,16 @@ def record_step(
 ```python
 # tests/unit/agent/graph/conftest.py
 class StubModel:
-    """Scripted responses, and a record of every request it was handed."""
-    def __init__(self, responses: list[StubResponse]) -> None: ...
-    calls: list[dict]          # the kwargs of each create(), for C6 and C21
+    """Scripted responses, and a record of every request it was handed.
+
+    Shaped like the client the wrapper calls, which is
+    `client.beta.messages.create(...)` -- the compaction beta requires the beta
+    namespace. A stub exposing only `create` raises AttributeError on
+    `.beta`, so the attribute chain is part of the contract, not an accident.
+    """
+    def __init__(self, responses: list[StubResponse]) -> None:
+        self.calls: list[dict] = []        # the kwargs of each create(), for C6/C21
+        self.beta = SimpleNamespace(messages=self)
     def create(self, **kwargs) -> StubResponse: ...
 
 def stub_response(
@@ -500,6 +510,16 @@ def stub_response(
     cache_read_input_tokens: int = 0,
     output_tokens: int = 0,
 ) -> StubResponse: ...
+
+# The database harness. Nine tasks use these names; one task defines them.
+@pytest.fixture()
+def graph_ctx(tmp_path) -> tuple[ToolContext, Engine, int]: ...
+def task_with(session, **overrides) -> AgentTask: ...      # ceilings per test
+def steps_for(session, task_id: int) -> list[AgentStep]: ...
+def tool_steps_for(session, task_id: int) -> list[AgentStep]: ...  # tool_name not None
+def count_compile_jobs(session, task_id: int) -> int: ...
+def run_graph(stub, ctx: ToolContext) -> AgentTask: ...
+def keyless_settings(**overrides) -> Settings: ...         # C19; see below
 ```
 
 - [ ] **Step 1: Pin the two dependencies**
@@ -607,12 +627,14 @@ def test_none_hashes_to_none():
 
 def test_result_hash_uses_the_same_serialisation_as_result_bytes():
     # Both go through _jsonable, so a Diagnostic's omitted `raw` is omitted
-    # from the digest too -- a result the model never saw must not change it.
-    from src.agent.tools.compiling import Diagnostic
-    d = Diagnostic(file="a.tex", line=1, message="m", raw="VERBATIM LOG")
-    first = result_hash(d)
-    d2 = Diagnostic(file="a.tex", line=1, message="m", raw="DIFFERENT LOG")
-    assert result_hash(d2) == first
+    # from the digest too -- the verbatim log the model never sees must not be
+    # able to move it. `severity` is the first required field (log_parser.py:56)
+    # and `raw` is field(default="", compare=False), so the two instances are
+    # already equal; this pins that as_dict, not __eq__, is what was hashed.
+    from src.compiles.log_parser import Diagnostic
+    kw = dict(severity="error", message="m", file="a.tex", line=1)
+    assert result_hash(Diagnostic(**kw, raw="VERBATIM LOG")) == \
+           result_hash(Diagnostic(**kw, raw="DIFFERENT LOG"))
 ```
 
 - [ ] **Step 4: Run them and confirm they fail**
@@ -621,9 +643,10 @@ def test_result_hash_uses_the_same_serialisation_as_result_bytes():
 cd backend && pytest tests/unit/agent/test_step_hashing.py -v
 ```
 
-Expected: `ImportError: cannot import name 'args_hash'`. Check the `Diagnostic` signature
-against `src/agent/tools/compiling.py` before writing the last test — if its fields differ
-from the above, use the real ones.
+Expected: `ImportError: cannot import name 'args_hash'`. `Diagnostic` is defined in
+`src/compiles/log_parser.py:56` — `compiling.py:11` only re-exports it — and its first
+required field is `severity`, so constructing it without one is a `TypeError` rather than
+the failure this test is for.
 
 - [ ] **Step 5: Implement the hashing in `base.py`**
 
@@ -670,22 +693,74 @@ def result_hash(result: object) -> str | None:
 Add `import hashlib` at the top. Then extend `record_step` with the keyword-only
 parameters from the Interfaces block, passing each straight to `AgentStep(...)`.
 
-- [ ] **Step 6: Run the hashing tests, then the whole Phase 2 suite**
+- [ ] **Step 6: Pass the hashes at all eight call sites — the step the detector depends on**
+
+Extending the signature is not the job; **filling the columns is**. After the signature
+change `record_step` *accepts* the hashes and nothing *passes* them, so Task 6's detectors
+would read `NULL` for every tool call and either never trip or trip on everything. Task 6's
+own unit tests would still pass, because they build rows by hand with the hashes
+populated — a fixture prettier than production, and the mutation gate in Task 6 cannot see
+it, since those fixtures are the only source of hashes in the suite.
+
+So each of the eight sites gains both hashes, computed over what that site already has:
+
+```python
+    record_step(
+        session, task, node="tool", iteration=iteration, tool_name="outline",
+        tool_input=args, tool_output=out,
+        tool_args_sha256=args_hash(args),
+        result_sha256=result_hash(result),
+    )
+```
+
+Then the integration test that the hand-built fixtures cannot replace:
+
+```python
+@pytest.mark.parametrize("call", [
+    lambda c: list_files(c), lambda c: read_file(c, "main.tex"),
+    lambda c: outline(c), lambda c: search(c, "the"),
+    # ... one per tool, all nine
+])
+def test_every_tool_fills_both_hash_columns(call, graph_ctx):
+    """The columns exist and were NULL for all of Phase 2.
+
+    Parametrised over all nine rather than spot-checked, because the failure
+    is per-tool: one site left unchanged is one tool the repeat detector is
+    blind to, and nothing else in the suite would say so.
+    """
+    ctx, engine, task_id = graph_ctx
+    call(ctx)
+    step = tool_steps_for(session, task_id)[-1]
+    assert step.tool_args_sha256 is not None
+    assert step.result_sha256 is not None
+```
+
+- [ ] **Step 7: Run the hashing tests, then the whole Phase 2 suite**
 
 ```bash
 pytest tests/unit/agent/test_step_hashing.py -v
 pytest tests/unit/agent -q
 ```
 
-Both pass. The second matters more: `record_step` gained parameters, and all five Phase 2
-recorders call it positionally-by-keyword. Every new parameter is defaulted, so they must
-be untouched — if any Phase 2 test fails here, the signature was changed rather than
-extended.
+Both pass. The second matters more: `record_step` gained parameters, and all **eight** call
+sites across six modules pass every argument by keyword. Every new parameter is keyword-only
+and defaulted, so no existing site can break — if a Phase 2 test fails here, the signature
+was changed rather than extended.
 
-- [ ] **Step 7: Build the stub model**
+- [ ] **Step 8: Build the stub model and the database harness**
 
-`tests/unit/agent/graph/conftest.py`. The one piece of shared harness, so it is worth
-saying what it must and must not do:
+`tests/unit/agent/graph/conftest.py`. Both halves, because **pytest conftest scoping is
+per-directory**: nothing in `tests/unit/agent/tools/conftest.py` — the `fixture` / `ctx` /
+`settle_next_job` / `jobs` chain — is visible under `tests/unit/agent/graph/`. The first
+draft specified only the stub and left `graph_ctx`, `task_with`, `steps_for`,
+`count_compile_jobs` and `run_graph` to be invented by the five tasks that use them, which
+is the drift this task exists to prevent.
+
+Build `graph_ctx` the way `tools/conftest.py:58-137` does: its own file-backed SQLite engine
+via `init_db`, popped from `_engines` on teardown, and its own `Settings` so a test can
+tighten one ceiling without a process-wide monkeypatch.
+
+The stub, and what it must and must not do:
 
 - It records **every** request in `self.calls` as the raw kwargs dict. C6 and C21 read that
   list; without it they would have nothing to assert against and would degrade into
@@ -703,23 +778,64 @@ saying what it must and must not do:
   them: the test would then assert the SDK's validation rather than our handling, and an
   SDK upgrade would fail tests that have nothing to do with the change.
 
-- [ ] **Step 8: Prove the no-key path (C19)**
+- [ ] **Step 9: Prove the no-key path with an assertion that can fail (C19)**
 
-```bash
-cd backend && env -u ANTHROPIC_API_KEY python -c "
-import src.agent, src.agent.tools, src.agent.tools.base
-from src.core.config import Settings
-assert Settings().anthropic_api_key is None
-print('imported with no key')"
-env -u ANTHROPIC_API_KEY pytest tests/unit -q
+`env -u ANTHROPIC_API_KEY` does **not** express this. `Settings` loads
+`env_file=(BACKEND_DIR/".env", REPO_ROOT/".env")` (`config.py:14`), `.env` already contains
+`ANTHROPIC_API_KEY`, and pydantic-settings reads the file whether or not the variable is in
+the environment — verified by `env -u JWT_SECRET_KEY python -c "Settings().jwt_secret_key"`,
+which is still populated. And `Settings(_env_file=None)` raises `ValidationError`, because
+`s3_bucket_name` and `s3_region` are required with no defaults and come only from `.env`.
+
+So the harness provides it, with the required fields supplied:
+
+```python
+def keyless_settings(**overrides) -> Settings:
+    """A Settings with no model key, built so the absence is real.
+
+    Not `env -u ANTHROPIC_API_KEY`: .env supplies the key regardless, so that
+    form is a green test asserting nothing. Not `_env_file=None` alone either
+    -- s3_bucket_name and s3_region are required and live only in .env, so
+    they have to be passed.
+    """
+    return Settings(_env_file=None, anthropic_api_key=None,
+                    s3_bucket_name="test", s3_region="test",
+                    jwt_secret_key="test", **overrides)
 ```
 
-- [ ] **Step 9: Commit**
+```python
+def test_the_package_imports_without_a_key():
+    import src.agent, src.agent.tools, src.agent.tools.base      # noqa: F401
+    assert keyless_settings().anthropic_api_key is None
+
+
+def test_the_worker_entrypoint_says_which_key_is_missing():
+    # The useful half: importing works, and the one place that needs a key
+    # fails with a message naming it rather than an AuthenticationError from
+    # three frames inside the SDK.
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
+        build_client(keyless_settings())
+```
+
+- [ ] **Step 10: Verify the two new imports exist where Task 9 expects**
+
+Both are load-bearing and neither is installed yet, so record them rather than assume:
+
+```bash
+python -c "from langgraph.managed import RemainingSteps; print('RemainingSteps ok')"
+python -c "import anthropic; print(anthropic.__version__)"
+```
+
+If `RemainingSteps` has moved, Task 9 cannot start as written — note the real path in the
+evidence doc and in Task 9.
+
+- [ ] **Step 11: Commit**
 
 ```bash
 git add requirements.txt src/core/config.py src/agent/tools/base.py \
-        tests/unit/agent/graph/ tests/unit/agent/test_step_hashing.py .env.example
-git commit -m "Add the shared Phase 3 harness: hashing, settings, stub model"
+        src/agent/tools/*.py tests/unit/agent/graph/ \
+        tests/unit/agent/test_step_hashing.py .env.example
+git commit -m "Add the shared Phase 3 harness: hashing, settings, stub, fixtures"
 ```
 
 ---
@@ -727,11 +843,17 @@ git commit -m "Add the shared Phase 3 harness: hashing, settings, stub model"
 ### Task 2: State, `finalise`, and the two reconciliations
 
 **Files:**
-- Create: `backend/src/agent/graph/__init__.py`, `state.py`
+- Create: `backend/src/agent/graph/__init__.py` (package marker only — Task 9 fills it),
+  `state.py`, `finalise.py`
 - Create: `backend/tests/unit/agent/graph/test_state.py`, `test_finalise.py`
-- Modify: `backend/src/core/config.py` (the read-ceiling ruling)
 - Modify: `backend/src/agent/tools/locate.py` (the missing step rows)
-- Modify: `docs/features/agent/design.md:1022` — §12's stale name (repo root, **not** `backend/docs/`)
+- Modify: `backend/src/agent/tools/search.py` (`scope_matched` — see Step 6)
+- Modify: `docs/features/agent/design.md:1022` — §12's stale name (repo root, **not**
+  `backend/docs/`), and §12 gains `AGENT_EFFORT` and `AGENT_MAX_TOKENS_PER_CALL`, which
+  Task 1 added without the spec listing them
+
+Not `config.py`: the read-ceiling ruling in Step 1 amends the **spec**, so there is no code
+change there.
 
 **Interfaces — Produces:**
 
@@ -741,11 +863,19 @@ class AgentState(TypedDict):
     task_id: int
     iteration: int
     messages: Annotated[list, add_messages_whole]   # appends content WHOLE
-    pending_calls: list[dict]      # the queue that makes `act` one-call-at-a-time
+    # The spec's name (design.md:552). Not `pending_calls` -- the plan's own
+    # rule is that inherited names are not redefined.
+    pending_tool_calls: list[dict]
+    # Results accumulate here and are flushed by `plan` as ONE user turn once
+    # pending_tool_calls is empty. Per-execution emission sends an assistant
+    # turn with N tool_use blocks answered by one tool_result, which the API
+    # rejects -- and no stub can see it. C1b.
+    tool_results: list[dict]
     halt_reason: str | None
     stalls: int
     remaining_steps: RemainingSteps
 
+# src/agent/graph/finalise.py  -- a node, so it lives with the other three
 def finalise(state: AgentState, ctx: ToolContext) -> AgentState: ...
 ```
 
@@ -770,20 +900,37 @@ why the spec moved rather than the code.
 - [ ] **Step 2: Give `locate` a step on every path (failing test first)**
 
 ```python
-def test_locate_records_a_step_when_there_is_no_compile(compiled_ctx):
-    # Previously: locate recorded only on its answering path, so a run that
-    # asked before any compile existed left no transcript row at all -- and a
-    # reconstructed run could not show that the agent had asked.
-    with pytest.raises(ToolError):
-        locate(ctx_without_compile, page=3)
-    steps = steps_for(task_id)
+def test_locate_records_a_step_when_there_is_no_compile(graph_ctx):
+    # locate recorded only on its answering path, so a run that asked before
+    # any compile existed left no transcript row at all -- a reconstructed run
+    # could not show that the agent had asked.
+    ctx, engine, task_id = graph_ctx          # no compile on this task
+    result = locate(ctx, page=3)              # RETURNS; it does not raise
+    assert result.reason is not None
+    steps = tool_steps_for(session, task_id)
     assert [s.tool_name for s in steps] == ["locate"]
-    assert steps[0].error is not None
+    # NOT error=. See below.
+    assert steps[0].error is None
 ```
 
-One such test per non-answering path: no compile, and an unreadable SyncTeX index. Run
-them, watch them fail on an empty `steps` list, then add the `record_step` call to each
-return path in `locate.py` — with `error=` set, now that `record_step` takes it.
+Two corrections to the first draft of this test, because it would have broken shipped
+behaviour on purpose:
+
+- **`locate` returns, it does not raise.** `_locate` returns
+  `Located([], True, "This task has not compiled yet…")` at `locate.py:97-99` and
+  `Located([], True, "…could not be read: …")` at line 120.
+  `tests/unit/agent/tools/test_locate.py:99-105` already asserts exactly that, with the
+  comment *"Catches collapsing 'you have not compiled' into 'page 1 has no source'"*. A
+  `pytest.raises(ToolError)` here fails against correct code and would have pushed an
+  implementer into breaking a passing B11 test to satisfy the plan.
+- **`error=` must stay None on these paths.** Task 6's `repeated_errors` keys on
+  `(tool_name, args, error)`, so recording a benign "you have not compiled yet" as an error
+  feeds four pre-compile `locate` calls straight into the error-repeat brake. The reason
+  goes in `tool_output["reason"]`; `error` is for a tool that actually failed.
+
+One such test per non-answering path — no compile, and an unreadable SyncTeX index. Run
+them, watch them fail on an empty `steps` list, then add a `record_step` call to each return
+path in `locate.py`.
 
 - [ ] **Step 3: The state TypedDict and its reducer**
 
@@ -803,8 +950,10 @@ def add_messages_whole(left: list, right: list) -> list:
     return [*left, *right]
 ```
 
-`pending_calls` gets its own note: it exists so `act` can execute one call and leave the
-rest in state, which is what makes C1 and C2 both true.
+`pending_tool_calls` gets its own note: it exists so `act` can execute one call and leave
+the rest in state, which is what makes C1 and C2 both true. `tool_results` gets the note
+above — it is the half that keeps the one-call-at-a-time design from producing a request
+the API rejects.
 
 - [ ] **Step 4: `finalise`, and C9**
 
@@ -826,7 +975,27 @@ Test both branches: ceiling-with-pending-edits → `awaiting_review` and `halt_r
 ceiling-with-empty-overlay → `failed` and `halt_reason` set. Both assert `finished_at` is
 not None, because a task left without one is what Phase 4's sweeper will have to guess at.
 
-- [ ] **Step 5: Run, then commit**
+- [ ] **Step 5: Deliver the `scope_matched` ruling, which was ruled and not assigned**
+
+The carry-in table rules that `search` keeps returning empty on a nonexistent `scope` and
+gains `scope_matched`. That ruling had no task, no step and no test — `grep -rn
+scope_matched` across the repo returns only the plan's own prose, and `SearchResult` is
+`(hits, capped)` at `search.py:52-55`. A ruling presented as settled and then silently
+dropped is worse than an open question, so it lands here:
+
+```python
+def test_a_scope_matching_no_files_is_distinguishable_from_no_hits(graph_ctx):
+    # Both return zero hits. Only one of them means the agent's path was
+    # wrong -- and an empty result it cannot tell apart is exactly what the
+    # repeat detector counts four times before anything halts.
+    ctx, _, _ = graph_ctx
+    assert search(ctx, "x", scope=("chapters/nope.tex", 1)).scope_matched == 0
+    assert search(ctx, "zzz-not-present", scope=("main.tex", 1)).scope_matched == 1
+```
+
+Check `search`'s real `scope` parameter shape at `search.py:188` before writing this.
+
+- [ ] **Step 6: Run, then commit**
 
 ```bash
 pytest tests/unit/agent -q
@@ -966,14 +1135,21 @@ git commit -m "Add the model wrapper: refusal, whole content, cache, cost"
 ### Task 4: `act` — one tool call, replay-safe compile
 
 **Files:**
-- Create: `backend/src/agent/graph/nodes.py` (the `act` half)
+- Create: `backend/src/agent/graph/act.py`
 - Create: `backend/tests/unit/agent/graph/test_act.py`
 
 **Interfaces:**
-- Consumes: every tool from `src.agent.tools`, `args_hash`/`result_hash`/`record_step`
-  from Task 1, `AgentState`/`pending_calls` from Task 2.
+- Consumes: every tool from `src.agent.tools`, the Task 1 harness, `AgentState` /
+  `pending_tool_calls` / `tool_results` from Task 2.
 - Produces: `def act(state: AgentState, ctx: ToolContext) -> AgentState`, and
   `TOOL_REGISTRY: dict[str, Callable]` mapping the **model-facing** name to the callable.
+
+> **`act` does not call `record_step`.** Every one of the nine tools already writes its own
+> `node="tool"` row from inside its own transaction — eight call sites across six modules,
+> and Task 1 is what makes them carry the hashes. A `record_step` here would write a
+> *second* row per tool call, which is both a duplicated transcript and the reason the first
+> draft of C1 asserted `len(steps) == 1` against an implementation that correctly produces
+> two. The hashes, `duration_ms` and `error` reach the row the **tool** writes.
 
 - [ ] **Step 1: The registry, and the one renamed tool**
 
@@ -989,9 +1165,7 @@ TOOL_REGISTRY = {
 }
 ```
 
-Every tool takes `ctx` first. `run_compile`, `read_log`, `locate`, `outline` and `search`
-also accept `settings=`; `act` must not pass it — `ctx.settings` is already the one a test
-tightened, and passing a second overrides it.
+Every tool takes `ctx` first.
 
 - [ ] **Step 2: Write the three failing tests**
 
@@ -1001,43 +1175,75 @@ def test_act_executes_exactly_one_call_and_queues_the_rest(graph_ctx):
     # node from the top, so a node that ran all three and crashed on the
     # third would re-run the first two on resume. One call per execution is
     # the only shape where "re-run the node" is safe.
-    state = {"pending_calls": [c1, c2, c3], ...}
-    out = act(state, graph_ctx)
-    assert len(out["pending_calls"]) == 2
-    assert len(steps_for(task_id)) == 1
+    ctx, _, task_id = graph_ctx
+    out = act({"pending_tool_calls": [c1, c2, c3], "tool_results": [], ...}, ctx)
+    assert len(out["pending_tool_calls"]) == 2
+    # One TOOL step, counted on tool_name -- not len(steps). The tool writes
+    # its own row, and plan/observe/finalise write rows of their own per §10.
+    assert len(tool_steps_for(session, task_id)) == 1
+    # The result is buffered, not sent: see the C1b test below.
+    assert len(out["tool_results"]) == 1
 
 
 def test_three_calls_take_three_executions_and_one_model_call(graph_ctx):
     stub = StubModel([stub_response(tool_calls=[a, b, c]), stub_response(text="done")])
-    run_graph(stub, graph_ctx)
-    steps = steps_for(task_id)
-    assert len({s.seq for s in steps if s.tool_name}) == 3
+    ctx, _, task_id = graph_ctx
+    run_graph(stub, ctx)
+    assert len({s.seq for s in tool_steps_for(session, task_id)}) == 3
     # The two carried calls must not have been re-requested from the model.
-    assert len([c for c in stub.calls]) == 2
+    assert len(stub.calls) == 2
+
+
+def test_every_tool_use_is_answered_in_one_user_turn(graph_ctx):
+    """C1b. The 400 that no stub can catch.
+
+    The API rejects a follow-up where any tool_use id lacks a matching
+    tool_result, and parallel results must arrive in ONE user message. So the
+    second request must answer all three ids together -- emitting one
+    tool_result per act() is a runtime 400 that a kwargs-accepting stub
+    reports as success.
+    """
+    stub = StubModel([stub_response(tool_calls=[a, b, c]), stub_response(text="done")])
+    ctx, _, _ = graph_ctx
+    run_graph(stub, ctx)
+    sent = stub.calls[-1]["messages"]
+    used = {b["id"] for m in sent if m["role"] == "assistant"
+            for b in m["content"] if b.get("type") == "tool_use"}
+    answered = {b["tool_use_id"] for m in sent if m["role"] == "user"
+                for b in m["content"] if b.get("type") == "tool_result"}
+    assert used == answered
+    # And in ONE turn, not three.
+    assert sum(1 for m in sent if m["role"] == "user"
+               and any(b.get("type") == "tool_result" for b in m["content"])) == 1
 
 
 def test_a_replayed_compile_returns_the_recorded_result(graph_ctx):
     # edit_file and write_file are idempotent because they upsert on
     # (task_id, path). compile is not: a replay enqueues a second job, waits
     # on it, and burns a compile against the ceiling for an answer we have.
-    first = act({"pending_calls": [compile_call]}, graph_ctx)
-    jobs_before = count_compile_jobs(task_id)
-    again = act({"pending_calls": [compile_call]}, graph_ctx)
-    assert count_compile_jobs(task_id) == jobs_before
-    assert again_result == first_result
+    ctx, _, task_id = graph_ctx
+    first = act({"pending_tool_calls": [compile_call], "tool_results": []}, ctx)
+    jobs_before = count_compile_jobs(session, task_id)
+    again = act({"pending_tool_calls": [compile_call], "tool_results": []}, ctx)
+    assert count_compile_jobs(session, task_id) == jobs_before
+    assert again["tool_results"][-1] == first["tool_results"][-1]
 ```
 
 Replay is keyed on `(iteration, tool_name, tool_args_sha256)` read from `agent_steps` —
-the columns Task 1 made writable. Note what this does **not** claim: `seq` is still
-`max+1`, so a replayed step writes a *second* row. The guard stops the side effect, not the
-duplicate transcript row; Phase 4 owns idempotent `seq`.
+the columns Task 1 now fills. Note what this does **not** claim: `seq` is still `max+1`, so
+a replayed step writes a *second* row. The guard stops the side effect, not the duplicate
+transcript row; Phase 4 owns idempotent `seq`. And because the guard covers `compile` only,
+a resumed `read_file` re-executes *and* duplicates its row — which is a free identical
+triple for C10, and the reason Task 6 dedupes on `(iteration, tool_name,
+tool_args_sha256)` before counting consecutive repeats.
 
 - [ ] **Step 3: Run, confirm failure, implement, then assert the concurrency claim**
 
-`act` executes one call, records the step with both hashes and `duration_ms`, and leaves
-the remainder in `pending_calls`. A `ToolError` becomes a step with `error` set and a
-tool_result marked as an error — `retryable` decides whether the message goes back to the
-model or fails the step.
+`act` executes one call, lets the tool write its own step row, appends the result to
+`tool_results`, and leaves the remainder in `pending_tool_calls`. A `ToolError` becomes a
+`tool_result` with `is_error: true` — which must still be **emitted**, because a dropped
+result is a missing `tool_use_id` and therefore a 400. `retryable` decides whether the
+message goes back to the model or fails the step.
 
 Then the Phase 2 carry-in, as an explicit assertion rather than a comment:
 
@@ -1051,10 +1257,15 @@ def test_act_never_runs_two_tools_concurrently():
     `act` has one call site for the registry and it is not in a gather, a
     thread or a task group.
     """
-    src = Path("src/agent/graph/nodes.py").read_text()
+    src = Path("src/agent/graph/act.py").read_text()
     for concurrent in ("asyncio.gather", "ThreadPool", "TaskGroup", "create_task"):
         assert concurrent not in src
 ```
+
+Every tool except `list_files` also accepts `settings=` — `read_file` (`files.py:238`),
+`edit_file` (`writes.py:167`), `write_file` (`writes.py:186`), plus `run_compile`,
+`read_log`, `locate`, `outline` and `search`. `act` must pass **none** of them:
+`ctx.settings` is already the one a test tightened, and a second argument overrides it.
 
 - [ ] **Step 4: Commit**
 
