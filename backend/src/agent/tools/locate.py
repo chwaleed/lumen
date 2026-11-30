@@ -100,10 +100,40 @@ def _locate(
     iteration: int = 0,
     settings: Settings,
 ) -> Located:
+    args = {"page": page}
+
+    def recorded(located: Located) -> Located:
+        """One recorder for all three returns, because there are three.
+
+        `locate` used to record only on its answering path, so a run that asked
+        before any compile existed left no transcript row and a reconstructed
+        run could not show the agent had asked at all.
+
+        `error` stays unset on every one of them. "You have not compiled yet"
+        is an answer the agent acts on, not a failure, and §8's error-repeat
+        brake keys on `(tool_name, args, error)` -- recording these as errors
+        would turn four benign pre-compile locates into a halt. The reason goes
+        in `tool_output`, where it is visible without being a fault.
+        """
+        record_step(session, task, node="tool", iteration=iteration,
+                    tool_name="locate", tool_input=args,
+                    tool_args_sha256=args_hash(args),
+                    result_sha256=result_hash(located),
+                    # Over the whole result through the shared helper: `reason`
+                    # is prose the model reads and pays for, and a repr of the
+                    # tuples alone counted neither it nor the Python
+                    # punctuation honestly.
+                    tool_output={"positions": len(located.positions),
+                                 "stale": located.stale,
+                                 "reason": located.reason,
+                                 "result_bytes": result_bytes(located)})
+        return located
+
     job = _last_agent_compile(session, task)
     if job is None or not job.synctex_path:
-        return Located([], True, "This task has not compiled yet, so there is no "
-                                 "page index. Compile first, then locate.")
+        return recorded(Located([], True, "This task has not compiled yet, so there "
+                                          "is no page index. Compile first, then "
+                                          "locate."))
 
     project = session.get(Project, task.project_id)
     # Keyed by "/" + the project-relative path so the endswith below is anchored
@@ -124,7 +154,9 @@ def _locate(
     try:
         raw = gzip.decompress(output_path(settings, job.synctex_path).read_bytes())
     except (OSError, gzip.BadGzipFile, ProjectFilesError) as exc:
-        return Located([], True, f"The page index for this task could not be read: {exc}")
+        return recorded(
+            Located([], True,
+                    f"The page index for this task could not be read: {exc}"))
 
     spans: dict[str, list[int]] = {}
     for workdir_path, line in parse_synctex(raw, page):
@@ -151,22 +183,12 @@ def _locate(
     ).first()
     stale = bool(newest_snapshot and job.created_at and newest_snapshot > job.created_at)
 
-    located = Located(
+    return recorded(Located(
         positions=positions,
         stale=stale,
         reason=("The file has changed since this page index was built; line numbers "
                 "may have moved." if stale else None),
-    )
-    record_step(session, task, node="tool", iteration=iteration, tool_name="locate",
-                tool_input={"page": page},
-                tool_args_sha256=args_hash({"page": page}),
-                result_sha256=result_hash(located),
-                # Over the whole result through the shared helper: `reason` is
-                # prose the model reads and pays for, and a repr of the tuples
-                # alone counted neither it nor the Python punctuation honestly.
-                tool_output={"positions": len(positions), "stale": stale,
-                             "result_bytes": result_bytes(located)})
-    return located
+    ))
 
 
 def locate(ctx: ToolContext, page: int, *, settings: Settings | None = None) -> Located:
