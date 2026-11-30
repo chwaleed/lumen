@@ -9,11 +9,13 @@ between them.
 """
 from __future__ import annotations
 
+import dataclasses
 from datetime import timedelta
 
 import pytest
 from sqlmodel import Session
 
+from src.agent.graph.act import act
 from src.agent.graph.finalise import finalise
 from src.agent.graph.observe import observe
 from src.agent.models import TASK_CANCELLED, TASK_TERMINAL_STATUSES, AgentTask
@@ -201,3 +203,75 @@ class TestC22:
         out = observe(_state(task_id), ctx)
 
         assert "cancel" in out["halt_reason"].lower()
+
+
+class TestC16TheSoftBrake:
+    """The first stall nudges and the run continues; the second halts.
+
+    `no_progress` was built, mutation-tested, and called by nothing -- the
+    detectors were correct and unwired, so C16 was a property of a function
+    the graph never reached. Same shape as the envelope's missing caller.
+    """
+
+    def _four_identical_failures(self, ctx, engine, task_id):
+        """A real stall, through the real path: four failing calls now leave
+        four rows with an error, which is what `repeated_errors` reads.
+
+        One per ITERATION, which is what a real run does -- plan, act, observe
+        is one round trip, so a repeated call is repeated across iterations.
+        Four in a single iteration would be collapsed by `_without_replays`,
+        and correctly: within one iteration an identical triple is a
+        crash-resume duplicate, not the agent trying the same thing again.
+        """
+        call = {"id": "t", "name": "read_file", "input": {"path": "no/such.tex"}}
+        for iteration in range(4):
+            act({"pending_tool_calls": [call], "tool_results": []},
+                dataclasses.replace(ctx, iteration=iteration))
+
+    def test_the_first_stall_nudges_and_does_not_halt(self, graph_ctx) -> None:
+        ctx, engine, task_id = graph_ctx
+        self._four_identical_failures(ctx, engine, task_id)
+
+        out = observe(_state(task_id, stalls=0), ctx)
+
+        assert out["halt_reason"] is None     # the run continues
+        assert out["stalls"] == 1
+        # And the agent is told what it already tried, per C16.
+        assert "already tried" in out["messages"][0]["content"]
+        assert "read_file" in out["messages"][0]["content"]
+
+    def test_the_second_stall_halts(self, graph_ctx) -> None:
+        ctx, engine, task_id = graph_ctx
+        self._four_identical_failures(ctx, engine, task_id)
+
+        out = observe(_state(task_id, stalls=1), ctx)
+
+        assert out["halt_reason"] is not None
+        assert out["halt_reason"].startswith("stall:")
+        assert "messages" not in out          # nothing to nudge, it is over
+
+    def test_progress_resets_the_counter(self, graph_ctx) -> None:
+        # Reset and not decrement: one recovered stall must not leave a run
+        # half a strike from being killed for an unrelated one later.
+        ctx, _engine, task_id = graph_ctx
+
+        out = observe(_state(task_id, stalls=1), ctx)
+
+        assert out["stalls"] == 0
+        assert out["halt_reason"] is None
+
+    def test_a_hard_ceiling_reports_itself_not_the_stall(self, graph_ctx) -> None:
+        # Both tripped. A ceiling is a fact about the budget; a stall is an
+        # inference about behaviour. Blaming the last four calls for a run
+        # that is simply out of iterations tells the user the wrong thing.
+        ctx, engine, task_id = graph_ctx
+        self._four_identical_failures(ctx, engine, task_id)
+        with Session(engine) as session:
+            task = session.get(AgentTask, task_id)
+            task.iterations_used = task.max_iterations
+            session.add(task)
+            session.commit()
+
+        out = observe(_state(task_id, stalls=1), ctx)
+
+        assert out["halt_reason"].startswith("max_iterations:")

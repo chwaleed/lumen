@@ -7,11 +7,20 @@ which is a brake that never fires and nothing that fails.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from sqlmodel import Session, select
 
+from src.agent.graph.progress import no_progress
+from src.agent.graph.prompts import stall_nudge
 from src.agent.graph.state import AgentState
 from src.agent.models import TASK_CANCELLED, AgentStep, AgentTask
-from src.agent.tools.base import ToolContext, ToolError, record_step
+from src.agent.tools.base import (
+    ToolContext,
+    ToolError,
+    canonical_json,
+    record_step,
+)
 from src.core.security import ensure_utc, utc_now
 
 # Each brake gets its OWN reason, and each reason LEADS with the name of the
@@ -101,6 +110,43 @@ def _halt_reason(task: AgentTask) -> str | None:
     return None
 
 
+def _transcript(session: Session, task_id: int) -> list[AgentStep]:
+    """This task's steps in order, for the detectors to read.
+
+    Ordered by `seq` and not by `id`: `seq` is the position in the transcript
+    and the thing the unique index protects, while `id` is insertion order --
+    they agree today and the detectors are all about CONSECUTIVE calls, so
+    reading the one that is defined to be the order costs nothing and cannot
+    drift.
+    """
+    return list(session.exec(
+        select(AgentStep)
+        .where(AgentStep.task_id == task_id)
+        .order_by(AgentStep.seq)
+    ).all())
+
+
+def _recent_attempts(steps: Sequence[AgentStep], limit: int) -> list[str]:
+    """What the agent has just been doing, for the nudge to quote back.
+
+    Deduplicated in order, because the whole reason we are here is that the
+    same call repeated -- listing it four times would pad the prompt with the
+    repetition instead of describing it. Arguments included: "read_file" tells
+    the agent nothing it does not know, while the path it keeps re-reading is
+    the actual finding.
+    """
+    attempts: list[str] = []
+    for step in steps[-limit:]:
+        if step.tool_name is None:
+            continue
+        rendered = f"{step.tool_name}({canonical_json(step.tool_input or {})})"
+        if step.error:
+            rendered += f" -> {step.error}"
+        if rendered not in attempts:
+            attempts.append(rendered)
+    return attempts
+
+
 def observe(state: AgentState, ctx: ToolContext) -> dict:
     """Close one iteration: write the counters, then decide whether to stop.
 
@@ -120,6 +166,33 @@ def observe(state: AgentState, ctx: ToolContext) -> dict:
         _accumulate(session, task)
         task.iterations_used += 1
         halt_reason = _halt_reason(task)
+
+        # The soft brake, after the hard ones and only if they let the run
+        # live. Deliberately second: a ceiling is a fact about the budget and
+        # a stall is an inference about behaviour, so a run that is out of
+        # iterations should say so rather than blaming its last four calls.
+        stalls = state.get("stalls") or 0
+        nudge = None
+        if halt_reason is None:
+            transcript = _transcript(session, task.id)
+            stalled = no_progress(transcript, ctx.settings)
+            if stalled is None:
+                # Reset, not decrement. One recovered stall should not leave a
+                # run half a strike from being killed for an unrelated one
+                # fifteen iterations later.
+                stalls = 0
+            else:
+                stalls += 1
+                if stalls >= ctx.settings.agent_stall_limit:
+                    halt_reason = stalled
+                else:
+                    # C16: the first trip nudges and the run CONTINUES. A stuck
+                    # agent with budget left is usually one changed approach
+                    # away, and halting here throws the overlay away too.
+                    nudge = stall_nudge(
+                        [stalled, *_recent_attempts(
+                            transcript, ctx.settings.agent_repeat_limit)])
+
         if halt_reason is not None:
             # Written to the row by `finalise`, which owns the terminal status;
             # this node only decides that the run is over and why.
@@ -129,13 +202,18 @@ def observe(state: AgentState, ctx: ToolContext) -> dict:
         # §10 -- every node execution produces a row, because a run has to be
         # reconstructable from `agent_steps` alone.
         record_step(session, task, node="observe", iteration=state["iteration"],
-                    message=halt_reason)
+                    message=halt_reason or nudge)
         session.commit()
 
-    # TODO(task-6): the no-progress detector lands in
-    # `src/agent/graph/progress.py` and is called from HERE, once, on the
-    # transcript this node just totalled -- it reads the hashes the brakes
-    # above do not. It sets `stalls` and may add its own `halt_reason`; the
-    # hard ceilings above are deliberately independent of it.
-
-    return {"iteration": state["iteration"] + 1, "halt_reason": halt_reason}
+    changed = {
+        "iteration": state["iteration"] + 1,
+        "halt_reason": halt_reason,
+        "stalls": stalls,
+    }
+    if nudge is not None:
+        # Appended through `add_messages_whole`, so `plan` sees it as the last
+        # thing said before it asks again. A user turn rather than a system
+        # one: it is feedback about this run's behaviour, and the system prompt
+        # is frozen so the cached prefix survives.
+        changed["messages"] = [{"role": "user", "content": nudge}]
+    return changed
