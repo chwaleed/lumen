@@ -13,8 +13,10 @@ from sqlmodel import Session
 from src.agent.tools import read_log
 from tests.unit.agent.graph.conftest import (
     StubModel,
+    count_compile_jobs,
     keyless_settings,
     stub_response,
+    task_with,
     tool_steps_for,
 )
 
@@ -91,7 +93,35 @@ class TestTheNoKeyPath:
         assert keyless_settings(agent_max_iterations=3).agent_max_iterations == 3
 
 
-class TestTheCompiledFixture:
+class TestTheFixtures:
+    def test_a_fresh_run_has_done_nothing(self, graph_ctx) -> None:
+        # Every ceiling and counter test starts from here, so "fresh" has to
+        # mean fresh: a pre-seeded compile would silently make each of them
+        # start one compile in.
+        ctx, engine, task_id = graph_ctx
+        with Session(engine) as session:
+            task = task_with(session)
+            assert (task.iterations_used, task.compiles_used) == (0, 0)
+            assert count_compile_jobs(session, task_id) == 0
+            assert tool_steps_for(session, task_id) == []
+
+    def test_task_with_tightens_a_ceiling_in_place(self, graph_ctx) -> None:
+        # In place, not as a second row: the partial unique index allows one
+        # active task per project, so inserting would pass here and fail on
+        # Postgres.
+        ctx, engine, task_id = graph_ctx
+        with Session(engine) as session:
+            task = task_with(session, max_iterations=2)
+            assert task.id == task_id
+            assert task.max_iterations == 2
+
+    def test_the_compiled_fixture_adds_exactly_one_job(self, compiled_graph_ctx) -> None:
+        ctx, engine, task_id = compiled_graph_ctx
+        with Session(engine) as session:
+            assert count_compile_jobs(session, task_id) == 1
+            # And the task row agrees with the job table.
+            assert task_with(session).compiles_used == 1
+
     def test_read_log_finds_a_diagnostic(self, compiled_graph_ctx) -> None:
         """The fixture's log has to parse, or every read_log test is vacuous.
 
