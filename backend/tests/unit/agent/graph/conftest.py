@@ -49,6 +49,22 @@ from src.file_snapshots.service import create_file_snapshot
 StubResponse = SimpleNamespace
 
 
+def _block(**fields) -> SimpleNamespace:
+    """One response content block, shaped like the SDK's.
+
+    `model_dump` is the point. The real block models are pydantic, and
+    `model.py:_block` calls `model_dump()` to turn an assistant turn's blocks
+    into dicts it may safely add `cache_control` to -- falling through to
+    `return block` for anything that has no such method. A stub block without
+    it therefore travelled back out as an OBJECT while production sent a dict,
+    so any test reading the built request's assistant blocks as dicts raised
+    AttributeError. The stub mimics the SDK rather than `_block` loosening to
+    accept objects: a pass-through that cannot be marked is a cache miss, and
+    production code should not learn to tolerate it.
+    """
+    return SimpleNamespace(model_dump=lambda: dict(fields), **fields)
+
+
 def stub_response(
     *,
     text: str | None = None,
@@ -93,12 +109,12 @@ def stub_response(
         stop_reason = "tool_use" if tool_calls else "end_turn"
     content = []
     if thinking:
-        content.append(SimpleNamespace(
+        content.append(_block(
             type="thinking", thinking="", signature="stub-signature"))
     if text is not None:
-        content.append(SimpleNamespace(type="text", text=text))
+        content.append(_block(type="text", text=text))
     for index, (name, arguments) in enumerate(tool_calls, start=1):
-        content.append(SimpleNamespace(
+        content.append(_block(
             type="tool_use", id=f"toolu_stub_{index}", name=name, input=arguments))
     return StubResponse(
         id="msg_stub",

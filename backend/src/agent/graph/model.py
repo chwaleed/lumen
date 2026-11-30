@@ -118,14 +118,32 @@ def with_cache_breakpoints(messages: list, settings: Settings) -> list:
     return turns
 
 
-def call_model(client, messages: list, tools: list, settings: Settings) -> ModelResult:
+def call_model(
+    client,
+    messages: list,
+    tools: list,
+    settings: Settings,
+    system: str | None = None,
+) -> ModelResult:
     """One Messages call, read into a ModelResult.
 
     `thinking` is set explicitly even though Opus 5 thinks by default, so the
     request says what it means; `budget_tokens`, `temperature`, `top_p` and
     `top_k` are absent because each is a 400 on Opus 5. Depth is
     `output_config.effort`.
+
+    `system` carries its OWN cache breakpoint, and that is the most valuable
+    one in the request: `tools` and `system` render ahead of every message, so
+    a breakpoint on the last system block caches the tool definitions with it,
+    and that prefix is identical on every call of every run. Without this
+    parameter the system prompt was unreachable -- it existed as a frozen
+    constant that nothing sent, so the frozen-prefix argument was being made
+    about text the API never saw.
     """
+    request_system = (
+        [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+        if system else None
+    )
     response = client.beta.messages.create(
         model=settings.agent_model,
         max_tokens=settings.agent_max_tokens_per_call,
@@ -135,6 +153,7 @@ def call_model(client, messages: list, tools: list, settings: Settings) -> Model
         context_management=CONTEXT_MANAGEMENT,
         messages=with_cache_breakpoints(messages, settings),
         tools=tools,
+        **({} if request_system is None else {"system": request_system}),
     )
     # Branch on stop_reason, never on the truthiness of stop_details: the API
     # populates stop_details only on a refusal and may leave it null even then.

@@ -29,7 +29,9 @@ from __future__ import annotations
 import time
 
 from src.agent.graph.model import ModelResult, build_client, call_model
+from src.agent.graph.prompts import SYSTEM_PROMPT
 from src.agent.graph.state import AgentState
+from src.agent.graph.tool_specs import TOOL_SPECS
 from src.agent.models import AgentTask
 from src.agent.tools.base import ToolContext, ToolError, record_step
 
@@ -53,7 +55,12 @@ def plan(state: AgentState, ctx: ToolContext, client=None,
     documented `plan(state, ctx)` call still works in production.
 
     `tools` is passed in for the same reason it is passed to `call_model`:
-    this node decides WHEN to call the model, not what the model may call.
+    this node decides WHEN to call the model, not what the model may call. It
+    DEFAULTS to `TOOL_SPECS`, and the default is the point -- an earlier
+    version defaulted to `[]`, so a production run reached a model that had
+    never been told a tool existed while the whole suite stayed green. The
+    same applies to `system`: `SYSTEM_PROMPT` was a frozen constant that
+    nothing sent.
 
     Returns only the keys it changes. Returning the whole state would re-append
     `messages` through `add_messages_whole`, duplicating the transcript on
@@ -64,8 +71,13 @@ def plan(state: AgentState, ctx: ToolContext, client=None,
 
     flushed = _flush(state)
     started = time.monotonic()
-    result = call_model(client, [*state["messages"], *flushed], tools or [],
-                        ctx.settings)
+    result = call_model(
+        client,
+        [*state["messages"], *flushed],
+        TOOL_SPECS if tools is None else tools,
+        ctx.settings,
+        system=SYSTEM_PROMPT,
+    )
     duration_ms = int((time.monotonic() - started) * 1000)
 
     halt_reason = HALT_REFUSAL if result.refused else None
