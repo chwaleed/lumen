@@ -9,6 +9,7 @@ from src.agent.graph.state import AgentState
 from src.agent.models import (
     EDIT_PENDING,
     TASK_AWAITING_REVIEW,
+    TASK_CANCELLED,
     TASK_COMPLETED,
     TASK_FAILED,
     AgentFileEdit,
@@ -53,7 +54,20 @@ def finalise(state: AgentState, ctx: ToolContext) -> AgentState:
             raise ToolError("This agent task no longer exists.")
 
         halt_reason = state.get("halt_reason")
-        if _has_pending_edits(session, task.id):
+        if task.status == TASK_CANCELLED:
+            # A cancelled run keeps its status. `observe` halts on seeing the
+            # row cancelled, but the status was already written by whoever
+            # cancelled it, and deciding status off the overlay from here
+            # would overwrite it -- telling the user who pressed cancel that
+            # their run failed. `cancelled` is already terminal, so there is
+            # nothing to decide; only the closing columns are still ours.
+            #
+            # Pending edits are deliberately left pending rather than promoted
+            # to `awaiting_review`: review holds the project's one active slot,
+            # and claiming it for a run the user just stopped is the opposite
+            # of what they asked for. The overlay rows stay for the sweeper.
+            pass
+        elif _has_pending_edits(session, task.id):
             task.status = TASK_AWAITING_REVIEW
             # Stamped here because this is the ONLY code that enters
             # `awaiting_review` (design.md:142, "set when entering

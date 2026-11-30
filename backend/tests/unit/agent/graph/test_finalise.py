@@ -17,6 +17,7 @@ from src.agent.graph.finalise import finalise
 from src.agent.models import (
     EDIT_REJECTED,
     TASK_AWAITING_REVIEW,
+    TASK_CANCELLED,
     TASK_COMPLETED,
     TASK_FAILED,
     AgentFileEdit,
@@ -190,3 +191,43 @@ class TestItsTranscriptRow:
         ctx, _, task_id = graph_ctx
         state = _state(task_id)
         assert finalise(state, ctx)["task_id"] == task_id
+
+
+class TestCancellation:
+    """A cancelled run must not be reported as a failed one."""
+
+    def test_a_cancelled_task_keeps_its_status(self, graph_ctx) -> None:
+        # finalise decides status off the overlay, so without a guard it
+        # overwrites `cancelled` -- and the user who pressed cancel is told
+        # the run failed. `cancelled` is already terminal; nothing to decide.
+        ctx, engine, task_id = graph_ctx
+        with Session(engine) as session:
+            task = session.get(AgentTask, task_id)
+            task.status = TASK_CANCELLED
+            session.add(task)
+            session.commit()
+
+        finalise(_state(task_id, halt_reason="Cancelled by the user."), ctx)
+
+        task = _reload(engine, task_id)
+        assert task.status == TASK_CANCELLED
+        assert task.halt_reason == "Cancelled by the user."
+        assert task.finished_at is not None
+
+    def test_cancelling_does_not_claim_the_review_slot(self, graph_ctx) -> None:
+        # Pending edits stay pending rather than being promoted to review:
+        # `awaiting_review` holds the project's one active slot, and claiming
+        # it for a run the user just stopped is the opposite of the request.
+        ctx, engine, task_id = graph_ctx
+        edit_file(ctx, "main.tex", "opening", "first")
+        with Session(engine) as session:
+            task = session.get(AgentTask, task_id)
+            task.status = TASK_CANCELLED
+            session.add(task)
+            session.commit()
+
+        finalise(_state(task_id, halt_reason="Cancelled by the user."), ctx)
+
+        task = _reload(engine, task_id)
+        assert task.status == TASK_CANCELLED
+        assert task.review_expires_at is None

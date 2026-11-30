@@ -337,6 +337,17 @@ _NO_NETWORK = ("httpx", "httpx2", "requests", "aiohttp", "urllib", "urllib3",
                "paramiko", "importlib")
 FORBIDDEN_IMPORTS = frozenset(_NO_MODEL + _NO_NETWORK)
 
+# Phase 3 gives the package exactly ONE door to a model, and this is it. The
+# invariant is narrowed rather than dropped, because the half that still earns
+# its keep is the tools: all nine stay model-free and network-free, which is
+# what lets the whole tool surface be tested without an API key.
+#
+# Scoped to the model names only. `_NO_NETWORK` stays forbidden even here --
+# the SDK owns the transport, so this file has no business naming httpx,
+# socket or urllib, and a hand-rolled request in the one exempted module is
+# precisely what the exemption must not be allowed to hide.
+MODEL_BOUNDARY = Path("graph/model.py")
+
 
 def _imported_roots(source: str) -> set[str]:
     """The top-level module of every import in `source`."""
@@ -362,12 +373,35 @@ def test_b18_the_agent_package_names_no_model_and_no_http_client() -> None:
     both wider and free of false positives.
     """
     root = Path(__file__).resolve().parents[3] / "src" / "agent"
-    offenders = sorted(
-        f"{path.relative_to(root)}: {name}"
+    offenders = []
+    for path in root.rglob("*.py"):
+        relative = path.relative_to(root)
+        # The boundary module may name the SDK; it may still not name a
+        # transport, so only the model names are waived for it.
+        forbidden = (FORBIDDEN_IMPORTS - frozenset(_NO_MODEL)
+                     if relative == MODEL_BOUNDARY else FORBIDDEN_IMPORTS)
+        offenders += [f"{relative}: {name}"
+                      for name in _imported_roots(path.read_text()) & forbidden]
+    assert sorted(offenders) == []
+
+
+def test_the_model_boundary_is_exactly_one_file() -> None:
+    """The exemption above is only worth having if it stays a single door.
+
+    Two failures this catches, and the empty-list assertion above catches
+    neither. If a second module starts importing the SDK the waiver does not
+    cover it, so that is already a failure -- but if `graph/model.py` is
+    renamed or the client moves, the waiver silently covers a file that no
+    longer needs it and the package gains an unasserted door. So assert both
+    directions: the boundary imports the SDK, and nothing else does.
+    """
+    root = Path(__file__).resolve().parents[3] / "src" / "agent"
+    importers = sorted(
+        str(path.relative_to(root))
         for path in root.rglob("*.py")
-        for name in _imported_roots(path.read_text()) & FORBIDDEN_IMPORTS
+        if _imported_roots(path.read_text()) & frozenset(_NO_MODEL)
     )
-    assert offenders == []
+    assert importers == [str(MODEL_BOUNDARY)]
 
 
 def test_b18s_own_pattern_catches_what_it_claims_to() -> None:
