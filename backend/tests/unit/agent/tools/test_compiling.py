@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 
 import pytest
-from sqlmodel import select
+from sqlmodel import Session, select
 
 from src.agent.models import TASK_TERMINAL_STATUSES, AgentStep, AgentTask
-from src.agent.tools.base import ToolContext, ToolError
+from src.agent.tools.base import ToolContext, ToolError, result_hash
 from src.agent.tools.compiling import STATUS_TIMED_OUT, read_log, run_compile
-from src.compiles.log_parser import Diagnostic
+from src.compiles.log_parser import Diagnostic, parse_log
 from src.compiles.models import (
     STATUS_FAILURE,
+    STATUS_QUEUED,
     STATUS_SUCCESS,
     TERMINAL_STATUSES,
     CompileJob,
@@ -111,10 +113,77 @@ class TestCompileTool:
                 select(AgentStep).where(AgentStep.tool_name == "compile")).all()
         assert len(steps) == 1
         # Everything a reader would otherwise have to re-query CompileJob for.
+        # `diagnostic_sha256` is None because this job wrote no log: the
+        # no-progress detector must not read "no diagnostics" as "the same
+        # diagnostics" and halt a run whose problem is a missing log.
         assert steps[0].tool_output == {
             "job_id": got.job_id, "status": STATUS_FAILURE,
-            "error_count": 2, "duration_ms": 1234}
+            "error_count": 2, "duration_ms": 1234, "diagnostic_sha256": None}
         assert steps[0].node == "tool"
+
+    def test_records_a_signature_over_the_whole_diagnostic_set(
+            self, ctx, fixture) -> None:
+        """The field the no-progress detector reads, written where it is read.
+
+        Without this the detector would compare a key no production writer
+        sets: every unit test of it would pass over a dead detector. Hashed
+        over the FULL deduplicated parse and not `parse_log(text)[:limit]`,
+        because a run fixing errors 21-30 of 30 sees an identical ranked list
+        and is making progress -- so the second assertion is the one that
+        matters.
+        """
+        settings, engine, project_id, _, task_id = fixture
+        relative = f"{project_id}/signature/main.log"
+        target = Path(settings.compile_output_dir) / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(_THIRTY_DISTINCT, encoding="utf-8")
+
+        def drain() -> None:
+            """The worker: settle the job AND attach the log it wrote.
+
+            `settle_next_job` leaves `log_path` NULL, which is the one thing
+            this test needs set -- a signature can only come off a log.
+            """
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with Session(engine) as session:
+                    job = session.exec(select(CompileJob).where(
+                        CompileJob.status == STATUS_QUEUED)).first()
+                    if job is not None:
+                        job.status = STATUS_FAILURE
+                        job.error_count = 30
+                        job.log_path = relative
+                        session.add(job)
+                        session.commit()
+                        return
+                time.sleep(0.01)
+
+        thread = threading.Thread(target=drain, daemon=True)
+        thread.start()
+        run_compile(ctx)
+        thread.join()
+
+        with ctx.session() as session:
+            step = session.exec(
+                select(AgentStep).where(AgentStep.tool_name == "compile")).one()
+        signature = step.tool_output["diagnostic_sha256"]
+        assert signature == result_hash(parse_log(_THIRTY_DISTINCT))
+        assert signature != result_hash(parse_log(_THIRTY_DISTINCT)[:20])
+
+    def test_a_timed_out_compile_records_the_error_it_raised(self, ctx) -> None:
+        """So `repeated_errors` has something to count.
+
+        A run facing a stopped compile worker times out identically every
+        time, and nothing in the result can show that -- the step's `error`
+        column is the only place the repetition is visible.
+        """
+        with pytest.raises(ToolError) as caught:
+            run_compile(ctx, settings=_no_wait(ctx))
+
+        with ctx.session() as session:
+            step = session.exec(
+                select(AgentStep).where(AgentStep.tool_name == "compile")).one()
+        assert step.error == str(caught.value)
 
     def test_a_timed_out_compile_is_still_in_the_transcript(self, ctx) -> None:
         """Catches recording only on the settled path, which is the easy half to

@@ -68,8 +68,41 @@ def _insert_job(session: Session, task: AgentTask) -> int:
 STATUS_TIMED_OUT = "timed_out"
 
 
-def _record_compile(ctx: ToolContext, *, job_id: int, status: str,
-                    error_count: int, duration_ms: int) -> None:
+def _log_diagnostics(job: CompileJob | None, settings: Settings) -> list[Diagnostic]:
+    """Every diagnostic in this job's log: deduplicated, ranked, UNCAPPED.
+
+    The cap belongs to the caller, because the two callers want different
+    things from the same parse. `read_log` hands the model a ranked top-N;
+    `_record_compile` hashes the whole set into the diagnostic signature, and
+    hashing the top-N instead would make a run fixing errors 51-80 of 80 hash
+    identically three times running and be halted for stagnating while it was
+    working.
+
+    `log_path` is RELATIVE to Settings.compile_output_dir (compiles/models.py:76);
+    `output_path` resolves it and refuses anything escaping that root. Reading
+    it as absolute raises FileNotFoundError. This is why `settings` is a
+    parameter rather than a get_settings() call: it carries the root AND the
+    read ceiling.
+
+    A missing or unreadable log is the same situation as no compile: an empty
+    list, and nothing the model can act on by retrying.
+
+    `source_dir` is left unset: the work directory is torn down after the
+    compile, so there is no tree left to locate a missing \\usepackage in.
+    """
+    if job is None or job.log_path is None:
+        return []
+    try:
+        text = read_log_text(output_path(settings, job.log_path),
+                             settings.compile_log_max_bytes)
+    except (OSError, ProjectFilesError):
+        return []
+    return parse_log(text)
+
+
+def _record_compile(ctx: ToolContext, settings: Settings, *, job_id: int, status: str,
+                    error_count: int, duration_ms: int,
+                    error: str | None = None) -> None:
     """One transcript row for a compile, in a short transaction of its own.
 
     Its own, and committed here, because `run_compile` blocks for up to 120s
@@ -91,13 +124,23 @@ def _record_compile(ctx: ToolContext, *, job_id: int, status: str,
             # and raising here would replace the outcome the caller is owed
             # with an error about bookkeeping.
             return
+        # The no-progress detector's input, and the reason this reads the log at
+        # all: three compiles whose FULL diagnostic set hashes identically are a
+        # stall, and `error_count` alone cannot show that -- fifty errors
+        # replaced by fifty different ones is the same number and not the same
+        # document. None when there is no log to parse (a timeout, or a job that
+        # never wrote one), because "no diagnostics" must not read as "the same
+        # diagnostics" and halt a run whose problem is a stopped worker.
+        diagnostics = _log_diagnostics(session.get(CompileJob, job_id), settings)
         outcome = {"job_id": job_id, "status": status,
-                   "error_count": error_count, "duration_ms": duration_ms}
+                   "error_count": error_count, "duration_ms": duration_ms,
+                   "diagnostic_sha256": result_hash(diagnostics) if diagnostics else None}
         record_step(
             session, task, node="tool", iteration=ctx.iteration, tool_name="compile",
             tool_input={},
             tool_output=outcome,
             tool_args_sha256=args_hash({}),
+            error=error,
             # Deliberately WITHOUT `job_id` and `duration_ms`: both change on
             # every compile, so including them would make four identical
             # failed builds four novel results and the repeat detector would
@@ -154,26 +197,32 @@ def run_compile(ctx: ToolContext, settings: Settings | None = None) -> CompileOu
                 outcome = None
 
         if outcome is not None:
-            _record_compile(ctx, job_id=outcome.job_id, status=outcome.status,
+            _record_compile(ctx, settings, job_id=outcome.job_id, status=outcome.status,
                             error_count=outcome.error_count,
                             duration_ms=outcome.duration_ms)
             return outcome
 
         if time.monotonic() >= deadline:
+            message = (
+                f"Compile {job_id} was still waiting after "
+                f"{settings.compile_queue_timeout_seconds}s. The build service "
+                "may be down; try again, or continue without a compile."
+            )
             # Recorded BEFORE the raise, and on this path too: a compile that
             # was attempted and timed out is exactly what a later reader needs
             # to explain why the run carried on without fresh diagnostics.
             # `duration_ms` is the wait, since the job has no duration yet.
+            #
+            # The message goes in `error` as well as into the raise, which is
+            # what `repeated_errors` counts: a run facing a stopped worker
+            # times out identically every time, and that is the clearest
+            # version of a loop nothing in the result can show.
             _record_compile(
-                ctx, job_id=job_id, status=STATUS_TIMED_OUT, error_count=0,
+                ctx, settings, job_id=job_id, status=STATUS_TIMED_OUT, error_count=0,
                 duration_ms=int((time.monotonic() - waiting_since) * 1000),
+                error=message,
             )
-            raise ToolError(
-                f"Compile {job_id} was still waiting after "
-                f"{settings.compile_queue_timeout_seconds}s. The build service "
-                "may be down; try again, or continue without a compile.",
-                retryable=True,
-            )
+            raise ToolError(message, retryable=True)
         time.sleep(_POLL_SECONDS)
 
 
@@ -193,7 +242,9 @@ def _read_log(
     makes a job readable at all, so it also excludes the queued and running ones.
 
     `parse_log` already deduplicates and ranks (errors first, then TeX's own
-    order), so the only thing added here is the cap.
+    order), so the only thing added here is the cap -- which is the ONE
+    difference from what `_record_compile` hashes, and deliberately so: see
+    `_log_diagnostics`.
 
     No compile is an empty list, not an error: an agent asking for diagnostics
     before compiling has made a sequencing mistake, not hit a failure.
@@ -204,22 +255,7 @@ def _read_log(
         .order_by(CompileJob.id.desc())
     ).first()
 
-    diagnostics: list[Diagnostic] = []
-    if job is not None:
-        # `log_path` is RELATIVE to Settings.compile_output_dir (compiles/models.py:76);
-        # `output_path` resolves it and refuses anything escaping that root. Reading it
-        # as absolute raises FileNotFoundError. This is why `settings` is a parameter
-        # rather than a get_settings() call: it carries the root AND the read ceiling.
-        try:
-            text = read_log_text(output_path(settings, job.log_path),
-                                 settings.compile_log_max_bytes)
-        except (OSError, ProjectFilesError):
-            # A missing or unreadable log is the same situation as no compile:
-            # nothing to report, and nothing the model can act on by retrying.
-            text = ""
-        # `source_dir` is left unset: the work directory is torn down after the
-        # compile, so there is no tree left to locate a missing \usepackage in.
-        diagnostics = parse_log(text)[:limit]
+    diagnostics: list[Diagnostic] = _log_diagnostics(job, settings)[:limit]
 
     record_step(
         session, task, node="tool", iteration=iteration, tool_name="read_log",
