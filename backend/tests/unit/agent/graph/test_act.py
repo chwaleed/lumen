@@ -251,6 +251,29 @@ class TestReplay:
             assert session.get(AgentTask, task_id).compiles_used == 1
         assert again["tool_results"][-1] == first["tool_results"][-1]
 
+    def test_a_replayed_compile_answers_with_the_result_not_the_step_row(
+        self, graph_ctx
+    ) -> None:
+        # `tool_output` is a transcript SUMMARY and a superset of the tool's
+        # result: it also carries `diagnostic_sha256`, which exists for the
+        # no-progress detector and which the model has never been shown.
+        # Handing the row back whole would make a replay's answer differ from
+        # the first answer, field for field, with nothing failing.
+        ctx, engine, task_id = graph_ctx
+        ctx = _impatient(ctx)
+        call = _call("compile", {}, id="toolu_c2")
+
+        thread = settle_next_job(engine, STATUS_SUCCESS)
+        act(_state([call]), ctx)
+        thread.join()
+        with Session(engine) as session:
+            recorded = tool_steps_for(session, task_id)[-1].tool_output
+        assert "diagnostic_sha256" in recorded
+
+        again = act(_state([call]), ctx)
+
+        assert "diagnostic_sha256" not in again["tool_results"][-1]["content"]
+
     def test_a_resumed_node_does_not_re_run_the_call_it_finished(
         self, graph_ctx
     ) -> None:

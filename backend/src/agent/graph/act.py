@@ -24,6 +24,7 @@ row per call.
 """
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 
 from sqlmodel import select
@@ -42,6 +43,7 @@ from src.agent.tools import (
     write_file,
 )
 from src.agent.tools.base import ToolContext, ToolError, args_hash, canonical_json
+from src.agent.tools.compiling import CompileOutcome
 
 TOOL_REGISTRY: dict[str, Callable] = {
     "list_files": list_files, "read_file": read_file, "outline": outline,
@@ -59,6 +61,15 @@ TOOL_REGISTRY: dict[str, Callable] = {
 # compile enqueues a SECOND job, blocks on it, and spends a unit of
 # `max_compiles` for an answer already in the transcript.
 _REPLAY_GUARDED = frozenset({"compile"})
+
+# What a replayed compile is allowed to hand back, taken from the dataclass the
+# tool itself returns so the two cannot drift. `tool_output` is a transcript
+# SUMMARY and a superset: it also carries `diagnostic_sha256`, which exists for
+# the no-progress detector and which the model has never been shown. Handing
+# the row back whole would make a replayed compile's answer differ from the
+# answer the same call gave the first time.
+_COMPILE_RESULT_FIELDS = frozenset(
+    field.name for field in dataclasses.fields(CompileOutcome))
 
 
 def _recorded_outcome(ctx: ToolContext, name: str, arguments: dict) -> dict | None:
@@ -84,7 +95,7 @@ def _recorded_outcome(ctx: ToolContext, name: str, arguments: dict) -> dict | No
         # The column, not the row: the session closes here and an ORM instance
         # would be detached. A NULL `tool_output` is indistinguishable from no
         # row at all, which falls through to re-executing -- the safe direction.
-        return session.exec(
+        recorded = session.exec(
             select(AgentStep.tool_output)
             .where(
                 AgentStep.task_id == ctx.task_id,
@@ -94,6 +105,12 @@ def _recorded_outcome(ctx: ToolContext, name: str, arguments: dict) -> dict | No
             )
             .order_by(AgentStep.seq.desc())
         ).first()
+    if not recorded or not _COMPILE_RESULT_FIELDS <= recorded.keys():
+        # A row that cannot answer the call in full is no answer: re-executing
+        # costs a compile, while a half-populated result silently lies to the
+        # model about a build it never saw.
+        return None
+    return {field: recorded[field] for field in _COMPILE_RESULT_FIELDS}
 
 
 def _answer(call: dict, payload: object, *, is_error: bool = False) -> dict:
