@@ -817,17 +817,18 @@ def test_the_worker_entrypoint_says_which_key_is_missing():
         build_client(keyless_settings())
 ```
 
-- [ ] **Step 10: Verify the two new imports exist where Task 9 expects**
+- [ ] **Step 10: ~~Verify the two new imports~~ — done while writing this plan**
 
-Both are load-bearing and neither is installed yet, so record them rather than assume:
+Both were load-bearing and unverifiable at review time, so they were checked before any
+task started:
 
-```bash
-python -c "from langgraph.managed import RemainingSteps; print('RemainingSteps ok')"
-python -c "import anthropic; print(anthropic.__version__)"
+```
+anthropic==2.14.0        langgraph==1.2.24
+from langgraph.managed import RemainingSteps   -> OK
 ```
 
-If `RemainingSteps` has moved, Task 9 cannot start as written — note the real path in the
-evidence doc and in Task 9.
+`RemainingSteps` is where Task 9 expects it, so Task 9 can proceed as written. Both are
+pinned in `requirements.txt`. Re-run the import check if either pin moves.
 
 - [ ] **Step 11: Commit**
 
