@@ -135,3 +135,35 @@ class TestTheSpecsMatchTheTools:
         """
         prefix = len(SYSTEM_PROMPT.encode()) + len(json.dumps(TOOL_SPECS).encode())
         assert prefix / 4 > 1024
+
+    def test_no_schema_uses_a_construct_draft_2020_12_rejects(self) -> None:
+        """The real run's first finding, and nothing here could see it.
+
+        `search`'s `scope` used `"items": [schemaA, schemaB]` -- draft-04's
+        tuple syntax. Under draft 2020-12 `items` must be a SINGLE schema and
+        tuples use `prefixItems`, so the API rejected the request with
+        "tools.3.custom.input_schema: JSON schema is invalid".
+
+        The blast radius is what makes this worth its own test: the rejection
+        is per-REQUEST, not per-tool, so one malformed schema made every tool
+        call in the system impossible. A stub cannot catch it -- it does not
+        validate what it is handed -- and the signature check above passes,
+        because the property name was right and only its shape was wrong.
+
+        Walks nested schemas, since the offending key was two levels down
+        inside a property.
+        """
+        def walk(node, path):
+            if isinstance(node, dict):
+                if isinstance(node.get("items"), list):
+                    raise AssertionError(
+                        f"{path}: `items` is a list (draft-04 tuple form). "
+                        f"Draft 2020-12 wants `prefixItems`.")
+                for key, value in node.items():
+                    walk(value, f"{path}.{key}")
+            elif isinstance(node, list):
+                for index, value in enumerate(node):
+                    walk(value, f"{path}[{index}]")
+
+        for spec in TOOL_SPECS:
+            walk(spec["input_schema"], spec["name"])

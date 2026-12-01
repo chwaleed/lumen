@@ -114,19 +114,94 @@ The plan itself was reviewed before any code was written, and that review found
 fail for the reason they claimed. Phase 1 found eight plan defects
 mid-execution, at a fix round each.
 
-## Still outstanding
+## The one real run
 
-**The one real run.** Everything above is stubbed, by design. A cache *hit* is
-the single claim no stub can support, because `cache_read_input_tokens` is
-whatever the stub was scripted with. Gate 3 is not closed until one run against
-`claude-opus-5` with the real key reports:
+Everything above is stubbed, by design. A cache *hit* is the single claim no
+stub can support, because `cache_read_input_tokens` is whatever the stub was
+scripted with. So one run, against `claude-opus-5` with the real key, on a
+throwaway project holding a `main.tex` with two misspellings and the prompt
+*"There are two spelling mistakes in main.tex. Find them and fix them with
+edit_file. Do not compile."*
 
-- `halt_reason`, final status, and the four token counters from the task row
-- `cost_microdollars`
-- `cache_read_input_tokens > 0` on a second request sharing the prefix — the
-  only direct evidence that the breakpoint placement works
+```
+model: claude-opus-5   effort: high   max_tokens/call: 16,000
 
-It spends real money, so it is deliberately not fired automatically.
+                    RUN 1            RUN 2
+status              awaiting_review  awaiting_review
+halt_reason         None             None
+iterations_used     3                3
+compiles_used       0                0
+input_tokens        8                8        (uncached remainder)
+cache_creation      419              785
+cache_read          12,003           11,635   <-- the Gate 3 number
+output_tokens       406              441
+cost_microdollars   18,811           21,789   ($0.019 / $0.022)
+retrieval_tokens    467              467
+```
+
+Transcript, identical in both runs, `seq` contiguous 1–12:
+
+```
+ 1. plan      plan  cache_read=2,789
+ 2. tool      list_files
+ 3. observe   observe
+ 4. plan      plan  cache_read=2,789
+ 5. tool      read_file
+ 6. observe   observe
+ 7. plan      plan  cache_read=2,900
+ 8. tool      edit_file
+ 9. tool      edit_file
+10. observe   observe
+11. plan      plan  cache_read=3,165
+12. finalise  finalise
+```
+
+One overlay row, both edits folded into it, and the project untouched:
+
+```
+main.tex  op=edit  status=pending
+   'This dcoument studies' -> 'This document studies'
+   'The oppening section'  -> 'The opening section'
+project untouched: True
+```
+
+What this shows that no stubbed test could:
+
+- **Caching works.** `cache_read` is nonzero on every turn, including the first
+  turn of a *fresh* run — run 2's step 1 reads 2,789 tokens it never wrote,
+  which is run 1's `tools` + `system` prefix. That is the direct evidence the
+  breakpoint placement is right, and the reason `system` and `tools` share one
+  marker. `input_tokens` of **8** is the whole point: the uncached remainder is
+  almost nothing.
+- **Steps 8 and 9 are the C1/C1b path in production.** The model returned
+  *two* `edit_file` calls in one response. `act` executed them one per
+  execution, buffered both results, and `plan` flushed them as a single user
+  turn — one `observe` for the pair, and no 400.
+- **A real refusal path was exercised accidentally and worked.** The first
+  attempt at this run failed on an API 400 (below). It produced
+  `status=failed` with a readable `halt_reason`, a terminal task, and an
+  untouched project — not a hang and not a task stuck `running`.
+
+### What the real run found, that 748 stubbed tests could not
+
+The first attempt failed on every request:
+
+```
+tools.3.custom.input_schema: JSON schema is invalid.
+It must match JSON Schema draft 2020-12
+```
+
+`search`'s `scope` used `"items": [schemaA, schemaB]` — draft-04's tuple
+syntax. Draft 2020-12 requires `items` to be a *single* schema and spells
+tuples `prefixItems`. The rejection is per-**request**, not per-tool, so one
+malformed schema made **every tool call in the system impossible**.
+
+No stub could see it: a stub does not validate what it is handed. The
+signature-correspondence test passed too, because the property name was correct
+and only its *shape* was wrong. This is the sharpest instance of the pattern
+this phase kept hitting — the suite verified everything except whether the API
+would accept what we built. `test_tool_specs.py::test_no_schema_uses_a_construct_draft_2020_12_rejects`
+now walks every nested schema for the draft-04 form, and fails if it returns.
 
 ## Carried into Phase 4
 

@@ -89,7 +89,15 @@ TOOL_SPECS: list[dict] = [
                     "description": "Restrict to one section, as "
                                    "[path, heading_line]. `heading_line` must "
                                    "be a line `outline` reported as a heading.",
-                    "items": [_PATH, {"type": "integer"}],
+                    # `prefixItems`, NOT `items: [a, b]`. The array form of
+                    # `items` is draft-04's tuple syntax; under draft 2020-12
+                    # `items` must be a single schema, and the API rejects the
+                    # whole request with "tools.3.custom.input_schema: JSON
+                    # schema is invalid". That 400 is per-REQUEST, so one bad
+                    # schema made every tool call in the system impossible --
+                    # and no stub could see it, because a stub does not
+                    # validate what it is handed. Only the real run did.
+                    "prefixItems": [_PATH, {"type": "integer"}],
                     "minItems": 2,
                     "maxItems": 2,
                 },
