@@ -72,6 +72,48 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+# A fixed, arbitrary key for the session advisory lock that serialises the DBOS
+# migration below. Any constant works as long as nothing else in this database
+# uses it; it is derived from the string "lumen.dbos.migrate" by hand rather
+# than hashed at runtime so two processes on different Python versions cannot
+# compute different keys.
+_DBOS_MIGRATE_LOCK_KEY = 0x6C756D656E_64626F
+
+
+def _migrate_dbos(connection) -> None:
+    """Bring schema `dbos` current BEFORE Alembic runs its own revisions.
+
+    `DBOS.launch()` migrates its own system schema, which races this file --
+    the same class of problem a LangGraph `checkpointer.setup()` would have had,
+    and `CLAUDE.md` forbids creating tables outside Alembic either way. Running
+    it here means `launch()` finds the schema already current and does nothing.
+
+    Serialised with a Postgres SESSION advisory lock, not a transaction-scoped
+    one: `DBOS.migrate` opens its own connection, so a lock tied to this
+    transaction would not be held while the work it is protecting runs. Two
+    concurrent `alembic upgrade head` runs would then both migrate the same
+    schema, which is exactly the race the lock exists to stop.
+
+    Postgres only. DBOS needs Postgres, and the suite's SQLite runs have no
+    `dbos` schema to migrate and no advisory locks to take -- so this is a
+    no-op there rather than a failure, which is what keeps the default test run
+    free of a Postgres dependency.
+    """
+    if connection.dialect.name != "postgresql":
+        return
+
+    from dbos import DBOS
+
+    url = _get_database_url()
+    connection.exec_driver_sql(
+        "SELECT pg_advisory_lock(%s)", (_DBOS_MIGRATE_LOCK_KEY,))
+    try:
+        DBOS.migrate(system_database_url=url, schema="dbos")
+    finally:
+        connection.exec_driver_sql(
+            "SELECT pg_advisory_unlock(%s)", (_DBOS_MIGRATE_LOCK_KEY,))
+
+
 def run_migrations_online() -> None:
     configuration = config.get_section(config.config_ini_section, {})
     configuration["sqlalchemy.url"] = _get_database_url()
@@ -83,6 +125,7 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
+        _migrate_dbos(connection)
         context.configure(
             connection=connection,
             target_metadata=target_metadata,

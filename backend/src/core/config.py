@@ -169,6 +169,21 @@ class Settings(BaseSettings):
     # can start another agent on.
     agent_review_ttl_hours: int = Field(default=72, alias="AGENT_REVIEW_TTL_HOURS")
 
+    # The sweep. One schedule, three jobs, idempotent and safe on several
+    # workers -- §7.1.
+    agent_sweep_interval_seconds: int = Field(
+        default=300, alias="AGENT_SWEEP_INTERVAL_SECONDS")
+    # After this, a TERMINAL task's step payloads are nulled and the rows kept:
+    # `agent_steps` holds truncated file bodies, so it grows without bound. A
+    # redaction, not a delete -- node, tool, tokens, cost and duration survive,
+    # so the audit trail and the cost history outlive the bulk.
+    agent_step_payload_retention_days: int = Field(
+        default=30, alias="AGENT_STEP_PAYLOAD_RETENTION_DAYS")
+    # Runs per user, enforced by the queue's `partition_concurrency` on
+    # `user_id` rather than by a claim query -- §7's table.
+    agent_max_concurrent_per_user: int = Field(
+        default=1, alias="AGENT_MAX_CONCURRENT_PER_USER")
+
     # The model. Required for the worker, optional for everything else -- 591
     # tests import this package with no key, and C19 pins that.
     anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")
