@@ -1,0 +1,234 @@
+"""Phase 3's `run_task`, made durable: the DBOS workflow, the queue, `main`.
+
+DBOS is a **library in this process**, not a server: it writes to Lumen's own
+Postgres in schema `dbos`, and it is used for three things only -- durable work
+handoff, per-user concurrency, and triggering recovery after a process death.
+It is deliberately NOT used for step-level replay (ADR 0012). Replay
+granularity is one ITERATION, not one step, and a resumed run rebuilds its
+position from `agent_tasks` and `agent_steps`, which are already the system of
+record because the transcript and reversibility requirements demanded it.
+
+That choice is what makes `APPLICATION_VERSION` safe to pin, and pinning it is
+what keeps a deploy from orphaning a run -- see the constant's own comment.
+
+`run_task` is unchanged and unwrapped underneath: it was left a plain function
+in Phase 3 precisely so this file could be the only thing that knows DBOS
+exists.
+"""
+from __future__ import annotations
+
+import logging
+import time
+
+from dbos import DBOS, DBOSConfig, Queue, SetEnqueueOptions, SetWorkflowID, WorkflowHandle
+from sqlmodel import Session
+
+# `_fail` and not a copy of it: it already guards on `finished_at` rather than
+# on the status tuple, which is the one subtlety here (`awaiting_review` is
+# finished but ACTIVE, so a status check would overwrite a finished review with
+# `failed`). Two copies of that guard would be one copy too many.
+from src.agent.graph import _fail, run_task
+from src.agent.graph.model import build_client
+from src.agent.models import TASK_TERMINAL_STATUSES, AgentTask
+from src.agent.tools.base import ToolContext
+from src.core.config import Settings, get_settings
+from src.db.session import get_engine
+
+logger = logging.getLogger(__name__)
+
+# The workflow CONTRACT this process implements -- never a build identifier.
+#
+# DBOS only recovers workflows whose `application_version` matches the running
+# process, and that guarantee exists to protect step replay: it stops a new
+# build resuming a workflow whose recorded step sequence it no longer matches.
+# This design does not honour a step-replay contract (ADR 0012), so the
+# guarantee protects nothing here -- while on one self-hosted server it does
+# real harm, because a deploy mid-run would leave the workflow PENDING with
+# nobody coming for it and no old instance to drain to. That looks healthy,
+# which is worse than a failure.
+#
+# So it is a constant. A commit SHA, a build timestamp, or a version read from
+# package metadata would each change on every deploy and re-arm the trap. Bump
+# this BY HAND and only when the workflow's own signature changes -- and even
+# then recovery still continues in-flight runs, because the sweeper re-enqueues
+# a non-terminal task regardless of the version it started under (§7.0).
+APPLICATION_VERSION = "agent-task-contract-1"
+
+DBOS_APP_NAME = "lumen-agent"
+# DBOS's own tables live here, migrated by `DBOS.migrate` from alembic/env.py.
+DBOS_SYSTEM_SCHEMA = "dbos"
+QUEUE_NAME = "agent_tasks"
+WORKFLOW_NAME = "run_agent_task"
+
+HALT_WORKER = "worker: the run could not be started ({error})"
+
+
+def dbos_config(settings: Settings) -> DBOSConfig:
+    """DBOS pointed at Lumen's database, with migrations already done.
+
+    `run_migrations` is off because `alembic/env.py` calls `DBOS.migrate` under
+    an advisory lock before Alembic's own revisions, so by the time this process
+    launches the schema is current. Letting `launch()` migrate as well would put
+    DDL back outside Alembic, which `CLAUDE.md` forbids, and race a concurrent
+    `alembic upgrade head`.
+    """
+    return {
+        "name": DBOS_APP_NAME,
+        "system_database_url": settings.database_url,
+        "dbos_system_schema": DBOS_SYSTEM_SCHEMA,
+        "application_version": APPLICATION_VERSION,
+        "run_migrations": False,
+    }
+
+
+def register_queue(settings: Settings) -> Queue:
+    """The agent queue, with per-user concurrency partitioned on `user_id`.
+
+    `partition_concurrency` is the whole of §6.1's per-user limit: the previous
+    design was a per-user filter inside a hand-rolled `FOR UPDATE SKIP LOCKED`
+    claim query, and this replaces it with a queue setting. The partition key is
+    supplied per enqueue by `enqueue_task`.
+
+    No global `concurrency`, deliberately. A global cap would make one user's
+    queued run hold the only slot and block every other user behind it, which is
+    precisely the behaviour partitioning exists to avoid. The partition limit
+    already bounds any single user.
+    """
+    return DBOS.register_queue(
+        QUEUE_NAME,
+        partition_concurrency=settings.agent_max_concurrent_per_user,
+    )
+
+
+def workflow_id_for(task_id: int) -> str:
+    """One workflow per task, derived from the task id.
+
+    Deterministic so that enqueuing is IDEMPOTENT: recovery re-enqueues any
+    non-terminal task without first asking DBOS whether one is already in
+    flight, and a collision on this id returns the existing handle rather than
+    starting a second run of the same task. That removes both a round trip and
+    the race between checking and enqueuing -- two sweeps running at once
+    cannot produce two concurrent runs of one task.
+    """
+    return f"agent-task-{task_id}"
+
+
+@DBOS.workflow(name=WORKFLOW_NAME)
+def run_agent_task(task_id: int) -> None:
+    """One durable run. Takes an id, not a context: arguments are serialised.
+
+    Returns nothing. The workflow's value is the `agent_tasks` row it leaves
+    behind, and handing DBOS a SQLModel instance to serialise would make the
+    row's shape part of the queue's payload format for no gain.
+    """
+    settings = get_settings()
+    engine = get_engine(settings)
+
+    with Session(engine) as session:
+        task = session.get(AgentTask, task_id)
+        if task is None or task.status in TASK_TERMINAL_STATUSES:
+            # Deleted, or cancelled while it sat in the queue. Not an error:
+            # `observe` would only halt on the same row a moment later.
+            logger.info("agent task %s is already finished; nothing to run", task_id)
+            return
+        task.workflow_id = DBOS.workflow_id
+        # Recorded to trace a run back to the code that ran it -- NOT to gate
+        # recovery. §7.0: nothing about continuing a run reads this column.
+        task.workflow_version = APPLICATION_VERSION
+        session.add(task)
+        session.commit()
+
+        ctx = ToolContext(
+            task_id=task_id,
+            project_id=task.project_id,
+            user_id=task.user_id,
+            # A factory: the compile tool blocks for minutes and must not hold
+            # a pooled connection while it waits.
+            session_factory=lambda: Session(engine),
+            settings=settings,
+        )
+
+    try:
+        client = build_client(settings)
+    except Exception as error:  # noqa: BLE001
+        # A missing ANTHROPIC_API_KEY is the likely one, and letting it escape
+        # would be the expensive kind of failure: the workflow would land in
+        # DBOS's ERROR state, and because the workflow id is deterministic every
+        # later re-enqueue would return that same errored handle. The task row
+        # would sit non-terminal for ever, holding the project's one active
+        # slot, and fixing the key would not release it. Failing the row instead
+        # says so in the panel and frees the project.
+        logger.exception("agent task %s could not start", task_id)
+        _fail(task_id, ctx, HALT_WORKER.format(
+            error=f"{type(error).__name__}: {error}"))
+        return
+
+    # `run_task` has its own catch-all and returns a finished row on every path,
+    # so there is nothing left here to guard.
+    # ponytail: an exception from DBOS itself (not from the run) still lands the
+    # workflow in ERROR, where the deterministic id stops a retry. Upgrade path
+    # is DBOS.fork_workflow; it needs a reason to exist first.
+    run_task(task_id, client, ctx)
+
+
+def enqueue_task(task_id: int, user_id: int) -> WorkflowHandle[None]:
+    """Hand one task to the queue. Idempotent per task id.
+
+    `queue_partition_key` is the user, which is what makes
+    `partition_concurrency` a PER-USER limit rather than a global one. It is set
+    here and not on the queue because it is a property of the work, not of the
+    queue.
+    """
+    queue = DBOS.retrieve_queue(QUEUE_NAME)
+    if queue is None:
+        raise RuntimeError(
+            f"The {QUEUE_NAME!r} queue is not registered. "
+            "Call register_queue(settings) before DBOS.launch().")
+    with SetWorkflowID(workflow_id_for(task_id),
+                       workflow_id_reuse_policy="return-existing"), \
+            SetEnqueueOptions(queue_partition_key=str(user_id)):
+        return queue.enqueue(run_agent_task, task_id)
+
+
+def start(settings: Settings | None = None) -> Settings:
+    """Bring DBOS up: configure, register the queue, launch.
+
+    In this order, and the order is not cosmetic -- a queue registered after
+    `launch()` is not polled, and `launch()` is also what scans for incomplete
+    workflows left by a dead process and recovers them.
+    """
+    settings = settings or get_settings()
+    DBOS(config=dbos_config(settings))
+    register_queue(settings)
+    DBOS.launch()
+    return settings
+
+
+def main() -> None:  # pragma: no cover - process entrypoint
+    """The agent worker: DBOS consumes the queue, this loop runs the sweep.
+
+    The loop does not poll for work -- DBOS's queue does that on its own
+    threads. All this thread does is the periodic sweep of §7.1, which is why
+    its only interval is `agent_sweep_interval_seconds`.
+    """
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    settings = start()
+    logger.info(
+        "agent worker started, version=%s, per-user concurrency=%s",
+        APPLICATION_VERSION, settings.agent_max_concurrent_per_user)
+
+    # Imported here, not at module import: a worker that cannot sweep should
+    # still run tasks.
+    from src.agent.recovery import sweep_once
+
+    while True:
+        try:
+            sweep_once(settings)
+        except Exception:
+            logger.exception("agent sweep failed")
+        time.sleep(settings.agent_sweep_interval_seconds)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()
