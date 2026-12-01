@@ -12,6 +12,8 @@ those fixtures are the only source of hashes in the suite.
 """
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 from sqlmodel import Session
 
@@ -78,10 +80,15 @@ def test_the_same_call_twice_hashes_the_same(graph_ctx) -> None:
     Two identical reads must agree on both digests. A per-call nonce, a
     timestamp or an id anywhere in the hashed value would pass the test above
     and make every repeat look novel here.
+
+    One read per ITERATION since D14: the same call twice in one iteration now
+    upserts into one row, and it was never two as far as a detector was
+    concerned -- `_without_replays` collapses them. Across iterations is the
+    repeat the digests exist to let the detector see.
     """
     ctx, engine, task_id = graph_ctx
     read_file(ctx, "main.tex")
-    read_file(ctx, "main.tex")
+    read_file(dataclasses.replace(ctx, iteration=1), "main.tex")
 
     with Session(engine) as session:
         first, second = tool_steps_for(session, task_id)

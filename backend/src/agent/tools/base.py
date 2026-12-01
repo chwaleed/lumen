@@ -8,6 +8,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager as ContextManager
 from dataclasses import dataclass
 
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, func, select
 
 from src.agent.models import AgentStep, AgentTask
@@ -152,6 +153,61 @@ def next_seq(session: Session, task_id: int) -> int:
     return 1 if highest is None else int(highest) + 1
 
 
+def _matches(column, value) -> ColumnElement[bool]:
+    """`column = value`, or `column IS NULL` when the value is None.
+
+    Spelled out because neither shorthand works for both: `column == None`
+    renders IS NULL but reads to every later reader as the bug linters flag it
+    as, and `column.is_(value)` renders `IS 'read_file'`, which SQLite accepts
+    and Postgres rejects -- so the dialect the suite runs on would not catch it.
+    """
+    return column.is_(None) if value is None else column == value
+
+
+def _already_recorded(
+    session: Session,
+    task_id: int,
+    *,
+    node: str,
+    iteration: int,
+    tool_name: str | None,
+    tool_args_sha256: str | None,
+) -> AgentStep | None:
+    """This step's existing row, if the iteration being replayed wrote one.
+
+    (iteration, node, tool_name, tool_args_sha256) is what makes two records
+    the same LOGICAL step, and it is not a new invention: `act`'s replay guard
+    keys a guarded compile on (iteration, tool_name, args), and
+    `progress.py:_without_replays` deduplicates the no-progress detectors on
+    exactly that triple. `node` is the fourth field because `plan` and
+    `observe` both leave `tool_name` and the args digest NULL, and the graph
+    routes plan -> act* -> observe -> plan with `observe` owning the increment,
+    so each writes at most one row per iteration.
+
+    `iteration` is in the key and that is the whole safety argument: the same
+    call made again in a LATER iteration was asked after the agent changed
+    something, so it stays a separate row and the repeat detectors can still
+    see the loop. Within ONE iteration a replay and a deliberate duplicate call
+    are indistinguishable -- the model would have to ask the identical question
+    twice in one turn -- and collapsing them is the safe direction, matching
+    what `_without_replays` already decided.
+
+    Ordered by `seq` so a transcript that already carries pre-fix duplicates
+    converges on the first row rather than ping-ponging between them.
+    """
+    return session.exec(
+        select(AgentStep)
+        .where(
+            AgentStep.task_id == task_id,
+            AgentStep.iteration == iteration,
+            AgentStep.node == node,
+            _matches(AgentStep.tool_name, tool_name),
+            _matches(AgentStep.tool_args_sha256, tool_args_sha256),
+        )
+        .order_by(AgentStep.seq)
+    ).first()
+
+
 def record_step(
     session: Session,
     task: AgentTask,
@@ -174,7 +230,15 @@ def record_step(
     duration_ms: int | None = None,
     error: str | None = None,
 ) -> AgentStep:
-    """Append one step. The tool commits; this never does.
+    """Append one step, or refresh the one this step already has. D14.
+
+    Idempotent per logical step, because DBOS replay granularity is one
+    ITERATION and not one step (ADR 0012): a recovered run re-executes the tool
+    calls of the iteration it died in and re-records every one of them. With
+    `seq` as max+1 and nothing else, each re-record claimed a fresh position and
+    the unique index on (task_id, seq) was satisfied by two rows describing one
+    call -- and four of those under the default `AGENT_REPEAT_LIMIT` of 4 are
+    the exact shape `repeated_calls` halts a working run for.
 
     The commit stays with the tool so a step row and whatever it staged land in
     the same transaction -- a crash between them would otherwise leave a step
@@ -188,24 +252,41 @@ def record_step(
     returning different documents with the same line count would then look
     identical.
     """
-    step = AgentStep(
-        task_id=task.id,
-        seq=next_seq(session, task.id),
-        node=node,
-        iteration=iteration,
-        tool_name=tool_name,
-        tool_input=tool_input,
-        tool_output=tool_output,
-        message=message,
-        tool_args_sha256=tool_args_sha256,
-        result_sha256=result_sha256,
-        input_tokens=input_tokens,
-        cache_creation_tokens=cache_creation_tokens,
-        cache_read_tokens=cache_read_tokens,
-        output_tokens=output_tokens,
-        cost_microdollars=cost_microdollars,
-        duration_ms=duration_ms,
-        error=error,
+    step = _already_recorded(
+        session, task.id, node=node, iteration=iteration,
+        tool_name=tool_name, tool_args_sha256=tool_args_sha256,
     )
+    if step is None:
+        # Only a step that has no row yet takes a position. `seq` stays a
+        # derivation rather than becoming a parameter -- the other fix
+        # models.py:129 offers -- because the position of a step is not
+        # something any of the twelve call sites knows: `act` cannot count how
+        # many tools the iteration before it ran, and a deterministic `seq`
+        # computed per caller would be twelve chances to compute it
+        # differently. This is the upsert, keyed on the identity the rest of
+        # the package already keys replays on.
+        step = AgentStep(
+            task_id=task.id,
+            seq=next_seq(session, task.id),
+            node=node,
+            iteration=iteration,
+            tool_name=tool_name,
+            tool_args_sha256=tool_args_sha256,
+        )
+    # Assigned on both paths, so a replay REFRESHES rather than skips: the
+    # re-executed call really ran, and its duration and result are the current
+    # truth. A step that crashed and left `error` set then succeeds on resume,
+    # and the row has to stop claiming the failure.
+    step.tool_input = tool_input
+    step.tool_output = tool_output
+    step.message = message
+    step.result_sha256 = result_sha256
+    step.input_tokens = input_tokens
+    step.cache_creation_tokens = cache_creation_tokens
+    step.cache_read_tokens = cache_read_tokens
+    step.output_tokens = output_tokens
+    step.cost_microdollars = cost_microdollars
+    step.duration_ms = duration_ms
+    step.error = error
     session.add(step)
     return step

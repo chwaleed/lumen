@@ -286,10 +286,11 @@ class TestReplay:
         first one ran. The replay guard is what stops the compile happening
         twice.
 
-        Deliberately NOT asserted: that the transcript has no duplicate
-        (iteration, tool_name, tool_args_sha256). It will -- `seq` is max+1, so
-        a replayed step writes a second row, and the guard stops the side
-        effect rather than the row.
+        Not asserted HERE, but true since Phase 4's D14: the transcript has no
+        duplicate (iteration, node, tool_name, tool_args_sha256) either, because
+        `record_step` now upserts on that identity instead of taking a fresh
+        `seq`. The row is `test_a_replayed_read_file_is_simply_re_executed`'s
+        assertion; this test is about the compile's side effect.
         """
         ctx, engine, task_id = graph_ctx
         ctx = _impatient(ctx)
@@ -312,11 +313,12 @@ class TestReplay:
         assert resumed["tool_results"][-1] == first["tool_results"][-1]
 
     def test_a_replayed_read_file_is_simply_re_executed(self, graph_ctx) -> None:
-        # The guard covers `compile` only, so a resumed read re-executes and
-        # duplicates its row. That is a free identical triple for C10, and the
-        # reason the no-progress detector has to dedupe on (iteration,
-        # tool_name, tool_args_sha256) before counting consecutive repeats --
-        # otherwise one crash-resume manufactures a stall out of ordinary work.
+        # The guard covers `compile` only, so a resumed read really does
+        # re-execute -- and since D14 it re-records into the row it already
+        # wrote rather than appending a second one. Until Phase 4 that was a
+        # free identical triple for C10, which is why `_without_replays` dedupes
+        # on the same key before counting consecutive repeats: one crash-resume
+        # must not manufacture a stall out of ordinary work.
         ctx, engine, task_id = graph_ctx
         state = _state([_call("read_file", {"path": "main.tex"}, id="toolu_r")])
 
@@ -325,8 +327,8 @@ class TestReplay:
 
         with Session(engine) as session:
             steps = tool_steps_for(session, task_id)
-        assert len(steps) == 2
-        assert steps[0].tool_args_sha256 == steps[1].tool_args_sha256
+        assert len(steps) == 1
+        assert steps[0].seq == 1
 
 
 class TestRegistry:
@@ -396,12 +398,18 @@ class TestTheFailurePathLeavesATrace:
 
     def test_four_identical_failures_are_four_rows(self, graph_ctx) -> None:
         # What `repeated_errors` needs to exist in order to fire at all.
+        #
+        # One per ITERATION since D14. Four in one iteration are now one row,
+        # and they always counted as one anyway -- `_without_replays` collapses
+        # them before any detector sees them, because within an iteration a
+        # repeat and a crash-resume replay are indistinguishable. Four
+        # iterations is the shape that actually reaches the brake.
         ctx, engine, task_id = graph_ctx
         call = {"id": "toolu_z", "name": "read_file",
                 "input": {"path": "nope/missing.tex"}}
 
-        for _ in range(4):
-            act(_state([call]), ctx)
+        for iteration in range(4):
+            act(_state([call]), dataclasses.replace(ctx, iteration=iteration))
 
         with Session(engine) as session:
             steps = tool_steps_for(session, task_id)

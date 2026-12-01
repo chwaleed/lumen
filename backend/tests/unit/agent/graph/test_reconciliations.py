@@ -13,6 +13,7 @@ spec edit with no code and therefore no test.
 """
 from __future__ import annotations
 
+import dataclasses
 import gzip
 from pathlib import Path
 
@@ -69,6 +70,11 @@ class TestLocateRecordsEveryPath:
         taken over the positions alone -- or over the `tool_output` summary --
         would make "you have not compiled" and "the index is corrupt" the same
         step. Four of either would then look like four of one.
+
+        One locate per ITERATION since D14: the arguments are identical, so two
+        in one iteration now upsert into one row -- and the detectors only ever
+        compare across iterations anyway, because `_without_replays` collapses
+        within one.
         """
         ctx, engine, task_id = compiled_graph_ctx
         index = (Path(ctx.settings.compile_output_dir) / str(ctx.project_id)
@@ -79,7 +85,7 @@ class TestLocateRecordsEveryPath:
         # Re-gzipped with an empty document: a readable index that simply has
         # no record for page 1, which is the answering path's empty result.
         index.write_bytes(gzip.compress(b"SyncTeX Version:1\n"))
-        locate(ctx, page=1)
+        locate(dataclasses.replace(ctx, iteration=1), page=1)
         index.write_bytes(good)
 
         with Session(engine) as session:
