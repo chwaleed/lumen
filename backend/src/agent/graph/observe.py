@@ -35,7 +35,7 @@ HALT_MAX_COMPILES = "max_compiles: stopped after {used} compiles without finishi
 HALT_MAX_TOKENS = "max_tokens: stopped after {used} tokens without finishing."
 
 
-def _accumulate(session: Session, task: AgentTask) -> None:
+def accumulate(session: Session, task: AgentTask) -> None:
     """Re-total the transcript onto the task row.
 
     SUMMED from `agent_steps` rather than added per call, because Phase 4
@@ -163,7 +163,7 @@ def observe(state: AgentState, ctx: ToolContext) -> dict:
         if task is None:
             raise ToolError("This agent task no longer exists.")
 
-        _accumulate(session, task)
+        accumulate(session, task)
         task.iterations_used += 1
         halt_reason = _halt_reason(task)
 

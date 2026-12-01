@@ -5,6 +5,7 @@ from datetime import timedelta
 
 from sqlmodel import Session, select
 
+from src.agent.graph.observe import accumulate
 from src.agent.graph.state import AgentState
 from src.agent.models import (
     EDIT_PENDING,
@@ -52,6 +53,17 @@ def finalise(state: AgentState, ctx: ToolContext) -> AgentState:
         task = session.get(AgentTask, state["task_id"])
         if task is None:
             raise ToolError("This agent task no longer exists.")
+
+        # The LAST model turn never passed through `observe`: a plan that
+        # returns no tool calls routes straight here, so its tokens, its cost
+        # and the iteration it spent were never totalled onto the row. Every
+        # run therefore under-reported by its final turn -- the turn that
+        # writes the summary -- and `cost_microdollars` is the figure Phase 5's
+        # spend cap reads. Re-totalling is idempotent (it sums `agent_steps`,
+        # which is append-only), so doing it in both places is safe and is the
+        # only way the last turn is ever counted.
+
+        accumulate(session, task)
 
         halt_reason = state.get("halt_reason")
         if task.status == TASK_CANCELLED:
