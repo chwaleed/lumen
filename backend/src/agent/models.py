@@ -117,10 +117,25 @@ class AgentTask(SQLModel, table=True):
 
 
 class AgentStep(SQLModel, table=True):
-    """Append-only transcript. The system of record for what a run did.
+    """The transcript. The system of record for what a run did.
 
-    Nothing updates or deletes a row here. A failed step is a row with `error`
-    set, not a missing row.
+    A failed step is a row with `error` set, not a missing row -- `act` writes
+    it, because a tool that raises rolls back its own transaction and takes its
+    `record_step` with it.
+
+    No longer append-only, and this docstring said so until Phase 4 falsified
+    it twice. Two writers update a row here, both deliberately:
+
+    - a replayed step UPSERTS rather than appending, keyed on
+      `(task_id, iteration, node, tool_name, tool_args_sha256)`, so a recovered
+      iteration re-recording its calls does not grow a second copy of the
+      transcript (see `record_step`);
+    - the sweep NULLS `tool_input`, `tool_output` and `message` on a terminal
+      task past its retention window, keeping the row and every counter. A
+      redaction, not a delete -- §7.1.
+
+    Nothing DELETES a row here, which is the part that still holds, and is what
+    the audit trail and the cost history actually depend on.
     """
 
     __tablename__ = "agent_steps"
@@ -133,9 +148,15 @@ class AgentStep(SQLModel, table=True):
         # checked. `record_step` derives `seq` as max(seq)+1, so a Phase 4 DBOS
         # replay recomputes a FRESH number and inserts a second row for the same
         # logical step; the index is satisfied because the two seqs differ.
-        # Idempotent replay needs the step's position to be an input rather than
-        # a derivation -- `seq` passed in, deterministic per step -- or an upsert
-        # on (task_id, seq). Whoever builds replay owns that choice.
+        #
+        # Settled in Phase 4, and the two options this comment used to offer
+        # turned out not to be independent: an upsert on (task_id, seq) is a
+        # NO-OP while `seq` is still max+1, because the replay upserts into a
+        # position nothing occupies. Identity cannot come from `seq` at all.
+        # `record_step` upserts on (task_id, iteration, node, tool_name,
+        # tool_args_sha256) instead -- the same key `act`'s compile guard and
+        # `progress._without_replays` already used. This index keeps the job it
+        # was always right about: one row per POSITION.
         Index("uq_agent_steps_task_seq", "task_id", "seq", unique=True),
     )
 
