@@ -14,9 +14,9 @@ import { useProjectEditorHook } from "@/app/project/[id]/use-project-editor-hook
  * real run and then hand off to the panel -- which is where the step list, the
  * totals and the review live.
  *
- * With a passage selected it must do the opposite and start nothing: rewriting
- * one sentence is a single AI call, not a plan/act/observe loop with tools and
- * compiles. That case is held for the quick-edit endpoint.
+ * With a passage selected it must do the opposite and start no run at all:
+ * rewriting one sentence is a single AI call, not a plan/act/observe loop with
+ * tools and compiles. That case belongs to `tests/unit/quick-edit`.
  */
 
 const ORIGINAL_BACKOFF = [...POLL_BACKOFF_MS];
@@ -161,23 +161,8 @@ describe("quickSendToAgent", () => {
     expect(editor().aiChatPrompt).toBe("   ");
   });
 
-  it("starts nothing while a passage is selected", async () => {
-    // A selection means a single-call rewrite, which the quick-edit endpoint
-    // will own. A full run for one sentence is far too slow and expensive.
-    withSelection(false);
-    editor().setAiChatPrompt("Rewrite this selection:\nA tighter opening.");
-
-    await quickSendToAgent();
-
-    expect(axiosRequest).not.toHaveBeenCalled();
-    expect(agent().task).toBeNull();
-    expect(editor().activeSidebarTab).toBe("files");
-    // Falls through untouched: the box keeps the prompt and stays open, so the
-    // quick-edit call can pick both up where this leaves off.
-    expect(editor().aiChatPrompt).toBe("Rewrite this selection:\nA tighter opening.");
-    expect(editor().isAiChatExpanded).toBe(true);
-    expect(editor().aiChatHistory).toEqual([]);
-  });
+  // The selected-passage case starts no run at all; it is a single call to the
+  // quick-edit endpoint, covered in `tests/unit/quick-edit`.
 
   it("still starts a run when the cursor is in the editor but nothing is selected", async () => {
     respondToOneShortRun();

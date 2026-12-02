@@ -2,9 +2,11 @@
 
 import { useAgentHook } from "./use-agent-hook";
 import { useProjectEditorHook } from "./use-project-editor-hook";
+import { useQuickEditHook } from "./use-quick-edit-hook";
 
 /**
- * The floating chat's submit: start a real run, then hand off to the panel.
+ * The floating chat's submit: a quick edit when a passage is selected,
+ * otherwise a real run handed off to the panel.
  *
  * Composed here, in neither store, on purpose. The editor store has no business
  * knowing the agent exists and the agent store has no business knowing about
@@ -17,6 +19,7 @@ import { useProjectEditorHook } from "./use-project-editor-hook";
  * reports as its `message` and the panel renders as an alert.
  *
  * Only the no-selection case belongs to the agent. See `hasEditorSelection`.
+ * A cursor with nothing selected is not a passage, so it is a run.
  */
 export async function quickSendToAgent() {
   const editor = useProjectEditorHook.getState();
@@ -27,15 +30,25 @@ export async function quickSendToAgent() {
     return;
   }
 
-  // TODO(quick-edit): a prompt sent while a passage is selected is a single AI
-  // call, not an agent run. A plan/act/observe loop with tools, compiles and an
-  // overlay review is far too slow and expensive to rewrite one sentence, so
-  // this no-ops until the quick-edit endpoint lands rather than starting a run
-  // nobody asked for. Attach that call here: `editorInstance.getSelection()`
-  // gives the range to write the replacement back to, and
-  // `getModel().getValueInRange(selection)` the text to send with the prompt.
-  // Falls through untouched, so the box keeps the prompt and stays open.
-  if (hasEditorSelection()) {
+  // A prompt sent while a passage is selected is a single AI call, not an agent
+  // run: a plan/act/observe loop with tools, compiles and an overlay review is
+  // far too slow and expensive to rewrite one sentence. So this path does not
+  // open the panel and starts no task -- it rewrites the selection in place and
+  // leaves the editor's own undo as the way back.
+  if (editor.editorInstance && hasEditorSelection()) {
+    const activeFile = editor.openFiles.find((file) => file.id === editor.activeFileId);
+    const applied = await useQuickEditHook.getState().run({
+      projectId: editor.projectId,
+      instruction: prompt,
+      editor: editor.editorInstance,
+      path: activeFile?.name,
+    });
+
+    // Only on success: a refused edit leaves the prompt in the box to retry,
+    // next to the message `useQuickEditHook` is now holding.
+    if (applied) {
+      editor.submitAiChatPrompt();
+    }
     return;
   }
 
