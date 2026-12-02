@@ -1,0 +1,453 @@
+import { beforeEach, describe, expect, it } from "bun:test";
+import {
+  axiosRequest,
+  requestedUrls,
+  resetAxiosMock,
+  respondInOrderWithApi,
+  respondWithApi,
+} from "../support/axios-mock";
+import {
+  formatCost,
+  formatDuration,
+  isInFlight,
+  POLL_BACKOFF_MS,
+  POLL_DEADLINE_MS,
+  useAgentHook,
+  type AgentTaskStatus,
+} from "@/app/project/[id]/use-agent-hook";
+
+const ORIGINAL_BACKOFF = [...POLL_BACKOFF_MS];
+const ORIGINAL_DEADLINE = POLL_DEADLINE_MS.value;
+const AGENT_INITIAL = useAgentHook.getState();
+
+function task(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 11,
+    status: "queued" as AgentTaskStatus,
+    mode: "review",
+    prompt: "Tighten chapter 2.",
+    iterations_used: 0,
+    max_iterations: 25,
+    compiles_used: 0,
+    max_compiles: 20,
+    tokens_used: 0,
+    max_tokens: 2_000_000,
+    cost_microdollars: 0,
+    halt_reason: null,
+    summary: null,
+    review_expires_at: null,
+    undo_available: false,
+    created_at: "2026-12-02T10:00:00Z",
+    started_at: null,
+    finished_at: null,
+    ...overrides,
+  };
+}
+
+function step(overrides: Record<string, unknown> = {}) {
+  return {
+    seq: 1,
+    node: "plan",
+    iteration: 1,
+    tool_name: null,
+    message: "Reading the file first.",
+    error: null,
+    duration_ms: 2140,
+    cost_microdollars: 4200,
+    created_at: "2026-12-02T10:00:01Z",
+    ...overrides,
+  };
+}
+
+function file(overrides: Record<string, unknown> = {}) {
+  return {
+    path: "chapters/intro.tex",
+    op: "edit",
+    status: "pending",
+    preview_content: "\\section{Intro}",
+    conflicted: false,
+    drifted: false,
+    ...overrides,
+  };
+}
+
+function noSteps() {
+  return { status: 200, success: true, data: { steps: [], total: 0 } };
+}
+
+describe("useAgentHook", () => {
+  beforeEach(() => {
+    resetAxiosMock();
+    // Both this store and the axios mock are module singletons.
+    useAgentHook.setState(AGENT_INITIAL, true);
+    // Keep the suite fast: the real backoff starts at 800ms.
+    POLL_BACKOFF_MS.splice(0, POLL_BACKOFF_MS.length, ...ORIGINAL_BACKOFF.map(() => 1));
+    POLL_DEADLINE_MS.value = ORIGINAL_DEADLINE;
+  });
+
+  it("defaults to review mode", () => {
+    // An agent that silently rewrites a thesis is not a good first impression.
+    expect(useAgentHook.getState().mode).toBe("review");
+  });
+
+  it("polls a submitted run through to awaiting_review and loads the diff", async () => {
+    respondInOrderWithApi([
+      { status: 201, success: true, data: task({ status: "queued" }) },
+      { status: 200, success: true, data: task({ status: "running", iterations_used: 1 }) },
+      { status: 200, success: true, data: { steps: [step()], total: 1 } },
+      {
+        status: 200,
+        success: true,
+        data: task({
+          status: "awaiting_review",
+          iterations_used: 3,
+          compiles_used: 1,
+          cost_microdollars: 18811,
+          review_expires_at: "2026-12-04T17:38:16Z",
+        }),
+      },
+      { status: 200, success: true, data: { steps: [step({ seq: 2, node: "act" })], total: 2 } },
+      { status: 200, success: true, data: { files: [file()] } },
+    ]);
+
+    useAgentHook.getState().setPrompt("Tighten chapter 2.");
+    await useAgentHook.getState().submit("7");
+
+    const state = useAgentHook.getState();
+    expect(state.task?.status).toBe("awaiting_review");
+    expect(state.steps.map((row) => row.seq)).toEqual([1, 2]);
+    expect(state.files).toHaveLength(1);
+    // The prompt box is cleared on submit, not on completion.
+    expect(state.prompt).toBe("");
+  });
+
+  it("keeps running totals from the task rather than counting steps itself", async () => {
+    respondInOrderWithApi([
+      { status: 201, success: true, data: task() },
+      {
+        status: 200,
+        success: true,
+        data: task({
+          status: "completed",
+          iterations_used: 4,
+          compiles_used: 2,
+          cost_microdollars: 18811,
+        }),
+      },
+      noSteps(),
+    ]);
+
+    useAgentHook.getState().setPrompt("Fix the bibliography.");
+    await useAgentHook.getState().submit("7");
+
+    const task_ = useAgentHook.getState().task;
+    expect(task_?.iterations_used).toBe(4);
+    expect(task_?.compiles_used).toBe(2);
+    expect(formatCost(task_!.cost_microdollars)).toBe("$0.0188");
+  });
+
+  it("stops polling once the run is no longer in flight", async () => {
+    respondInOrderWithApi([
+      { status: 201, success: true, data: task() },
+      { status: 200, success: true, data: task({ status: "completed" }) },
+      noSteps(),
+    ]);
+
+    useAgentHook.getState().setPrompt("Rename the figure labels.");
+    await useAgentHook.getState().submit("7");
+
+    // POST, one poll, one step page -- and nothing more. A terminal status that
+    // is not `awaiting_review` has no diff to fetch either.
+    expect(axiosRequest.mock.calls.length).toBe(3);
+    expect(requestedUrls().some((url) => url.includes("/diff"))).toBe(false);
+  });
+
+  it("treats awaiting_review as still holding the slot, but not as in flight", () => {
+    // The two are different questions: the project is still locked, yet no
+    // further steps are coming, so polling must stop.
+    expect(isInFlight("awaiting_review")).toBe(false);
+    expect(isInFlight("running")).toBe(true);
+    expect(isInFlight("queued")).toBe(true);
+    expect(isInFlight("completed")).toBe(false);
+  });
+
+  it("pages steps from what it already holds", async () => {
+    respondInOrderWithApi([
+      { status: 201, success: true, data: task() },
+      { status: 200, success: true, data: task({ status: "running" }) },
+      { status: 200, success: true, data: { steps: [step(), step({ seq: 2 })], total: 2 } },
+      { status: 200, success: true, data: task({ status: "completed" }) },
+      { status: 200, success: true, data: { steps: [step({ seq: 3 })], total: 3 } },
+    ]);
+
+    useAgentHook.getState().setPrompt("Add a results table.");
+    await useAgentHook.getState().submit("7");
+
+    const stepUrls = requestedUrls().filter((url) => url.includes("/steps"));
+    expect(stepUrls[0]).toContain("offset=0");
+    // The transcript is append-only, so the second page asks for what is new.
+    expect(stepUrls[1]).toContain("offset=2");
+    expect(useAgentHook.getState().steps).toHaveLength(3);
+  });
+
+  it("refuses a second submit while a run still holds the slot", async () => {
+    useAgentHook.setState({ task: task({ status: "awaiting_review" }), prompt: "again" });
+
+    await useAgentHook.getState().submit("7");
+
+    // The server answers 409 anyway; not asking keeps the panel from flashing
+    // an error it already knows the answer to.
+    expect(axiosRequest.mock.calls.length).toBe(0);
+  });
+
+  it("surfaces a refused submission instead of polling nothing", async () => {
+    respondWithApi(429, {
+      success: false,
+      message: "You have used your agent budget for today.",
+      data: null,
+    });
+
+    useAgentHook.getState().setPrompt("Rewrite the abstract.");
+    await useAgentHook.getState().submit("7");
+
+    const state = useAgentHook.getState();
+    expect(state.task).toBeNull();
+    expect(state.message).toContain("agent budget");
+    expect(state.busy).toBe(false);
+  });
+
+  it("does nothing on an empty prompt", async () => {
+    useAgentHook.getState().setPrompt("   ");
+    await useAgentHook.getState().submit("7");
+    expect(axiosRequest.mock.calls.length).toBe(0);
+  });
+
+  it("cancels a running run", async () => {
+    useAgentHook.setState({ task: task({ status: "running" }) });
+    respondWithApi(200, { success: true, data: task({ status: "cancelled" }) });
+
+    await useAgentHook.getState().cancel("7");
+
+    expect(useAgentHook.getState().task?.status).toBe("cancelled");
+    expect(requestedUrls()[0]).toBe("/api/projects/7/agent/tasks/11/cancel");
+  });
+
+  it("keeps the current status when cancelling is refused", async () => {
+    useAgentHook.setState({ task: task({ status: "running" }) });
+    respondWithApi(409, { success: false, message: "This run already finished.", data: null });
+
+    await useAgentHook.getState().cancel("7");
+
+    const state = useAgentHook.getState();
+    expect(state.task?.status).toBe("running");
+    expect(state.message).toContain("already finished");
+  });
+
+  it("stops polling a run that a newer one superseded", async () => {
+    respondInOrderWithApi([
+      { status: 201, success: true, data: task({ id: 11 }) },
+      { status: 200, success: true, data: task({ id: 11, status: "running" }) },
+    ]);
+
+    useAgentHook.getState().setPrompt("Check the citations.");
+    const inFlight = useAgentHook.getState().submit("7");
+
+    await new Promise<void>((resolve) => {
+      const unsubscribe = useAgentHook.subscribe((state) => {
+        if (state.task?.id === 11) {
+          unsubscribe();
+          resolve();
+        }
+      });
+    });
+    useAgentHook.setState({ task: task({ id: 99, status: "running" }) });
+    await inFlight;
+
+    // The loop saw a different task id and abandoned its own rather than
+    // writing a stale status over the newer run.
+    expect(useAgentHook.getState().task?.id).toBe(99);
+  });
+
+  it("gives up rather than watching a run for ever", async () => {
+    POLL_DEADLINE_MS.value = 0;
+    respondInOrderWithApi([
+      { status: 201, success: true, data: task() },
+      { status: 200, success: true, data: task({ status: "running" }) },
+    ]);
+
+    useAgentHook.getState().setPrompt("Expand the related work.");
+    await useAgentHook.getState().submit("7");
+
+    expect(useAgentHook.getState().message).toContain("Stopped watching");
+  });
+
+  it("rides out a dropped poll instead of abandoning the run", async () => {
+    respondInOrderWithApi([
+      { status: 201, success: true, data: task() },
+      { status: 502, success: false, message: "Unable to reach the service." },
+      { status: 200, success: true, data: task({ status: "completed" }) },
+      noSteps(),
+    ]);
+
+    useAgentHook.getState().setPrompt("Number the equations.");
+    await useAgentHook.getState().submit("7");
+
+    expect(useAgentHook.getState().task?.status).toBe("completed");
+    expect(useAgentHook.getState().message).toBeNull();
+  });
+
+  it("stops at once when the run is gone", async () => {
+    respondInOrderWithApi([
+      { status: 201, success: true, data: task() },
+      { status: 404, success: false, message: "Agent task not found." },
+    ]);
+
+    useAgentHook.getState().setPrompt("Fix the margins.");
+    await useAgentHook.getState().submit("7");
+
+    expect(useAgentHook.getState().message).toContain("not found");
+  });
+
+  describe("review", () => {
+    it("re-reads the task and the diff after accepting", async () => {
+      useAgentHook.setState({
+        task: task({ status: "awaiting_review" }),
+        files: [file()],
+      });
+      respondInOrderWithApi([
+        { status: 200, success: true, data: [{ path: "chapters/intro.tex", status: "applied" }] },
+        {
+          status: 200,
+          success: true,
+          data: task({ status: "completed", undo_available: true }),
+        },
+        { status: 200, success: true, data: { files: [file({ status: "applied" })] } },
+      ]);
+
+      await useAgentHook.getState().accept("7");
+
+      const state = useAgentHook.getState();
+      // The undo affordance exists only because the refreshed task says so.
+      expect(state.task?.undo_available).toBe(true);
+      expect(state.files[0].status).toBe("applied");
+      expect(requestedUrls()[0]).toBe("/api/projects/7/agent/tasks/11/accept");
+    });
+
+    it("sends only the named path for a per-file accept", async () => {
+      useAgentHook.setState({ task: task({ status: "awaiting_review" }) });
+      respondInOrderWithApi([
+        { status: 200, success: true, data: [] },
+        { status: 200, success: true, data: task({ status: "awaiting_review" }) },
+        { status: 200, success: true, data: { files: [] } },
+      ]);
+
+      await useAgentHook.getState().accept("7", ["chapters/intro.tex"]);
+
+      expect(axiosRequest.mock.calls[0][0]?.data).toEqual({
+        paths: ["chapters/intro.tex"],
+      });
+    });
+
+    it("surfaces a refused accept and leaves the diff alone", async () => {
+      useAgentHook.setState({
+        task: task({ status: "awaiting_review" }),
+        files: [file({ conflicted: true })],
+      });
+      respondWithApi(409, {
+        success: false,
+        message: "chapters/intro.tex changed since the agent read it.",
+        data: null,
+      });
+
+      await useAgentHook.getState().accept("7");
+
+      const state = useAgentHook.getState();
+      expect(state.message).toContain("changed since");
+      expect(state.files[0].conflicted).toBe(true);
+      expect(state.busy).toBe(false);
+    });
+
+    it("restores the files on undo", async () => {
+      useAgentHook.setState({ task: task({ status: "completed", undo_available: true }) });
+      respondInOrderWithApi([
+        { status: 200, success: true, data: [{ path: "chapters/intro.tex", status: "applied" }] },
+        { status: 200, success: true, data: task({ status: "completed", undo_available: false }) },
+        { status: 200, success: true, data: { files: [] } },
+      ]);
+
+      await useAgentHook.getState().undo("7");
+
+      expect(requestedUrls()[0]).toBe("/api/projects/7/agent/tasks/11/undo");
+      // Undo is offered once: the snapshot it restores from is now the content.
+      expect(useAgentHook.getState().task?.undo_available).toBe(false);
+    });
+  });
+
+  describe("loadLatest", () => {
+    it("picks up a run sitting in review so a reload does not hide the diff", async () => {
+      respondInOrderWithApi([
+        {
+          status: 200,
+          success: true,
+          data: [task({ status: "awaiting_review", review_expires_at: "2026-12-04T17:38:16Z" })],
+        },
+        { status: 200, success: true, data: { steps: [step()], total: 1 } },
+        { status: 200, success: true, data: { files: [file({ drifted: true })] } },
+      ]);
+
+      await useAgentHook.getState().loadLatest("7");
+
+      const state = useAgentHook.getState();
+      expect(state.task?.status).toBe("awaiting_review");
+      expect(state.task?.review_expires_at).toBe("2026-12-04T17:38:16Z");
+      // Drift is carried through as data, not filtered out: the panel shows it
+      // as a warning and still lets the file be accepted.
+      expect(state.files[0].drifted).toBe(true);
+    });
+
+    it("resumes polling a run that is still going", async () => {
+      respondInOrderWithApi([
+        { status: 200, success: true, data: [task({ status: "running" })] },
+        { status: 200, success: true, data: { steps: [step()], total: 1 } },
+        { status: 200, success: true, data: task({ status: "completed" }) },
+        noSteps(),
+      ]);
+
+      await useAgentHook.getState().loadLatest("7");
+
+      expect(useAgentHook.getState().task?.status).toBe("completed");
+    });
+
+    it("does nothing when the project has never run the agent", async () => {
+      respondWithApi(200, { success: true, data: [] });
+
+      await useAgentHook.getState().loadLatest("7");
+
+      expect(useAgentHook.getState().task).toBeNull();
+    });
+
+    it("leaves a run started in this tab alone", async () => {
+      useAgentHook.setState({ task: task({ id: 99, status: "running" }) });
+
+      await useAgentHook.getState().loadLatest("7");
+
+      expect(useAgentHook.getState().task?.id).toBe(99);
+      expect(axiosRequest).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("formatting", () => {
+    it("shows microdollars as currency", () => {
+      // The contract sends `cost_microdollars`; nobody reads microdollars.
+      expect(formatCost(18811)).toBe("$0.0188");
+      expect(formatCost(0)).toBe("$0.00");
+      expect(formatCost(5_000_000)).toBe("$5.00");
+    });
+
+    it("shows a step duration at a readable scale", () => {
+      expect(formatDuration(740)).toBe("740ms");
+      expect(formatDuration(2140)).toBe("2.1s");
+      expect(formatDuration(null)).toBe("");
+    });
+  });
+});
