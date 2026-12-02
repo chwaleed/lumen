@@ -26,6 +26,8 @@ from collections.abc import Callable
 from datetime import timedelta
 
 from langgraph.graph import END, START, StateGraph
+from sqlalchemy import func
+from sqlmodel import select
 
 from src.agent.graph import nodes
 from src.agent.graph.state import AgentState
@@ -33,6 +35,7 @@ from src.agent.models import (
     TASK_FAILED,
     TASK_RUNNING,
     TASK_TERMINAL_STATUSES,
+    AgentStep,
     AgentTask,
 )
 from src.agent.tools.base import ToolContext, ToolError
@@ -163,8 +166,37 @@ def build_graph(ctx: ToolContext, client):
     return graph.compile()
 
 
-def _start(task_id: int, ctx: ToolContext) -> str:
-    """Mark the run started and return the prompt the first turn asks.
+def _resume_iteration(session, task_id: int) -> int:
+    """Where this run's transcript leaves off, so a resume does not land on it.
+
+    `record_step` upserts on `(task_id, iteration, node, tool_name,
+    tool_args_sha256)`, which is right and is Phase 4's D14: an iteration
+    LangGraph re-executes from the top must leave one row per step, not four.
+    But a crashed-and-recovered run is not that. There is no checkpointer, so
+    the recovered run does not replay the iteration it died in -- it starts a
+    fresh conversation from the task's prompt, and its turns are NEW turns.
+    Numbering them from zero therefore upserts them over the pre-crash ones,
+    and the prices go with the rows: observed live as 8 model calls leaving 5
+    priced rows and a task row 35% under its real spend, which is the figure
+    §6.1's daily cap is summed from.
+
+    So the next iteration, not the one that looks incomplete. Continuing it
+    would be correct only if the work were being replayed, and the thing that
+    replays within an iteration is LangGraph, in-process, where `iteration` is
+    the same number already. §7 says a resume rebuilds its position from
+    `agent_tasks` and `agent_steps`; this is that, for the one field that was
+    being reset instead.
+
+    A fresh run has no rows and starts at 0.
+    """
+    highest = session.exec(
+        select(func.max(AgentStep.iteration)).where(AgentStep.task_id == task_id)
+    ).one()
+    return 0 if highest is None else highest + 1
+
+
+def _start(task_id: int, ctx: ToolContext) -> tuple[str, int]:
+    """Mark the run started and return the prompt and the iteration to resume at.
 
     `deadline_at` is derived HERE when it is NULL, because nothing else sets
     it: the column is snapshotted at submit, which is Phase 5, so in a Phase 4
@@ -187,9 +219,10 @@ def _start(task_id: int, ctx: ToolContext) -> str:
             task.deadline_at = utc_now() + timedelta(
                 seconds=ctx.settings.agent_max_wall_seconds)
         prompt = task.prompt
+        iteration = _resume_iteration(session, task_id)
         session.add(task)
         session.commit()
-    return prompt
+    return prompt, iteration
 
 
 def _fail(task_id: int, ctx: ToolContext, halt_reason: str) -> None:
@@ -223,14 +256,18 @@ def run_task(task_id: int, client, ctx: ToolContext) -> AgentTask:
     active task per project, so a row left `running` locks the project out of
     submitting another until a human edits the database.
     """
+    prompt, iteration = _start(task_id, ctx)
     state: AgentState = {
         "task_id": task_id,
-        "iteration": 0,
+        # Where `agent_steps` leaves off, NOT zero: a recovered run that
+        # re-enters an iteration the transcript already holds upserts its own
+        # history away, cost included. See `_resume_iteration`.
+        "iteration": iteration,
         # The task's own prompt, as the first user turn. SYSTEM_PROMPT is
         # deliberately NOT a message: `plan` sends it as the `system`
         # parameter, where it renders ahead of every turn and carries its own
         # cache breakpoint. A copy in messages[0] would be paid for twice.
-        "messages": [{"role": "user", "content": _start(task_id, ctx)}],
+        "messages": [{"role": "user", "content": prompt}],
         "pending_tool_calls": [],
         "tool_results": [],
         "halt_reason": None,

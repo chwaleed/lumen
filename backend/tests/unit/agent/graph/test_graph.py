@@ -304,3 +304,119 @@ def test_every_node_kind_appears_in_the_transcript(graph_ctx):
     with Session(engine) as session:
         nodes = {step.node for step in steps_for(session, task_id)}
     assert nodes == {"plan", "tool", "observe", "finalise"}
+
+
+# ---------------------------------------------------------------------------
+# B2: a recovered run must not re-enter an iteration the transcript already
+# holds. `record_step` upserts on (task_id, iteration, node, tool_name,
+# tool_args_sha256) -- deliberately, so a replayed iteration is one row and not
+# four (D14) -- so resuming at iteration 0 OVERWRITES the pre-crash turns and
+# their prices. Observed live on task 18: 8 model calls, 5 priced rows,
+# 31,984 of ~49,355 real microdollars on the row `budget.py` sums for the
+# daily cap.
+# ---------------------------------------------------------------------------
+
+# The live figures from task 18, so the arithmetic below is the one that was
+# actually wrong rather than a round number chosen to make it work.
+_PRE_CRASH_COSTS = (10_000, 7_000, 371)
+
+
+def _crashed_transcript(engine, task_id: int) -> int:
+    """Seed the rows a process death mid-iteration-2 would leave behind.
+
+    Priced `plan` rows at iterations 0, 1 and 2, a tool row beside each, and
+    an `observe` row for the two iterations that CLOSED -- iteration 2 has
+    none, because the worker was killed inside it. That asymmetry is the shape
+    `run_task` has to resume from, and the whole reason a resume cannot assume
+    the transcript ends on an iteration boundary.
+
+    Returns the total already spent.
+    """
+    from src.agent.tools.base import record_step
+
+    with Session(engine) as session:
+        task = session.get(AgentTask, task_id)
+        for iteration, cost in enumerate(_PRE_CRASH_COSTS):
+            record_step(session, task, node="plan", iteration=iteration,
+                        output_tokens=100, cost_microdollars=cost)
+            record_step(session, task, node="tool", iteration=iteration,
+                        tool_name="read_file", tool_args_sha256=f"sha-{iteration}",
+                        tool_input={"path": "main.tex"})
+            if iteration < len(_PRE_CRASH_COSTS) - 1:
+                record_step(session, task, node="observe", iteration=iteration)
+        task.status = TASK_RUNNING
+        task.started_at = utc_now()
+        task.iterations_used = len(_PRE_CRASH_COSTS)
+        task.cost_microdollars = sum(_PRE_CRASH_COSTS)
+        session.add(task)
+        session.commit()
+    return sum(_PRE_CRASH_COSTS)
+
+
+def _priced_plan_rows(session, task_id: int) -> list[tuple[int, int]]:
+    """(seq, cost) for every `plan` row, which is one per model call."""
+    return [(step.seq, step.cost_microdollars or 0)
+            for step in steps_for(session, task_id) if step.node == "plan"]
+
+
+def test_a_recovered_run_does_not_overwrite_the_pre_crash_transcript(graph_ctx):
+    ctx, engine, task_id = graph_ctx
+    _crashed_transcript(engine, task_id)
+    with Session(engine) as session:
+        before = _priced_plan_rows(session, task_id)
+
+    run_graph(StubModel([stub_response(text="done", output_tokens=1200)]), ctx)
+
+    with Session(engine) as session:
+        after = _priced_plan_rows(session, task_id)
+    # §10: `agent_steps` is the system of record and nothing removes a row from
+    # it. A resumed iteration 0 upserting over seq 1 removes one in all but
+    # name -- the row survives carrying the WRONG turn's price.
+    assert after[:len(before)] == before
+    assert len(after) == len(before) + 1
+
+
+def test_a_recovered_run_charges_every_turn_it_made(graph_ctx):
+    ctx, engine, task_id = graph_ctx
+    spent_before = _crashed_transcript(engine, task_id)
+
+    task = run_graph(
+        StubModel([stub_response(text="done", output_tokens=1200)]), ctx)
+
+    with Session(engine) as session:
+        rows = _priced_plan_rows(session, task_id)
+    resumed = rows[-1][1]
+    assert resumed > 0, "the stub turn has to cost something to be countable"
+    # `budget.spent_microdollars` sums this column for §6.1's daily cap, so an
+    # under-report here lets a user spend past the cap.
+    assert task.cost_microdollars == spent_before + resumed
+
+
+def test_a_recovered_run_resumes_after_the_last_iteration(graph_ctx):
+    """The next iteration, not the one it died in.
+
+    There is no checkpointer, so a recovered run does not REPLAY iteration 2 --
+    it starts a fresh conversation from the first user turn. Its turns are new
+    turns, and giving them the crashed iteration's number would upsert them
+    straight over it. Continuing an incomplete iteration is the right move
+    only when the work is being replayed, which is the in-process case D14
+    already covers.
+    """
+    ctx, engine, task_id = graph_ctx
+    _crashed_transcript(engine, task_id)
+
+    run_graph(StubModel([stub_response(text="done", output_tokens=1200)]), ctx)
+
+    with Session(engine) as session:
+        plans = [s for s in steps_for(session, task_id) if s.node == "plan"]
+    assert plans[-1].iteration == len(_PRE_CRASH_COSTS)
+
+
+def test_a_fresh_run_still_starts_at_iteration_zero(graph_ctx):
+    # No transcript, nothing to resume from.
+    ctx, engine, task_id = graph_ctx
+
+    run_graph(StubModel([stub_response(text="done")]), ctx)
+
+    with Session(engine) as session:
+        assert steps_for(session, task_id)[0].iteration == 0
