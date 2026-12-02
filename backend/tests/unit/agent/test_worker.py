@@ -379,3 +379,72 @@ def test_a_worker_that_cannot_build_a_client_fails_the_task(
         assert task.finished_at is not None
         assert task.halt_reason.startswith("worker:")
         assert "ANTHROPIC_API_KEY" in task.halt_reason
+
+
+# --- B1: submit enqueues from a process that has no DBOS --------------------
+
+def test_submit_enqueues_without_a_launched_dbos(
+        worker_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B1. The API process never launches DBOS, so the in-process enqueue
+    always raised `No DBOS was created yet` and `_enqueue` swallowed it -- the
+    sweep's stranded re-enqueue was the only thing that ever started a run, and
+    a user waited up to `AGENT_SWEEP_INTERVAL_SECONDS` for it (measured: 3m36s).
+
+    Asserted through `service._enqueue`, which is the seam submit calls, so a
+    fix that only works when DBOS is launched cannot pass.
+    """
+    from src.agent import service
+
+    built: list[dict] = []
+    sent: list[tuple[dict, tuple]] = []
+
+    class _Client:
+        def __init__(self, **kwargs) -> None:
+            built.append(kwargs)
+
+        def enqueue(self, options, *args):
+            sent.append((options, args))
+            return SimpleNamespace(workflow_id=options["workflow_id"])
+
+    monkeypatch.setattr(worker, "DBOSClient", _Client)
+    monkeypatch.setattr(worker, "_client", None)
+    monkeypatch.setattr(worker, "get_settings", lambda: worker_settings)
+
+    service._enqueue(SimpleNamespace(id=41, user_id=7))
+
+    assert len(sent) == 1, "nothing reached the queue"
+    options, args = sent[0]
+    assert args == (41,)
+    assert options["queue_name"] == worker.QUEUE_NAME
+    assert options["workflow_name"] == worker.WORKFLOW_NAME
+    # The partition key is what makes `partition_concurrency` per-user.
+    assert options["queue_partition_key"] == "7"
+    # The same deterministic id the sweep's re-enqueue uses, with the same
+    # policy: an enqueue here and a later re-enqueue must not produce two runs.
+    assert options["workflow_id"] == worker.workflow_id_for(41)
+    assert options["workflow_id_reuse_policy"] == "return-existing"
+    # Pinned, not left NULL: the worker dequeues its own version, and a NULL
+    # version is only picked up while it happens to be the latest registered.
+    assert options["app_version"] == worker.APPLICATION_VERSION
+
+    # One client, pointed at Lumen's own database and DBOS's schema in it.
+    assert len(built) == 1
+    assert built[0]["system_database_url"] == worker_settings.database_url
+    assert built[0]["dbos_system_schema"] == worker.DBOS_SYSTEM_SCHEMA
+    assert built[0]["application_name"] == worker.DBOS_APP_NAME
+
+
+def test_a_client_that_cannot_enqueue_leaves_the_task_for_the_sweep(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The swallow stays. The row is committed and `queued`; raising would turn
+    a submit that already succeeded into a 500, and the sweep re-enqueues a
+    stranded non-terminal task on its next pass.
+    """
+    from src.agent import service
+
+    def _unreachable(task_id: int, user_id: int) -> None:
+        raise RuntimeError("system database is unreachable")
+
+    monkeypatch.setattr(worker, "client_enqueue_task", _unreachable)
+
+    service._enqueue(SimpleNamespace(id=42, user_id=7))

@@ -20,7 +20,16 @@ from __future__ import annotations
 import logging
 import time
 
-from dbos import DBOS, DBOSConfig, Queue, SetEnqueueOptions, SetWorkflowID, WorkflowHandle
+from dbos import (
+    DBOS,
+    DBOSClient,
+    DBOSConfig,
+    EnqueueOptions,
+    Queue,
+    SetEnqueueOptions,
+    SetWorkflowID,
+    WorkflowHandle,
+)
 from sqlmodel import Session
 
 # `_fail` and not a copy of it: it already guards on `finished_at` rather than
@@ -188,6 +197,57 @@ def enqueue_task(task_id: int, user_id: int) -> WorkflowHandle[None]:
                        workflow_id_reuse_policy="return-existing"), \
             SetEnqueueOptions(queue_partition_key=str(user_id)):
         return queue.enqueue(run_agent_task, task_id)
+
+
+# One client per process, built on first use. It holds a small connection pool
+# to the system database, so building one per submit would be a pool per
+# request. None until then: the worker never touches this path.
+_client: DBOSClient | None = None
+
+
+def client_enqueue_task(task_id: int, user_id: int) -> str:
+    """Hand one task to the queue from a process that never launched DBOS.
+
+    `enqueue_task` above needs a launched DBOS, and only the worker launches
+    one: called in the API it raises "No DBOS was created yet", which submit
+    then swallowed -- so the sweep's stranded re-enqueue was the only thing
+    that had ever started a run, and a submit waited up to a whole
+    `AGENT_SWEEP_INTERVAL_SECONDS` to begin (measured: 3m36s and 2m19s).
+
+    `DBOSClient` is DBOS's supported answer to exactly this shape -- enqueue
+    from a web server, execute in a worker. It talks only to the system
+    database and registers no workflow code, so the API still never hosts a
+    runtime, imports no graph and runs no recovery.
+
+    Two options are load-bearing and neither is the client's default:
+
+    - `app_version` is pinned to this module's `APPLICATION_VERSION`. Left
+      unset the row's version is NULL, which the queue poller dequeues only
+      while the running version happens to be the latest registered one.
+    - `workflow_id` is `workflow_id_for(task_id)` under the same
+      "return-existing" policy the in-process enqueue uses, which is what keeps
+      an enqueue here and a later sweep re-enqueue from producing two runs of
+      one task.
+    """
+    global _client
+    if _client is None:
+        settings = get_settings()
+        # Connects on construction, so a failure surfaces to `_enqueue`'s
+        # swallow-and-log rather than being cached as a broken client.
+        _client = DBOSClient(
+            system_database_url=settings.database_url,
+            dbos_system_schema=DBOS_SYSTEM_SCHEMA,
+            application_name=DBOS_APP_NAME,
+        )
+    options: EnqueueOptions = {
+        "workflow_name": WORKFLOW_NAME,
+        "queue_name": QUEUE_NAME,
+        "workflow_id": workflow_id_for(task_id),
+        "workflow_id_reuse_policy": "return-existing",
+        "app_version": APPLICATION_VERSION,
+        "queue_partition_key": str(user_id),
+    }
+    return _client.enqueue(options, task_id).workflow_id
 
 
 def start(settings: Settings | None = None) -> Settings:

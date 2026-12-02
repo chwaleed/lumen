@@ -88,6 +88,13 @@ def _enqueue(task: AgentTask) -> None:
     API process neither launches it nor needs it to answer a request -- the
     worker runs on the host, where it can reach the Docker socket.
 
+    `client_enqueue_task` and not `enqueue_task` for that same reason: the
+    in-process enqueue needs a launched DBOS, so here it raised on every
+    submit ever made and this function logged it and moved on. The sweep was
+    doing all the work and a user watched `queued` for minutes. The client
+    writes the queue row over the system database instead, which needs no
+    runtime in this process.
+
     A failed enqueue is logged, not raised. The task row is already committed,
     `queued`, and visible in the panel, and the sweep re-enqueues a stranded
     non-terminal task on its next pass rather than failing it. Raising would
@@ -98,9 +105,9 @@ def _enqueue(task: AgentTask) -> None:
     module-level name instead of inline.
     """
     try:
-        from src.agent.worker import enqueue_task
+        from src.agent.worker import client_enqueue_task
 
-        enqueue_task(task.id, task.user_id)
+        client_enqueue_task(task.id, task.user_id)
     except Exception:  # noqa: BLE001 - the sweep is the backstop
         logger.exception("could not enqueue agent task %s; left for the sweep", task.id)
 
