@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { Download, Loader2, Moon, Play, Save, Sparkles, Sun } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -40,10 +41,15 @@ export function EditorTopBar() {
     <TooltipProvider>
       <header className="flex h-14 items-center justify-between border-b bg-card px-4">
         <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2 text-primary">
-            <Sparkles className="size-5" />
-            <span className="text-lg font-semibold tracking-tight">TexAI</span>
-          </div>
+          <TooltipAction label="Back to projects">
+            <Link
+              href="/projects"
+              className="flex items-center gap-2 text-primary hover:opacity-80"
+            >
+              <Sparkles className="size-5" />
+              <span className="text-lg font-semibold tracking-tight">TexAI</span>
+            </Link>
+          </TooltipAction>
 
           <TopBarMenus />
         </div>
