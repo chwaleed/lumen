@@ -40,7 +40,12 @@ export function FloatingAiChat({
       }`}
     >
       {!expanded ? (
-        <Button size="icon" className="size-12 rounded-full" onClick={onExpand}>
+        <Button
+          size="icon"
+          aria-label="Ask AI"
+          className="size-12 rounded-full"
+          onClick={onExpand}
+        >
           <Sparkles className="size-5" />
         </Button>
       ) : (
@@ -62,7 +67,13 @@ export function FloatingAiChat({
 
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon" className="size-8 rounded-full" disabled={history.length === 0}>
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="Prompt history"
+                className="size-8 rounded-full"
+                disabled={history.length === 0}
+              >
                 <History className="size-4" />
               </Button>
             </DropdownMenuTrigger>
@@ -83,10 +94,21 @@ export function FloatingAiChat({
             </DropdownMenuContent>
           </DropdownMenu>
 
-          <Button size="icon" className="size-8 rounded-full" onClick={onSubmit}>
+          <Button
+            size="icon"
+            aria-label="Send to agent"
+            className="size-8 rounded-full"
+            onClick={onSubmit}
+          >
             <ArrowUp className="size-4" />
           </Button>
-          <Button variant="ghost" size="icon" className="size-8 rounded-full" onClick={onCollapse}>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Close AI chat"
+            className="size-8 rounded-full"
+            onClick={onCollapse}
+          >
             <X className="size-4" />
           </Button>
         </div>
