@@ -13,9 +13,13 @@ from datetime import timedelta
 
 from sqlmodel import Session, select
 
+from src.agent.apply import undo_available
 from src.agent.graph.finalise import finalise
 from src.agent.models import (
+    EDIT_APPLIED,
+    EDIT_PENDING,
     EDIT_REJECTED,
+    MODE_AUTO,
     TASK_AWAITING_REVIEW,
     TASK_CANCELLED,
     TASK_COMPLETED,
@@ -24,6 +28,8 @@ from src.agent.models import (
     AgentTask,
 )
 from src.agent.tools import edit_file
+from src.file_entries.models import FileEntry
+from src.file_snapshots.models import FileSnapshot
 from tests.unit.agent.graph.conftest import steps_for
 
 CEILING = "Stopped after 25 iterations without finishing."
@@ -142,6 +148,138 @@ class TestC9:
         finalise(_state(task_id), ctx)
 
         assert _reload(engine, task_id).status == TASK_FAILED
+
+
+class TestAutoMode:
+    """`mode=auto` applies its own overlay instead of asking.
+
+    Every one of these failed before the fix for the same reason: `mode` was
+    written at submit, returned by the route and read by nothing at all, so
+    `finalise` chose the status purely on whether edits were staged and the
+    panel's Auto button behaved exactly like Review.
+    """
+
+    def test_auto_applies_without_asking(self, graph_ctx) -> None:
+        ctx, engine, task_id = graph_ctx
+        with Session(engine) as session:
+            task = session.get(AgentTask, task_id)
+            task.mode = MODE_AUTO
+            session.add(task)
+            session.commit()
+        edit_file(ctx, "main.tex", "opening", "first")
+
+        finalise(_state(task_id, halt_reason=None), ctx)
+
+        task = _reload(engine, task_id)
+        assert task.status == TASK_COMPLETED
+        assert task.review_expires_at is None
+
+    def test_the_text_really_reaches_the_project(self, graph_ctx) -> None:
+        """Asserted on the project's own content, not on a status.
+
+        A status of `completed` is what the OLD code produced too for a run
+        with nothing staged, so only the file proves the overlay was applied.
+        """
+        ctx, engine, task_id = graph_ctx
+        with Session(engine) as session:
+            task = session.get(AgentTask, task_id)
+            task.mode = MODE_AUTO
+            project_id = task.project_id
+            session.add(task)
+            session.commit()
+        edit_file(ctx, "main.tex", "opening", "first")
+
+        finalise(_state(task_id, halt_reason=None), ctx)
+
+        with Session(engine) as session:
+            entry = session.exec(
+                select(FileEntry).where(
+                    FileEntry.project_id == project_id,
+                    FileEntry.name == "main.tex",
+                )
+            ).one()
+            latest = session.exec(
+                select(FileSnapshot)
+                .where(FileSnapshot.file_id == entry.id)
+                .order_by(FileSnapshot.version.desc())
+            ).first()
+        assert "first" in latest.content
+        assert "opening" not in latest.content
+
+    def test_auto_still_leaves_the_overlay_undoable(self, graph_ctx) -> None:
+        # Auto removes the human gate, not the safety net. Applying through
+        # `accept_task` rather than writing files directly is what keeps the
+        # row, its snapshot id and therefore `undo`.
+        ctx, engine, task_id = graph_ctx
+        with Session(engine) as session:
+            task = session.get(AgentTask, task_id)
+            task.mode = MODE_AUTO
+            session.add(task)
+            session.commit()
+        edit_file(ctx, "main.tex", "opening", "first")
+
+        finalise(_state(task_id, halt_reason=None), ctx)
+
+        with Session(engine) as session:
+            task = session.get(AgentTask, task_id)
+            row = session.exec(
+                select(AgentFileEdit).where(AgentFileEdit.task_id == task_id)
+            ).one()
+            assert row.status == EDIT_APPLIED
+            assert row.applied_snapshot_id is not None
+            assert undo_available(session, task) is True
+
+    def test_auto_applies_what_a_halted_run_staged(self, graph_ctx) -> None:
+        # A mode whose promise is "no approval" cannot answer a ceiling by
+        # asking for approval -- that would also hold the project's one
+        # active slot on a run the user expected to be done.
+        ctx, engine, task_id = graph_ctx
+        with Session(engine) as session:
+            task = session.get(AgentTask, task_id)
+            task.mode = MODE_AUTO
+            session.add(task)
+            session.commit()
+        edit_file(ctx, "main.tex", "opening", "first")
+
+        finalise(_state(task_id), ctx)
+
+        task = _reload(engine, task_id)
+        assert task.status == TASK_COMPLETED
+        # The brake still gets to say why it stopped.
+        assert task.halt_reason == CEILING
+
+    def test_review_mode_is_untouched(self, graph_ctx) -> None:
+        # The guard is on `mode`, so the default must still wait. Without
+        # this, "auto applies" and "everything applies" look identical.
+        ctx, engine, task_id = graph_ctx
+        edit_file(ctx, "main.tex", "opening", "first")
+
+        finalise(_state(task_id), ctx)
+
+        assert _reload(engine, task_id).status == TASK_AWAITING_REVIEW
+
+    def test_auto_does_not_resurrect_a_cancelled_run(self, graph_ctx) -> None:
+        # Cancelling is the user saying stop. Auto must not then apply the
+        # edits they just cancelled -- the cancelled branch is checked first
+        # and this is what pins that ordering.
+        ctx, engine, task_id = graph_ctx
+        with Session(engine) as session:
+            task = session.get(AgentTask, task_id)
+            task.mode = MODE_AUTO
+            task.status = TASK_CANCELLED
+            session.add(task)
+            session.commit()
+        edit_file(ctx, "main.tex", "opening", "first")
+
+        finalise(_state(task_id), ctx)
+
+        task = _reload(engine, task_id)
+        assert task.status == TASK_CANCELLED
+        with Session(engine) as session:
+            row = session.exec(
+                select(AgentFileEdit).where(AgentFileEdit.task_id == task_id)
+            ).one()
+        assert row.status == EDIT_PENDING
 
 
 class TestTheOrdinaryExit:

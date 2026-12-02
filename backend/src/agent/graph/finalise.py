@@ -5,10 +5,12 @@ from datetime import timedelta
 
 from sqlmodel import Session, select
 
+from src.agent.apply import accept_task
 from src.agent.graph.observe import accumulate
 from src.agent.graph.state import AgentState
 from src.agent.models import (
     EDIT_PENDING,
+    MODE_AUTO,
     TASK_AWAITING_REVIEW,
     TASK_CANCELLED,
     TASK_COMPLETED,
@@ -48,6 +50,13 @@ def finalise(state: AgentState, ctx: ToolContext) -> AgentState:
     is also why an empty overlay with a `halt_reason` is `failed` rather than
     review: `awaiting_review` holds the project's one active slot until the
     sweeper's TTL expires it, and holding it for nothing is the worse error.
+
+    `mode` is the one thing that overrides the overlay: an `auto` run applies
+    its own edits here and finishes `completed`, because the user said at
+    submit that they did not want to be asked. It still goes through the
+    overlay to get there, so `undo` and the diff are unaffected -- and it is
+    still subject to every ceiling, since those are budget limits rather than
+    review ones and no mode may bypass them.
     """
     with ctx.session() as session:
         task = session.get(AgentTask, state["task_id"])
@@ -79,6 +88,28 @@ def finalise(state: AgentState, ctx: ToolContext) -> AgentState:
             # and claiming it for a run the user just stopped is the opposite
             # of what they asked for. The overlay rows stay for the sweeper.
             pass
+        elif _has_pending_edits(session, task.id) and task.mode == MODE_AUTO:
+            # Auto applies the overlay itself. `mode` had been written at
+            # submit, returned by the route and read by NOBODY -- the status
+            # below was chosen purely on whether edits were staged -- so the
+            # panel's Auto button behaved exactly like Review.
+            #
+            # Through `accept_task`, not by writing files directly, and that is
+            # the whole design: the overlay rows still exist and still move to
+            # EDIT_APPLIED with their snapshot ids, so `undo` works on an auto
+            # run exactly as on an accepted one and the diff is still there to
+            # read afterwards. Auto removes the human gate, not the safety net.
+            #
+            # It applies even when a brake fired. A ceiling leaves real work in
+            # the overlay, and a mode whose entire promise is "no approval"
+            # cannot answer a stall by asking for approval -- that would also
+            # leave the project's one active slot held by a run the user
+            # expected to be finished. `undo` is the recourse.
+            #
+            # `accept_task` settles the status to `completed` and stamps
+            # `finished_at` for us; the lines below overwrite `finished_at`
+            # with the same clock and leave the status alone.
+            accept_task(session, task, settings=ctx.settings)
         elif _has_pending_edits(session, task.id):
             task.status = TASK_AWAITING_REVIEW
             # Stamped here because this is the ONLY code that enters

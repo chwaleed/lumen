@@ -331,6 +331,36 @@ class TestBudgetAtSubmit:
         assert response.status_code == 201, response.text
         assert response.json()["data"]["max_tokens"] == 40_000
 
+    def test_auto_mode_does_not_buy_its_way_past_the_cap(self, api) -> None:
+        """No mode bypasses the ceiling. Auto skips the HUMAN gate only.
+
+        Worth pinning rather than assuming: `mode` now changes what
+        `finalise` does with the overlay, and the obvious next mistake is to
+        let it change what submit does with the budget. It must not -- a
+        ceiling is a spend limit, not a review one.
+        """
+        client, enqueued = api
+        headers = auth(client, "autobroke@example.com")
+        project_id = new_project(client, headers)
+        spend(user_id("autobroke@example.com"), project_id, 4_950_000)
+
+        response = submit(client, headers, project_id, mode="auto")
+
+        assert response.status_code == 429, response.text
+        assert enqueued == []
+
+    def test_an_auto_run_is_clamped_like_any_other(self, api) -> None:
+        # The clamp is arithmetic on spend, so the mode must not appear in it.
+        client, _enqueued = api
+        headers = auth(client, "autoclamp@example.com")
+        project_id = new_project(client, headers)
+        spend(user_id("autoclamp@example.com"), project_id, 4_000_000)
+
+        response = submit(client, headers, project_id, mode="auto")
+
+        assert response.status_code == 201, response.text
+        assert response.json()["data"]["max_tokens"] == 40_000
+
     def test_submit_is_429_below_the_token_floor(self, api) -> None:
         """E5. A quota, not a validation error, and not a four-token run."""
         client, enqueued = api
