@@ -1,0 +1,755 @@
+"""E1-E10: the nine agent routes, through the real app on SQLite.
+
+No Postgres and no DBOS. `src.agent.service._enqueue` is patched to a recorder,
+which is both how E1 asserts the queue handoff happened and why the default
+test run does not need a launched DBOS -- the API process has none in the
+deployment the docs describe.
+
+Accept, reject and undo are asserted by BEHAVIOUR rather than by mocking: the
+snapshot changes, or it does not. They are Phase 1's functions, and a mock
+would only prove this file called something.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlmodel import Session, select
+
+from src.agent.models import (
+    EDIT_PENDING,
+    TASK_AWAITING_REVIEW,
+    TASK_COMPLETED,
+    AgentFileEdit,
+    AgentStep,
+    AgentTask,
+)
+from src.auth.models import User
+from src.compiles.models import STATUS_CANCELLED, STATUS_RUNNING, CompileJob
+from src.core.config import get_settings
+from src.core.security import utc_now
+from src.db.session import _engines, get_engine
+from src.file_entries.models import FileEntry
+from src.file_snapshots.service import (
+    content_hash,
+    create_file_snapshot,
+    get_latest_file_snapshot,
+)
+from src.main import create_app
+
+BODY = "\n".join(f"line {n}" for n in range(1, 10))
+EDITED = BODY.replace("line 1", "LINE ONE")
+
+
+@pytest.fixture()
+def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The app, plus the list of (task_id, user_id) pairs submit enqueued."""
+    database_url = f"sqlite:///{(tmp_path / 'agent-api.db').as_posix()}"
+    monkeypatch.setenv("POSTGRES_CONNECTION_STRING", database_url)
+    monkeypatch.setenv("SENTRY_DSN", "")
+    monkeypatch.setenv("S3_BUCKET_NAME", "test-bucket")
+    monkeypatch.setenv("S3_REGION", "us-east-1")
+    monkeypatch.setenv("COMPILE_OUTPUT_DIR", str(tmp_path / "out"))
+    get_settings.cache_clear()
+
+    from src.agent import service
+
+    enqueued: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        service, "_enqueue", lambda task: enqueued.append((task.id, task.user_id))
+    )
+
+    with TestClient(create_app(init_db_on_startup=True)) as client:
+        yield client, enqueued
+
+    engine = _engines.pop(database_url, None)
+    if engine is not None:
+        engine.dispose()
+    get_settings.cache_clear()
+
+
+@contextmanager
+def db():
+    """A session on the same database the app is using."""
+    with Session(get_engine(get_settings())) as session:
+        yield session
+
+
+def auth(client: TestClient, email: str) -> dict[str, str]:
+    client.post("/auth/signup", json={"name": "U", "email": email, "password": "password123"})
+    response = client.post("/auth/login", json={"email": email, "password": "password123"})
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['data']['access_token']}"}
+
+
+def new_project(client: TestClient, headers: dict[str, str], name: str = "P") -> int:
+    response = client.post(
+        "/projects", json={"name": name, "template_id": "blank"}, headers=headers
+    )
+    assert response.status_code in (200, 201), response.text
+    return response.json()["data"]["id"]
+
+
+def user_id(email: str) -> int:
+    with db() as session:
+        return session.exec(select(User.id).where(User.email == email)).one()
+
+
+def submit(client: TestClient, headers: dict[str, str], project_id: int, **body):
+    payload = {"prompt": "tighten chapter one", "mode": "review", **body}
+    return client.post(
+        f"/projects/{project_id}/agent/tasks", json=payload, headers=headers
+    )
+
+
+def spend(uid: int, project_id: int, cost: int, *, age=None) -> None:
+    """A finished run that cost `cost`, charged to this user's 24h window."""
+    with db() as session:
+        session.add(AgentTask(
+            project_id=project_id, user_id=uid, prompt="p", mode="review",
+            status=TASK_COMPLETED, max_iterations=25, max_compiles=20,
+            max_tokens=2_000_000, cost_microdollars=cost,
+            finished_at=utc_now(),
+            **({"created_at": utc_now() - age} if age else {}),
+        ))
+        session.commit()
+
+
+def seed_file(project_id: int, name: str = "main.tex", body: str = BODY) -> int:
+    with db() as session:
+        entry = FileEntry(project_id=project_id, name=name, type="file")
+        session.add(entry)
+        session.commit()
+        session.refresh(entry)
+        create_file_snapshot(session, entry.id, body)
+        session.commit()
+        return entry.id
+
+
+def stage_edit(task_id: int, entry_id: int, *, path: str = "main.tex",
+               old: str = "line 1", new: str = "LINE ONE", base: str = BODY) -> int:
+    """An overlay row of the shape `stage_edit` writes, without the agent."""
+    with db() as session:
+        row = AgentFileEdit(
+            task_id=task_id, file_entry_id=entry_id, path=path, op="edit",
+            edits=[{"old_string": old, "new_string": new, "replace_all": False}],
+            preview_content=base.replace(old, new),
+            base_content_sha256=content_hash(base),
+            status=EDIT_PENDING,
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return row.id
+
+
+def set_status(task_id: int, status: str) -> None:
+    with db() as session:
+        task = session.get(AgentTask, task_id)
+        task.status = status
+        session.add(task)
+        session.commit()
+
+
+def write(entry_id: int, body: str) -> None:
+    with db() as session:
+        create_file_snapshot(session, entry_id, body)
+        session.commit()
+
+
+def latest(entry_id: int) -> str:
+    with db() as session:
+        return get_latest_file_snapshot(session, entry_id).content
+
+
+def reviewable(client: TestClient, headers: dict[str, str], project_id: int) -> tuple[int, int]:
+    """A task waiting for review with one pending edit to main.tex."""
+    task_id = submit(client, headers, project_id).json()["data"]["id"]
+    entry_id = seed_file(project_id)
+    stage_edit(task_id, entry_id)
+    set_status(task_id, TASK_AWAITING_REVIEW)
+    return task_id, entry_id
+
+
+# ---------------------------------------------------------------------------
+# E1, E2 -- submit.
+# ---------------------------------------------------------------------------
+
+
+class TestSubmit:
+    def test_returns_the_task_and_enqueues_it(self, api) -> None:
+        """E1."""
+        client, enqueued = api
+        headers = auth(client, "submit@example.com")
+        project_id = new_project(client, headers)
+
+        response = submit(client, headers, project_id)
+
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert body["success"] is True
+        data = body["data"]
+        assert data["status"] == "queued"
+        assert data["mode"] == "review"
+        assert data["prompt"] == "tighten chapter one"
+        # Ceilings snapshotted onto the row, `max_tokens` already clamped to
+        # what the daily cap buys rather than the 2M per-run default.
+        assert data["max_iterations"] == 25
+        assert data["max_compiles"] == 20
+        assert data["max_tokens"] == 200_000
+        assert data["tokens_used"] == 0
+        assert data["cost_microdollars"] == 0
+        assert data["undo_available"] is False
+        assert enqueued == [(data["id"], user_id("submit@example.com"))]
+
+    def test_mode_defaults_to_review(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "default-mode@example.com")
+        project_id = new_project(client, headers)
+
+        response = client.post(
+            f"/projects/{project_id}/agent/tasks",
+            json={"prompt": "do the thing"},
+            headers=headers,
+        )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["data"]["mode"] == "review"
+
+    def test_an_empty_prompt_is_a_422(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "blank@example.com")
+        project_id = new_project(client, headers)
+
+        assert submit(client, headers, project_id, prompt="   ").status_code == 422
+
+    def test_a_second_submit_while_one_is_queued_is_409(self, api) -> None:
+        """E2."""
+        client, _ = api
+        headers = auth(client, "second@example.com")
+        project_id = new_project(client, headers)
+        assert submit(client, headers, project_id).status_code == 201
+
+        response = submit(client, headers, project_id)
+
+        assert response.status_code == 409, response.text
+        assert response.json()["success"] is False
+
+    def test_awaiting_review_counts_as_active(self, api) -> None:
+        """E2's point: review holds the project's one active slot."""
+        client, _ = api
+        headers = auth(client, "review-slot@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        set_status(task_id, TASK_AWAITING_REVIEW)
+
+        assert submit(client, headers, project_id).status_code == 409
+
+    def test_a_finished_run_frees_the_slot(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "freed@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        set_status(task_id, TASK_COMPLETED)
+
+        assert submit(client, headers, project_id).status_code == 201
+
+    def test_another_project_of_the_same_user_is_not_blocked(self, api) -> None:
+        """The lock is per project, which is exactly why the cap is per user."""
+        client, _ = api
+        headers = auth(client, "two-projects@example.com")
+        first = new_project(client, headers, "first")
+        second = new_project(client, headers, "second")
+        assert submit(client, headers, first).status_code == 201
+
+        assert submit(client, headers, second).status_code == 201
+
+
+# ---------------------------------------------------------------------------
+# E4, E5, E6 -- the spend cap at submit.
+# ---------------------------------------------------------------------------
+
+
+class TestBudgetAtSubmit:
+    def test_the_cap_clamps_max_tokens(self, api) -> None:
+        """E4. (5_000_000 - 4_000_000) // 25 = 40_000."""
+        client, _ = api
+        headers = auth(client, "clamped@example.com")
+        project_id = new_project(client, headers)
+        spend(user_id("clamped@example.com"), project_id, 4_000_000)
+
+        response = submit(client, headers, project_id)
+
+        assert response.status_code == 201, response.text
+        assert response.json()["data"]["max_tokens"] == 40_000
+
+    def test_submit_is_429_below_the_token_floor(self, api) -> None:
+        """E5. A quota, not a validation error, and not a four-token run."""
+        client, enqueued = api
+        headers = auth(client, "broke@example.com")
+        project_id = new_project(client, headers)
+        spend(user_id("broke@example.com"), project_id, 4_950_000)
+
+        response = submit(client, headers, project_id)
+
+        assert response.status_code == 429, response.text
+        assert response.json()["success"] is False
+        assert enqueued == []
+        # No row was created, so the project's slot is still free -- only the
+        # finished run that spent the budget is there.
+        assert [row["status"] for row in client.get(
+            f"/projects/{project_id}/agent/tasks", headers=headers
+        ).json()["data"]] == ["completed"]
+
+    def test_spend_outside_the_window_does_not_count(self, api) -> None:
+        """E6, at the route rather than in the service."""
+        client, _ = api
+        headers = auth(client, "yesterday@example.com")
+        project_id = new_project(client, headers)
+        spend(user_id("yesterday@example.com"), project_id, 4_950_000,
+              age=timedelta(hours=25))
+
+        response = submit(client, headers, project_id)
+
+        assert response.status_code == 201, response.text
+        assert response.json()["data"]["max_tokens"] == 200_000
+
+    def test_the_cap_is_per_user_not_per_project(self, api) -> None:
+        """Spend on one project clamps a run on another: §6.1's whole point."""
+        client, _ = api
+        headers = auth(client, "walker@example.com")
+        first = new_project(client, headers, "first")
+        second = new_project(client, headers, "second")
+        spend(user_id("walker@example.com"), first, 4_000_000)
+
+        response = submit(client, headers, second)
+
+        assert response.json()["data"]["max_tokens"] == 40_000
+
+    def test_another_users_spend_does_not_clamp_this_one(self, api) -> None:
+        client, _ = api
+        theirs = auth(client, "theirs@example.com")
+        their_project = new_project(client, theirs, "theirs")
+        spend(user_id("theirs@example.com"), their_project, 4_950_000)
+        mine = auth(client, "mine@example.com")
+        my_project = new_project(client, mine, "mine")
+
+        response = submit(client, mine, my_project)
+
+        assert response.status_code == 201, response.text
+        assert response.json()["data"]["max_tokens"] == 200_000
+
+
+# ---------------------------------------------------------------------------
+# E3 -- ADR 0003, over every route at once.
+# ---------------------------------------------------------------------------
+
+
+# (method, suffix, body). Parametrised rather than written out nine times: nine
+# hand-written tests are nine chances to forget the check on the tenth route
+# someone adds later, and this list is the thing that fails when they do.
+ROUTES = [
+    ("POST", "", {"prompt": "p", "mode": "review"}),
+    ("GET", "", None),
+    ("GET", "/{task_id}", None),
+    ("GET", "/{task_id}/steps", None),
+    ("GET", "/{task_id}/diff", None),
+    ("POST", "/{task_id}/accept", {}),
+    ("POST", "/{task_id}/reject", {}),
+    ("POST", "/{task_id}/cancel", None),
+    ("POST", "/{task_id}/undo", None),
+]
+
+
+class TestOwnership:
+    def test_every_route_is_covered(self) -> None:
+        """The surface is nine routes; if it grows, this list has to too."""
+        from src.main import create_app
+
+        app = create_app(init_db_on_startup=False)
+        mounted = {
+            (method, route.path)
+            for route in app.routes
+            for method in getattr(route, "methods", set())
+            if "/agent/tasks" in getattr(route, "path", "")
+        }
+        assert len(mounted) == len(ROUTES) == 9
+
+    @pytest.mark.parametrize("method,suffix,body", ROUTES, ids=lambda v: str(v))
+    def test_another_users_project_is_404(self, api, method, suffix, body) -> None:
+        """E3. 404 and never 403: ADR 0003. A 403 confirms the project exists."""
+        client, _ = api
+        owner = auth(client, "owner@example.com")
+        project_id = new_project(client, owner, "owned")
+        task_id, _entry_id = reviewable(client, owner, project_id)
+        stranger = auth(client, "stranger@example.com")
+
+        url = (
+            f"/projects/{project_id}/agent/tasks"
+            + suffix.format(task_id=task_id)
+        )
+        response = client.request(method, url, json=body, headers=stranger)
+
+        assert response.status_code == 404, f"{method} {url} -> {response.status_code}"
+        assert response.json()["success"] is False
+
+    def test_a_task_of_another_project_is_404(self, api) -> None:
+        """The second half of the check: the task has to belong to the project."""
+        client, _ = api
+        headers = auth(client, "crossed@example.com")
+        first = new_project(client, headers, "first")
+        second = new_project(client, headers, "second")
+        task_id = submit(client, headers, first).json()["data"]["id"]
+
+        response = client.get(
+            f"/projects/{second}/agent/tasks/{task_id}", headers=headers
+        )
+
+        assert response.status_code == 404, response.text
+
+
+# ---------------------------------------------------------------------------
+# Reads: the list, the task, the transcript.
+# ---------------------------------------------------------------------------
+
+
+class TestReads:
+    def test_tasks_are_listed_newest_first(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "listed@example.com")
+        project_id = new_project(client, headers)
+        first = submit(client, headers, project_id).json()["data"]["id"]
+        set_status(first, TASK_COMPLETED)
+        second = submit(client, headers, project_id).json()["data"]["id"]
+
+        response = client.get(f"/projects/{project_id}/agent/tasks", headers=headers)
+
+        assert response.status_code == 200, response.text
+        assert [row["id"] for row in response.json()["data"]] == [second, first]
+
+    def test_steps_omit_the_tool_payloads(self, api) -> None:
+        """E9. They hold truncated file bodies; the panel shows one line."""
+        client, _ = api
+        headers = auth(client, "steps@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        with db() as session:
+            session.add(AgentStep(
+                task_id=task_id, seq=1, node="act", iteration=1,
+                tool_name="read_file", tool_input={"path": "main.tex"},
+                tool_output={"content": BODY, "content_sha256": content_hash(BODY)},
+                message="Reading the file first.", duration_ms=2140,
+                cost_microdollars=4200, output_tokens=120,
+            ))
+            session.commit()
+
+        response = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/steps", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["total"] == 1
+        step = data["steps"][0]
+        assert "tool_input" not in step
+        assert "tool_output" not in step
+        assert step["message"] == "Reading the file first."
+        assert step["seq"] == 1
+        assert step["node"] == "act"
+        assert step["tool_name"] == "read_file"
+        assert step["duration_ms"] == 2140
+        assert step["cost_microdollars"] == 4200
+
+    def test_steps_page(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "paged@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        with db() as session:
+            for seq in range(1, 6):
+                session.add(AgentStep(task_id=task_id, seq=seq, node="plan",
+                                      iteration=seq))
+            session.commit()
+
+        response = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/steps",
+            params={"limit": 2, "offset": 2}, headers=headers,
+        )
+
+        data = response.json()["data"]
+        assert data["total"] == 5
+        assert [step["seq"] for step in data["steps"]] == [3, 4]
+
+
+# ---------------------------------------------------------------------------
+# E10 -- the diff.
+# ---------------------------------------------------------------------------
+
+
+class TestDiff:
+    def test_reports_a_clean_row(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "diff@example.com")
+        project_id = new_project(client, headers)
+        task_id, _entry_id = reviewable(client, headers, project_id)
+
+        response = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/diff", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        files = response.json()["data"]["files"]
+        assert len(files) == 1
+        assert files[0] == {
+            "path": "main.tex", "op": "edit", "status": "pending",
+            "preview_content": EDITED, "conflicted": False, "drifted": False,
+        }
+
+    def test_a_row_whose_anchor_vanished_is_conflicted(self, api) -> None:
+        """E10. Called out, not hidden: accept would refuse this one."""
+        client, _ = api
+        headers = auth(client, "conflicted@example.com")
+        project_id = new_project(client, headers)
+        task_id, entry_id = reviewable(client, headers, project_id)
+        write(entry_id, BODY.replace("line 1", "something else entirely"))
+
+        files = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/diff", headers=headers
+        ).json()["data"]["files"]
+
+        assert files[0]["conflicted"] is True
+        assert files[0]["drifted"] is True
+
+    def test_a_file_that_moved_elsewhere_is_drifted_but_not_conflicted(self, api) -> None:
+        """E10. Drift is a warning the panel shows without blocking accept."""
+        client, _ = api
+        headers = auth(client, "drifted@example.com")
+        project_id = new_project(client, headers)
+        task_id, entry_id = reviewable(client, headers, project_id)
+        # A human editing a different paragraph: the anchor still matches, so
+        # accept applies this row happily.
+        write(entry_id, BODY + "\na new paragraph")
+
+        files = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/diff", headers=headers
+        ).json()["data"]["files"]
+
+        assert files[0]["drifted"] is True
+        assert files[0]["conflicted"] is False
+        # And it really is appliable, which is what makes drift a warning.
+        assert client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/accept", headers=headers
+        ).json()["data"][0]["status"] == "applied"
+
+    def test_drift_comes_from_the_read_set_when_one_was_recorded(self, api) -> None:
+        """§13's read-set drift: the version the agent actually read."""
+        client, _ = api
+        headers = auth(client, "readset@example.com")
+        project_id = new_project(client, headers)
+        task_id, entry_id = reviewable(client, headers, project_id)
+        # The agent read the file AFTER the human's change, so what it reasoned
+        # from is current and nothing has drifted -- even though the row's own
+        # base hash is older.
+        moved = BODY + "\na new paragraph"
+        write(entry_id, moved)
+        with db() as session:
+            session.add(AgentStep(
+                task_id=task_id, seq=1, node="act", iteration=1,
+                tool_name="read_file",
+                tool_output={"path": "main.tex", "version": 2,
+                             "content_sha256": content_hash(moved)},
+            ))
+            session.commit()
+
+        files = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/diff", headers=headers
+        ).json()["data"]["files"]
+
+        assert files[0]["drifted"] is False
+
+
+# ---------------------------------------------------------------------------
+# E8 -- accept, reject and undo are Phase 1's functions.
+# ---------------------------------------------------------------------------
+
+
+class TestAcceptRejectUndo:
+    def test_accept_applies_and_the_snapshot_changes(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "accept@example.com")
+        project_id = new_project(client, headers)
+        task_id, entry_id = reviewable(client, headers, project_id)
+
+        response = client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/accept", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        applied = response.json()["data"]
+        assert [(row["path"], row["status"]) for row in applied] == [
+            ("main.tex", "applied")
+        ]
+        assert latest(entry_id) == EDITED
+        task = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}", headers=headers
+        ).json()["data"]
+        assert task["status"] == "completed"
+        assert task["undo_available"] is True
+
+    def test_accept_takes_named_paths(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "named@example.com")
+        project_id = new_project(client, headers)
+        task_id, entry_id = reviewable(client, headers, project_id)
+        other_id = seed_file(project_id, "notes.tex")
+        stage_edit(task_id, other_id, path="notes.tex")
+
+        response = client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/accept",
+            json={"paths": ["notes.tex"]}, headers=headers,
+        )
+
+        assert [row["path"] for row in response.json()["data"]] == ["notes.tex"]
+        assert latest(other_id) == EDITED
+        assert latest(entry_id) == BODY
+        # One file of two is not the end of the review.
+        assert client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}", headers=headers
+        ).json()["data"]["status"] == "awaiting_review"
+
+    def test_reject_leaves_the_project_untouched(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "reject@example.com")
+        project_id = new_project(client, headers)
+        task_id, entry_id = reviewable(client, headers, project_id)
+
+        response = client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/reject", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        assert [row["status"] for row in response.json()["data"]] == ["rejected"]
+        assert latest(entry_id) == BODY
+        assert client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}", headers=headers
+        ).json()["data"]["status"] == "rejected"
+
+    def test_undo_restores_what_accept_wrote_over(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "undo@example.com")
+        project_id = new_project(client, headers)
+        task_id, entry_id = reviewable(client, headers, project_id)
+        client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/accept", headers=headers
+        )
+
+        response = client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/undo", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        assert [row["status"] for row in response.json()["data"]] == ["undone"]
+        assert latest(entry_id) == BODY
+        task = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}", headers=headers
+        ).json()["data"]
+        assert task["undo_available"] is False
+
+    def test_undo_is_409_once_the_file_has_moved_on(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "stale-undo@example.com")
+        project_id = new_project(client, headers)
+        task_id, entry_id = reviewable(client, headers, project_id)
+        client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/accept", headers=headers
+        )
+        write(entry_id, EDITED + "\nwork done since")
+
+        response = client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/undo", headers=headers
+        )
+
+        assert response.status_code == 409, response.text
+        assert latest(entry_id) == EDITED + "\nwork done since"
+
+
+# ---------------------------------------------------------------------------
+# E7 -- cancel.
+# ---------------------------------------------------------------------------
+
+
+class TestCancel:
+    def test_cancel_also_cancels_an_in_flight_compile(self, api) -> None:
+        """E7. Otherwise the user waits out a 300-second build on a spinner."""
+        client, _ = api
+        headers = auth(client, "cancel@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        with db() as session:
+            job = CompileJob(project_id=project_id, engine="pdflatex",
+                             status=STATUS_RUNNING, agent_task_id=task_id)
+            session.add(job)
+            session.commit()
+            session.refresh(job)
+            job_id = job.id
+
+        response = client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/cancel", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["status"] == "cancelled"
+        assert data["finished_at"] is not None
+        with db() as session:
+            assert session.get(CompileJob, job_id).status == STATUS_CANCELLED
+
+    def test_cancel_leaves_another_tasks_compile_alone(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "cancel-scope@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        with db() as session:
+            job = CompileJob(project_id=project_id, engine="pdflatex",
+                             status=STATUS_RUNNING)
+            session.add(job)
+            session.commit()
+            session.refresh(job)
+            job_id = job.id
+
+        client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/cancel", headers=headers
+        )
+
+        with db() as session:
+            assert session.get(CompileJob, job_id).status == STATUS_RUNNING
+
+    def test_cancel_frees_the_projects_slot(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "cancel-slot@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+
+        client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/cancel", headers=headers
+        )
+
+        assert submit(client, headers, project_id).status_code == 201
+
+    def test_cancelling_a_finished_run_is_409(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "cancel-twice@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/cancel", headers=headers
+        )
+
+        response = client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/cancel", headers=headers
+        )
+
+        assert response.status_code == 409, response.text

@@ -8,6 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from src.agent import models as _agent_models  # noqa: F401
+from src.agent.router import router as agent_router
 from src.archives.router import router as archives_router
 from src.auth.router import router as auth_router
 from src.core.api_response import ApiResponse, ApiResponseBuilder
@@ -47,6 +48,7 @@ def create_app(*, settings: Settings | None = None, init_db_on_startup: bool = T
     app.include_router(archives_router)
     app.include_router(compiles_router)
     app.include_router(compile_ops_router)
+    app.include_router(agent_router)
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(_: Request, exc: HTTPException):

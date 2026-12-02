@@ -1,0 +1,354 @@
+"""The agent's service layer: the nine routes' worth of validation and DB work.
+
+It COMPOSES what the earlier phases already shipped and reimplements none of
+it. Accept, reject, undo and the availability check are Phase 1's transaction
+boundaries in `apply.py`; the queue handoff is Phase 4's `enqueue_task`; the
+spend cap is `budget.py`; cancelling an in-flight build is the compile
+feature's own `cancel_job`. What is new here is submit's two refusals -- one
+active run per project, and the budget -- and the read-only shapes the panel
+polls.
+"""
+from __future__ import annotations
+
+import logging
+
+from fastapi import status as http_status
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, select
+
+from src.agent.apply import (
+    UndoError,
+    _resolve,
+    accept_task,
+    reject_task,
+    undo_task,
+)
+from src.agent.budget import user_budget
+from src.agent.models import (
+    EDIT_CONFLICTED,
+    EDIT_PENDING,
+    OP_CREATE,
+    TASK_ACTIVE_STATUSES,
+    TASK_CANCELLED,
+    TASK_TERMINAL_STATUSES,
+    AgentFileEdit,
+    AgentStep,
+    AgentTask,
+)
+from src.agent.overlay import overlay_rows
+from src.agent.replacements import ReplacementError
+from src.agent.schemas import AppliedFile, FileDiff, TaskCreate
+from src.auth.models import User
+from src.compiles.models import TERMINAL_STATUSES as COMPILE_TERMINAL
+from src.compiles.models import CompileJob
+from src.compiles.service import cancel_job
+from src.core.config import Settings
+from src.core.security import utc_now
+from src.file_snapshots.service import content_hash, get_latest_file_snapshot
+from src.projects.models import Project
+from src.shared.project_access import projects_exception
+from src.shared.project_files import project_source_paths
+
+logger = logging.getLogger(__name__)
+
+# The tool whose steps carry the read set. A literal because `tools/files.py`
+# passes one too and there is no shared constant to import; the two are pinned
+# together by the diff test, which stages its row through the real tool path.
+READ_TOOL = "read_file"
+
+ACTIVE_CONFLICT = (
+    "This project already has an agent run in progress; it is {status}. "
+    "Finish, reject or cancel it before starting another."
+)
+OVER_BUDGET = (
+    "You have used {spent} of your {cap} microdollar agent budget for the "
+    "last 24 hours, which leaves fewer than {floor} tokens to work with. "
+    "Try again later."
+)
+
+
+def _enqueue(task: AgentTask) -> None:
+    """Hand the task to Phase 4's queue. Best effort, and deliberately so.
+
+    Imported inside the call because `src.agent.worker` imports DBOS, and the
+    API process neither launches it nor needs it to answer a request -- the
+    worker runs on the host, where it can reach the Docker socket.
+
+    A failed enqueue is logged, not raised. The task row is already committed,
+    `queued`, and visible in the panel, and the sweep re-enqueues a stranded
+    non-terminal task on its next pass rather than failing it. Raising would
+    turn a submit that already succeeded into a 500 and leave the row holding
+    the project's one active slot with no way for the user to see why.
+
+    The seam tests patch this symbol, which is why the enqueue lives behind a
+    module-level name instead of inline.
+    """
+    try:
+        from src.agent.worker import enqueue_task
+
+        enqueue_task(task.id, task.user_id)
+    except Exception:  # noqa: BLE001 - the sweep is the backstop
+        logger.exception("could not enqueue agent task %s; left for the sweep", task.id)
+
+
+def submit_task(
+    session: Session,
+    project: Project,
+    user: User,
+    payload: TaskCreate,
+    settings: Settings,
+) -> AgentTask:
+    """Create a run, snapshot its ceilings, and enqueue it.
+
+    Two refusals, and they are different kinds. One active run per project is a
+    409: `awaiting_review` is ACTIVE, so a reviewed run still holds the slot and
+    starting another would interleave two overlays on one project. Being over
+    budget is a 429: a quota, not a validation error, and answered here rather
+    than at claim so that a rejected run says so immediately instead of sitting
+    queued looking broken.
+    """
+    active = session.exec(
+        select(AgentTask).where(
+            AgentTask.project_id == project.id,
+            AgentTask.status.in_(TASK_ACTIVE_STATUSES),
+        )
+    ).first()
+    if active is not None:
+        raise projects_exception(
+            ACTIVE_CONFLICT.format(status=active.status),
+            http_status.HTTP_409_CONFLICT,
+        )
+
+    budget = user_budget(session, user.id, settings)
+    if budget.max_tokens < settings.agent_min_tokens:
+        raise projects_exception(
+            OVER_BUDGET.format(
+                spent=budget.spent,
+                cap=settings.agent_user_cost_cap_microdollars,
+                floor=settings.agent_min_tokens,
+            ),
+            http_status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
+    task = AgentTask(
+        project_id=project.id,
+        user_id=user.id,
+        prompt=payload.prompt,
+        mode=payload.mode,
+        # Snapshotted, so the limits a run started under cannot move under it.
+        # `max_tokens` is the CLAMPED one -- the per-run ceiling is only an
+        # upper bound, and the daily cap is what binds (§6.1).
+        max_iterations=settings.agent_max_iterations,
+        max_compiles=settings.agent_max_compiles,
+        max_tokens=budget.max_tokens,
+    )
+    session.add(task)
+    try:
+        session.commit()
+    except IntegrityError:
+        # Two submits racing. The check above loses that race by construction;
+        # `uq_agent_tasks_active_project` is the guarantee with teeth, and this
+        # turns its rejection into the same 409 rather than a 500.
+        session.rollback()
+        raise projects_exception(
+            ACTIVE_CONFLICT.format(status="starting"),
+            http_status.HTTP_409_CONFLICT,
+        ) from None
+    session.refresh(task)
+
+    _enqueue(task)
+    return task
+
+
+def list_tasks(session: Session, project: Project) -> list[AgentTask]:
+    """This project's runs, newest first."""
+    return list(
+        session.exec(
+            select(AgentTask)
+            .where(AgentTask.project_id == project.id)
+            .order_by(AgentTask.created_at.desc(), AgentTask.id.desc())
+        ).all()
+    )
+
+
+def get_task(session: Session, project: Project, task_id: int) -> AgentTask:
+    """One run of THIS project. 404 for anything else, per ADR 0003."""
+    task = session.get(AgentTask, task_id)
+    if task is None or task.project_id != project.id:
+        raise projects_exception("Agent task not found.", http_status.HTTP_404_NOT_FOUND)
+    return task
+
+
+def task_steps(
+    session: Session, task: AgentTask, limit: int = 100, offset: int = 0
+) -> tuple[list[AgentStep], int]:
+    """A page of the transcript, oldest first, with the total beside it.
+
+    Oldest first because the panel appends while a run is going and a reversed
+    list would jump the viewport on every poll.
+    """
+    total = session.exec(
+        select(func.count()).select_from(AgentStep).where(AgentStep.task_id == task.id)
+    ).one()
+    rows = session.exec(
+        select(AgentStep)
+        .where(AgentStep.task_id == task.id)
+        .order_by(AgentStep.seq)
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    return list(rows), total
+
+
+def _read_set(session: Session, task_id: int) -> dict[str, str]:
+    """Path -> the hash of the whole file at the version the agent last read.
+
+    `read_file` records it per read, so paging does not matter. The last read
+    wins: it is what the agent was reasoning from when it staged the edit.
+    """
+    payloads = session.exec(
+        select(AgentStep.tool_output)
+        .where(AgentStep.task_id == task_id, AgentStep.tool_name == READ_TOOL)
+        .order_by(AgentStep.seq)
+    ).all()
+    reads: dict[str, str] = {}
+    for payload in payloads:
+        if isinstance(payload, dict) and payload.get("path") and payload.get("content_sha256"):
+            reads[payload["path"]] = payload["content_sha256"]
+    return reads
+
+
+def _conflicted(session: Session, task: AgentTask, row: AgentFileEdit) -> bool:
+    """Would accept refuse this row?
+
+    Asked by REPLAYING accept's own resolution rather than by comparing version
+    numbers, because that is the behaviour that makes staged edits usable: a
+    human editing a different paragraph moves the base and is still not a
+    conflict. Answering it any other way here would flag rows accept then
+    applies happily, and the panel's warning would mean nothing.
+    """
+    if row.status == EDIT_CONFLICTED:
+        return True
+    if row.status != EDIT_PENDING:
+        return False
+
+    if row.op == OP_CREATE:
+        # The other half of accept's refusal: the human can add the file while
+        # the run waits for review, and two entries sharing one path make the
+        # materialiser write whichever it reaches last. Per create row, which a
+        # run stages a handful of at most.
+        project = session.get(Project, task.project_id)
+        if project is None:
+            return True
+        return row.path in {rel for _, rel in project_source_paths(session, project)}
+
+    try:
+        _resolve(session, row)
+    except ReplacementError:
+        return True
+    return False
+
+
+def _drifted(session: Session, row: AgentFileEdit, reads: dict[str, str]) -> bool:
+    """Has the file moved since the agent read it? A warning, never a blocker.
+
+    The read set is consulted first because §13's drift is about what the agent
+    SAW. The row's own base hash is the fallback rather than a second
+    definition: it is the same quantity for a file the agent edited, and the
+    sweep nulls `tool_output` once a task is past its retention window.
+    """
+    if row.op == OP_CREATE or row.file_entry_id is None:
+        # Nothing preceded a create, so it has no version to have drifted from;
+        # a null entry means the file is gone, which `conflicted` already says
+        # in stronger terms.
+        return False
+    snapshot = get_latest_file_snapshot(session, row.file_entry_id)
+    current = content_hash("" if snapshot is None else snapshot.content)
+    recorded = reads.get(row.path) or row.base_content_sha256
+    return recorded is not None and recorded != current
+
+
+def task_diff(session: Session, task: AgentTask) -> list[FileDiff]:
+    """The overlay as the review panel reads it, conflict and drift per file."""
+    reads = _read_set(session, task.id)
+    return [
+        FileDiff(
+            path=row.path,
+            op=row.op,
+            status=row.status,
+            preview_content=row.preview_content,
+            conflicted=_conflicted(session, task, row),
+            drifted=_drifted(session, row, reads),
+        )
+        for row in overlay_rows(session, task.id)
+    ]
+
+
+def accept(
+    session: Session,
+    task: AgentTask,
+    paths: list[str] | None,
+    settings: Settings,
+) -> list[AppliedFile]:
+    """Phase 1's `accept_task`. The route adds auth, 404s and serialisation."""
+    return accept_task(session, task, paths=paths, settings=settings)
+
+
+def reject(
+    session: Session, task: AgentTask, paths: list[str] | None
+) -> list[AppliedFile]:
+    """Phase 1's `reject_task`, unchanged: the project was never touched."""
+    return reject_task(session, task, paths=paths)
+
+
+def undo(session: Session, task: AgentTask) -> list[AppliedFile]:
+    """Phase 1's `undo_task`, with its one refusal turned into a 409.
+
+    `UndoError` means a file has moved since the run was accepted, so undoing
+    would discard that work. The rollback matters: the refusal can come from
+    the second loop, after earlier rows have already written restoring
+    snapshots, and leaving those in the session would commit half an undo on
+    the next request to borrow the connection.
+    """
+    try:
+        return undo_task(session, task)
+    except UndoError as exc:
+        session.rollback()
+        raise projects_exception(str(exc), http_status.HTTP_409_CONFLICT) from None
+
+
+def cancel_task(session: Session, task: AgentTask) -> AgentTask:
+    """Stop a run, and stop the build it is waiting on.
+
+    The status is written first so `observe` halts on its next pass even if the
+    kill below is slow, and the compile is cancelled through the compile
+    feature's own `cancel_job` -- otherwise a user who cancels waits out a
+    300-second build watching a spinner.
+
+    Pending overlay rows are left pending. They are partial work the user can
+    still look at, and the sweeper clears them; promoting them to review would
+    claim the project's active slot for a run the user just stopped.
+    """
+    if task.status in TASK_TERMINAL_STATUSES:
+        raise projects_exception(
+            f"This run has already finished; it is {task.status}.",
+            http_status.HTTP_409_CONFLICT,
+        )
+
+    task.status = TASK_CANCELLED
+    task.finished_at = utc_now()
+    session.add(task)
+    session.commit()
+
+    jobs = session.exec(
+        select(CompileJob).where(
+            CompileJob.agent_task_id == task.id,
+            CompileJob.status.notin_(list(COMPILE_TERMINAL)),
+        )
+    ).all()
+    for job in jobs:
+        cancel_job(session, job)
+
+    session.refresh(task)
+    return task
