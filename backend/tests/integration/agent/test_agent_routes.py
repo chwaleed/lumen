@@ -466,6 +466,60 @@ class TestReads:
         assert step["duration_ms"] == 2140
         assert step["cost_microdollars"] == 4200
 
+    def test_a_tool_row_carries_a_summary_instead_of_its_payload(self, api) -> None:
+        """The blank-row fix: a tool row has a name and now a readable line.
+
+        Derived server-side from `tool_output`, which still does not ship --
+        the list is polled every second and the payloads hold file bodies.
+        """
+        client, _ = api
+        headers = auth(client, "summarised@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        with db() as session:
+            session.add_all([
+                AgentStep(task_id=task_id, seq=1, node="plan", iteration=1,
+                          message="I'll find the section first."),
+                AgentStep(task_id=task_id, seq=2, node="tool", iteration=1,
+                          tool_name="outline",
+                          tool_output={"headings": 1, "result_bytes": 74}),
+                AgentStep(task_id=task_id, seq=3, node="tool", iteration=2,
+                          tool_name="read_file",
+                          tool_output={"path": "main.tex", "version": 1,
+                                       "content_sha256": content_hash(BODY),
+                                       "result_bytes": 410}),
+                AgentStep(task_id=task_id, seq=4, node="tool", iteration=3,
+                          tool_name="edit_file",
+                          tool_output={"path": "main.tex", "replaced": 1}),
+                AgentStep(task_id=task_id, seq=5, node="tool", iteration=4,
+                          tool_name="compile",
+                          tool_output={"job_id": 1, "status": "success",
+                                       "error_count": 0, "duration_ms": 3100,
+                                       "diagnostic_sha256": None}),
+                AgentStep(task_id=task_id, seq=6, node="finalise", iteration=4),
+            ])
+            session.commit()
+
+        response = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/steps", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        steps = response.json()["data"]["steps"]
+        assert [step["summary"] for step in steps] == [
+            None,
+            "1 heading",
+            "main.tex",
+            "main.tex · 1 replacement",
+            "success · 0 errors",
+            None,
+        ]
+        # The constraint that made the rows blank in the first place still
+        # holds: no payload on the polled list, at any size.
+        for step in steps:
+            assert "tool_input" not in step
+            assert "tool_output" not in step
+
     def test_steps_page(self, api) -> None:
         client, _ = api
         headers = auth(client, "paged@example.com")

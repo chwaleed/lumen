@@ -276,6 +276,57 @@ def task_steps(
     return list(rows), total
 
 
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+# tool_name -> the one line it reads as, from the `tool_output` its recorder in
+# `tools/` writes. Keys come from those writers and not from the tool
+# signatures: `read_log` records {"diagnostics": <count>}, not a list.
+_SUMMARIES = {
+    "list_files": lambda out: _plural(out["files"], "file"),
+    "outline": lambda out: _plural(out["headings"], "heading"),
+    "read_file": lambda out: out["path"],
+    "edit_file": lambda out: (
+        f"{out['path']} · {_plural(out['replaced'], 'replacement')}"
+    ),
+    "write_file": lambda out: f"{out['path']} · {_plural(out['bytes'], 'byte')}",
+    "search": lambda out: (
+        _plural(out["hits"], "hit") + (" · capped" if out.get("capped") else "")
+    ),
+    "locate": lambda out: (
+        _plural(out["positions"], "position")
+        + (" · stale" if out.get("stale") else "")
+    ),
+    "compile": lambda out: (
+        f"{out['status']} · {_plural(out['error_count'], 'error')}"
+    ),
+    "read_log": lambda out: _plural(out["diagnostics"], "diagnostic"),
+}
+
+
+def step_summary(tool_name: str | None, tool_output: dict | None) -> str | None:
+    """A tool row's one human line, or None.
+
+    None and never a dump of the payload: the whole point of keeping
+    `tool_output` off the list response is that it holds truncated file bodies,
+    and `{"path": "main.tex", "content_sha256": "9f2c..."}` on screen is the
+    blank row's problem with extra steps. A tool with no rule here, a `plan`
+    row, a payload the sweep has redacted and a shape that has moved since it
+    was written all fall back to None, and the panel shows `message` or the
+    detail route instead.
+    """
+    rule = _SUMMARIES.get(tool_name or "")
+    if rule is None or not tool_output:
+        return None
+    try:
+        return rule(tool_output)
+    except (KeyError, TypeError):
+        # An old row whose payload predates the current shape. The transcript
+        # is a read, and one renamed key must not 500 the panel's poll.
+        return None
+
+
 def _read_set(session: Session, task_id: int) -> dict[str, str]:
     """Path -> the hash of the whole file at the version the agent last read.
 

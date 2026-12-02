@@ -113,12 +113,18 @@ class StepResponse(BaseModel):
     file bodies, the sweep nulls them after retention anyway, and the panel
     renders a one-line summary -- shipping them would put a thesis chapter in
     every poll response.
+
+    `summary` is that one line, derived server-side from `tool_name` and
+    `tool_output` so the list stays cheap to poll and a tool row is not a blank
+    one. None for a tool with no rule: the detail route is where the payload
+    lives.
     """
 
     seq: int
     node: str
     iteration: int
     tool_name: str | None
+    summary: str | None
     message: str | None
     error: str | None
     duration_ms: int | None

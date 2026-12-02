@@ -77,12 +77,14 @@ def _task(session: Session, task: AgentTask) -> dict:
 
 def _step(step: AgentStep) -> StepResponse:
     """`tool_input` and `tool_output` are not here, and that is the point: they
-    hold truncated file bodies, and the panel renders a one-line summary."""
+    hold truncated file bodies, and `summary` is the one line the panel renders
+    in their place. The payloads are the detail route's job."""
     return StepResponse(
         seq=step.seq,
         node=step.node,
         iteration=step.iteration,
         tool_name=step.tool_name,
+        summary=service.step_summary(step.tool_name, step.tool_output),
         message=step.message,
         error=step.error,
         duration_ms=step.duration_ms,
