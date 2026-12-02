@@ -3,7 +3,7 @@
 import {
   groupSteps,
   type AgentStep,
-  type AgentStepDetail,
+  type AgentStepDetailState,
 } from "@/app/project/[id]/use-agent-hook";
 import { AgentMarkdown } from "./agent-markdown";
 import { AgentToolGroup } from "./agent-tool-group";
@@ -12,7 +12,7 @@ type AgentTranscriptProps = {
   /** The prompt, rendered as the message that opened the conversation. */
   prompt: string;
   steps: AgentStep[];
-  details: Record<number, AgentStepDetail | null>;
+  details: Record<number, AgentStepDetailState | undefined>;
   onExpand: (seq: number) => void;
 };
 

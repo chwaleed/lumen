@@ -92,6 +92,20 @@ export type AgentStepDetail = {
 };
 
 /**
+ * What an expanded row knows about its payload.
+ *
+ * Three states, plus absent, because `null`-means-in-flight made "fetching"
+ * and "never asked" the same value: a fetch abandoned by a run switch then
+ * left a row on "Loading..." with nothing on the wire and no way to ask again,
+ * since that same value was also the dedupe guard. A failure is a state of its
+ * own for the same reason -- it has to be retryable.
+ */
+export type AgentStepDetailState =
+  | { state: "loading" }
+  | { state: "failed"; message: string }
+  | { state: "ready"; detail: AgentStepDetail };
+
+/**
  * One assistant turn: its text, then every tool call it made.
  *
  * Grouped by `iteration`, because a single model turn can emit several tool
@@ -212,9 +226,10 @@ type AgentState = {
   // back instead of the panel only ever showing the latest run.
   tasks: AgentTask[];
   steps: AgentStep[];
-  // Expanded tool calls, keyed by step seq. `null` while the fetch is in
-  // flight, which is also what stops a second fetch for the same row.
-  details: Record<number, AgentStepDetail | null>;
+  // Expanded tool calls, keyed by step seq. Absent means nobody has asked yet,
+  // which is what makes the fetch safe to drive from "this row is open and has
+  // no payload" rather than from the toggle that opened it.
+  details: Record<number, AgentStepDetailState | undefined>;
   files: AgentFileDiff[];
   // Whatever the server last said went wrong: a 409 for an active run, a 429
   // over the daily cap, a refused accept.
@@ -397,41 +412,50 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
   },
 
   /**
-   * Fetch one step's payload, once.
+   * Fetch one step's payload, idempotently.
    *
-   * Called when a tool row is expanded, never on a poll: the payload is the
-   * expensive half of a step and most rows are never opened. The `seq in
-   * details` guard is also the cache -- re-expanding a row refetches nothing.
+   * Called whenever a tool row is open and holds no payload, never on a poll:
+   * the payload is the expensive half of a step and most rows are never
+   * opened. A payload in flight or already held is a no-op, so the caller may
+   * ask as often as it likes -- a failed one, deliberately, is not: that is
+   * the retry.
    */
   loadStepDetail: async (projectId, seq) => {
     const task = get().task;
-    if (!task || seq in get().details) {
+    const held = get().details[seq];
+    if (!task || held?.state === "loading" || held?.state === "ready") {
       return;
     }
 
-    set({ details: { ...get().details, [seq]: null } });
+    const loading: AgentStepDetailState = { state: "loading" };
+    set({ details: { ...get().details, [seq]: loading } });
 
     const { payload } = await requestApi<AgentStepDetail>(
       `${tasksPath(projectId)}/${task.id}/steps/${seq}`
     );
 
-    // Still the same run? A switched task cleared `details`, and writing into
-    // it now would attach this payload to another run's step.
+    // Still the same run? Seq repeats across runs, so writing this payload
+    // into another run's details would attach it to a different step. Its own
+    // placeholder goes with it: a "loading" nobody is fetching for is a
+    // spinner that never stops and a row that can never ask again.
     if (get().task?.id !== task.id) {
+      if (get().details[seq] === loading) {
+        const rest = { ...get().details };
+        delete rest[seq];
+        set({ details: rest });
+      }
       return;
     }
 
     set({
       details: {
         ...get().details,
-        [seq]: payload.data ?? {
-          tool_input: null,
-          tool_output: null,
-          message: null,
-          // A failed fetch is not a pruned payload: say "nothing recorded"
-          // rather than claiming retention dropped it.
-          payload_pruned: false,
-        },
+        [seq]: payload.data
+          ? { state: "ready", detail: payload.data }
+          : // A failed fetch is neither a pruned payload nor a step that never
+            // had one. Both of those are facts about the run; this is a fact
+            // about the request, and the row offers to try again.
+            { state: "failed", message: payload.message ?? "Could not load this step." },
       },
     });
   },

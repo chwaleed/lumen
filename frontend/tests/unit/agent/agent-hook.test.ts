@@ -521,7 +521,7 @@ describe("useAgentHook", () => {
       await useAgentHook.getState().loadStepDetail("7", 5);
 
       expect(requestedUrls()).toEqual(["/api/projects/7/agent/tasks/11/steps/5"]);
-      expect(useAgentHook.getState().details[5]).toEqual(detail);
+      expect(useAgentHook.getState().details[5]).toEqual({ state: "ready", detail });
     });
 
     it("serves a re-expanded row from the cache", async () => {
@@ -536,15 +536,13 @@ describe("useAgentHook", () => {
     });
 
     it("tells a pruned payload apart from a step that never had one", async () => {
-      respondWithApi(200, {
-        success: true,
-        data: { tool_input: null, tool_output: null, message: null, payload_pruned: true },
-      });
+      const pruned = { tool_input: null, tool_output: null, message: null, payload_pruned: true };
+      respondWithApi(200, { success: true, data: pruned });
 
       await useAgentHook.getState().loadStepDetail("7", 5);
 
       // Without the flag the panel would render an empty box for both.
-      expect(useAgentHook.getState().details[5]?.payload_pruned).toBe(true);
+      expect(useAgentHook.getState().details[5]).toEqual({ state: "ready", detail: pruned });
     });
 
     it("does not claim retention dropped a payload when the fetch failed", async () => {
@@ -552,18 +550,61 @@ describe("useAgentHook", () => {
 
       await useAgentHook.getState().loadStepDetail("7", 5);
 
+      // A failed fetch is neither a pruned payload nor a step that never had
+      // one: it says what went wrong, and stays retryable.
       expect(useAgentHook.getState().details[5]).toEqual({
-        tool_input: null,
-        tool_output: null,
-        message: null,
-        payload_pruned: false,
+        state: "failed",
+        message: "Unable to reach the service.",
       });
+    });
+
+    it("refetches a row whose payload failed", async () => {
+      respondWithApi(502, { success: false, message: "Unable to reach the service." });
+      await useAgentHook.getState().loadStepDetail("7", 5);
+
+      respondWithApi(200, { success: true, data: detail });
+      await useAgentHook.getState().loadStepDetail("7", 5);
+
+      // The cache must not cache a failure, or one blip leaves the row dead
+      // for the life of the panel.
+      expect(useAgentHook.getState().details[5]).toEqual({ state: "ready", detail });
+    });
+
+    it("leaves a row fetchable when the run changes mid-flight", async () => {
+      respondWithApi(200, { success: true, data: detail });
+
+      const inFlight = useAgentHook.getState().loadStepDetail("7", 5);
+      // A late poll for the run this one superseded lands while the payload is
+      // still on the wire -- the payload is then dropped, because seq 5 of
+      // another run is a different step.
+      useAgentHook.setState({ task: task({ id: 12, status: "running" }) });
+      await inFlight;
+
+      // Dropped, not left on "loading": a placeholder nobody is fetching for
+      // is a spinner that never stops.
+      expect(useAgentHook.getState().details[5]).toBeUndefined();
+
+      respondWithApi(200, { success: true, data: detail });
+      await useAgentHook.getState().loadStepDetail("7", 5);
+
+      expect(useAgentHook.getState().details[5]).toEqual({ state: "ready", detail });
+    });
+
+    it("does not re-request a payload already in flight", async () => {
+      respondWithApi(200, { success: true, data: detail });
+
+      await Promise.all([
+        useAgentHook.getState().loadStepDetail("7", 5),
+        useAgentHook.getState().loadStepDetail("7", 5),
+      ]);
+
+      expect(axiosRequest.mock.calls.length).toBe(1);
     });
 
     it("drops the cache when another run is opened", async () => {
       useAgentHook.setState({
         tasks: [task({ id: 11, status: "completed" }), task({ id: 10, status: "rejected" })],
-        details: { 5: detail },
+        details: { 5: { state: "ready", detail } },
       });
       respondInOrderWithApi([{ status: 200, success: true, data: { steps: [], total: 0 } }]);
 

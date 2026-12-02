@@ -1,12 +1,12 @@
 "use client";
 
 import { ChevronRight } from "lucide-react";
-import type { AgentStep, AgentStepDetail } from "@/app/project/[id]/use-agent-hook";
+import type { AgentStep, AgentStepDetailState } from "@/app/project/[id]/use-agent-hook";
 import { AgentToolCall } from "./agent-tool-call";
 
 type AgentToolGroupProps = {
   calls: AgentStep[];
-  details: Record<number, AgentStepDetail | null>;
+  details: Record<number, AgentStepDetailState | undefined>;
   onExpand: (seq: number) => void;
 };
 
