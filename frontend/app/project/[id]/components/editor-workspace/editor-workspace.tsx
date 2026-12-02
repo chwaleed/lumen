@@ -4,6 +4,7 @@ import { useEffect, useMemo } from "react";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { EditorSidebar } from "@/components/editor-sidebar";
 import { ActivityBar } from "@/app/project/[id]/components/activity-bar";
+import { AgentPanel } from "@/app/project/[id]/components/agent-panel";
 import { EditorTopBar } from "@/app/project/[id]/components/editor-top-bar";
 import { PreviewPanel } from "@/app/project/[id]/components/preview-panel";
 import { StatusBar } from "@/app/project/[id]/components/status-bar";
@@ -201,6 +202,8 @@ export function EditorWorkspace({ projectId }: EditorWorkspaceProps) {
             ) : null}
           </ResizablePanelGroup>
         </div>
+
+        <AgentPanel projectId={projectId} />
       </div>
 
       <StatusBar />
