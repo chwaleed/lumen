@@ -9,6 +9,7 @@ import { EditorFileTabs } from "@/app/project/[id]/components/editor-file-tabs";
 import { FloatingAiChat } from "@/app/project/[id]/components/floating-ai-chat";
 import { MonacoLatexEditor } from "@/app/project/[id]/components/monaco-latex-editor";
 import { SelectionActionPopup } from "@/app/project/[id]/components/selection-action-popup";
+import { quickSendToAgent } from "@/app/project/[id]/quick-agent-send";
 import { useProjectEditorHook, type EditorFile } from "@/app/project/[id]/use-project-editor-hook";
 import type { EditorSelection } from "./use-editor-selection";
 
@@ -131,7 +132,6 @@ function EditorPanelAiChat() {
   const aiChatHistory = useProjectEditorHook((state) => state.aiChatHistory);
   const setAiChatExpanded = useProjectEditorHook((state) => state.setAiChatExpanded);
   const setAiChatPrompt = useProjectEditorHook((state) => state.setAiChatPrompt);
-  const submitAiChatPrompt = useProjectEditorHook((state) => state.submitAiChatPrompt);
 
   return (
     <FloatingAiChat
@@ -141,7 +141,7 @@ function EditorPanelAiChat() {
       onExpand={() => setAiChatExpanded(true)}
       onCollapse={() => setAiChatExpanded(false)}
       onPromptChange={setAiChatPrompt}
-      onSubmit={submitAiChatPrompt}
+      onSubmit={() => void quickSendToAgent()}
       onHistorySelect={setAiChatPrompt}
     />
   );
