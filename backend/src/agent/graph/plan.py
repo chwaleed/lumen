@@ -89,6 +89,9 @@ def plan(state: AgentState, ctx: ToolContext, client=None,
         # would leave the following request's tool_use ids unanswered.
         "messages": [*flushed, {"role": "assistant", "content": result.content}],
         "tool_results": [],
+        # Consumed, so it is said once. Cleared here and not in `observe`
+        # because this is the node that actually sent it.
+        "nudge": None,
         "pending_tool_calls": result.tool_calls,
         "halt_reason": halt_reason,
     }
@@ -101,20 +104,32 @@ def plan(state: AgentState, ctx: ToolContext, client=None,
 
 
 def _flush(state: AgentState) -> list[dict]:
-    """The buffered results as ONE user turn, or no turn at all.
+    """The buffered results and any pending nudge, as ONE user turn.
 
     One turn and not one per result: a `tool_use` id whose `tool_result`
     arrives in its own message is a 400, and splitting parallel results also
     teaches the model to stop making parallel calls.
 
-    The stall nudge is deliberately NOT injected here. `observe` appends it to
-    `messages` itself when the counter trips, so adding it on a non-zero
-    `stalls` would both duplicate the text and repeat it on every later turn --
-    the counter stays up until progress resets it, while the nudge is meant to
-    be said once.
+    The stall nudge rides in that SAME turn, as a trailing text block after
+    the results. `observe` used to append it to `messages` as a user turn of
+    its own, which put it between the assistant turn's `tool_use` blocks and
+    the results answering them -- the API requires the `tool_result` message
+    immediately after, so every nudge was a guaranteed 400 and the soft brake
+    killed the run it exists to rescue (B4). This node is the only one that
+    knows when the user turn is complete, because it owns the flush.
+
+    The nudge is still said exactly once: `observe` writes `nudge` on every
+    pass, None included, so it is cleared the moment progress resumes rather
+    than being re-derived from a `stalls` counter that stays up.
     """
-    buffered = list(state.get("tool_results") or ())
-    return [{"role": "user", "content": buffered}] if buffered else []
+    content = [*(state.get("tool_results") or ())]
+    nudge = state.get("nudge")
+    if nudge:
+        # AFTER the results, not before: `tool_result` blocks lead their
+        # message, and this is commentary on the results rather than a
+        # preface to them.
+        content.append({"type": "text", "text": nudge})
+    return [{"role": "user", "content": content}] if content else []
 
 
 def _record(state: AgentState, ctx: ToolContext, result: ModelResult,

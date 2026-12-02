@@ -61,6 +61,14 @@ class AgentState(TypedDict):
     # this cannot collapse into a bool.
     stalls: int
 
+    # The stall nudge `observe` wrote, waiting for `plan` to say it. Carried
+    # here rather than appended to `messages` by `observe`, because at that
+    # moment `tool_results` is still buffered: a nudge of its own lands between
+    # the assistant turn's `tool_use` blocks and the `tool_result` that answers
+    # them, which is a 400 no stub can see. `plan` owns the flush, so `plan` is
+    # the only place that knows when the user turn is complete. B4.
+    nudge: str | None
+
     # LangGraph's managed value, not a counter this graph keeps: it is what
     # lets the graph route to `finalise` while steps remain instead of letting
     # a GraphRecursionError escape.

@@ -205,15 +205,17 @@ def observe(state: AgentState, ctx: ToolContext) -> dict:
                     message=halt_reason or nudge)
         session.commit()
 
-    changed = {
+    return {
         "iteration": state["iteration"] + 1,
         "halt_reason": halt_reason,
         "stalls": stalls,
+        # Handed to `plan` rather than appended to `messages` here. `plan` has
+        # `tool_results` still buffered at this point and flushes them as ONE
+        # user turn, so a nudge appended here becomes a text-only user turn
+        # sitting BETWEEN the assistant turn's `tool_use` blocks and the
+        # `tool_result` that answers them -- which the API rejects outright.
+        # Written on every pass, including None: `nudge` has no appending
+        # reducer, so clearing it is how a nudge gets said once rather than
+        # once per remaining turn. B4.
+        "nudge": nudge,
     }
-    if nudge is not None:
-        # Appended through `add_messages_whole`, so `plan` sees it as the last
-        # thing said before it asks again. A user turn rather than a system
-        # one: it is feedback about this run's behaviour, and the system prompt
-        # is frozen so the cached prefix survives.
-        changed["messages"] = [{"role": "user", "content": nudge}]
-    return changed

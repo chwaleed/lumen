@@ -236,6 +236,7 @@ def run_task(task_id: int, client, ctx: ToolContext) -> AgentTask:
         "halt_reason": None,
         "summary": None,
         "stalls": 0,
+        "nudge": None,
     }
     try:
         build_graph(ctx, client).invoke(state, config=run_config(ctx.settings))

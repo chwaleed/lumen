@@ -76,6 +76,10 @@ class TestAgentState:
             "task_id", "iteration", "messages", "pending_tool_calls",
             "tool_results", "halt_reason", "summary", "stalls",
             "remaining_steps",
+            # Not in the spec's list: `observe` hands the stall nudge to
+            # `plan` through state so it rides inside the flushed user turn
+            # instead of splitting a tool_use/tool_result pair. B4.
+            "nudge",
         }
 
     def test_remaining_steps_is_langgraphs_managed_value(self) -> None:

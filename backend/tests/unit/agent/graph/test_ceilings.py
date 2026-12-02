@@ -21,7 +21,12 @@ from src.agent.graph.observe import observe
 from src.agent.models import TASK_CANCELLED, TASK_TERMINAL_STATUSES, AgentTask
 from src.agent.tools.base import record_step
 from src.core.security import utc_now
-from tests.unit.agent.graph.conftest import task_with
+from tests.unit.agent.graph.conftest import (
+    StubModel,
+    run_graph,
+    stub_response,
+    task_with,
+)
 
 # Already gone by the time any test reads it, so the deadline case never
 # depends on how long the suite takes to get here.
@@ -236,9 +241,11 @@ class TestC16TheSoftBrake:
 
         assert out["halt_reason"] is None     # the run continues
         assert out["stalls"] == 1
-        # And the agent is told what it already tried, per C16.
-        assert "already tried" in out["messages"][0]["content"]
-        assert "read_file" in out["messages"][0]["content"]
+        # And the agent is told what it already tried, per C16. Handed over as
+        # `nudge` for `plan` to send inside the flushed turn, not appended to
+        # `messages` here -- see TestB4 below.
+        assert "already tried" in out["nudge"]
+        assert "read_file" in out["nudge"]
 
     def test_the_second_stall_halts(self, graph_ctx) -> None:
         ctx, engine, task_id = graph_ctx
@@ -248,7 +255,7 @@ class TestC16TheSoftBrake:
 
         assert out["halt_reason"] is not None
         assert out["halt_reason"].startswith("stall:")
-        assert "messages" not in out          # nothing to nudge, it is over
+        assert out["nudge"] is None           # nothing to nudge, it is over
 
     def test_progress_resets_the_counter(self, graph_ctx) -> None:
         # Reset and not decrement: one recovered stall must not leave a run
@@ -275,3 +282,96 @@ class TestC16TheSoftBrake:
         out = observe(_state(task_id, stalls=1), ctx)
 
         assert out["halt_reason"].startswith("max_iterations:")
+
+
+def _unanswered_tool_uses(stub) -> list[str]:
+    """Every `tool_use` id in a BUILT request the next turn fails to answer.
+
+    Read off `StubModel.calls` and not off state, because that is the only
+    place the defect exists. The API rejects a conversation where a `tool_use`
+    id has no `tool_result` in the message immediately after it; `messages`
+    may hold any shape at all and the stub will take it. B4 slipped past 908
+    tests because every one of them asserted on state.
+    """
+    def blocks(message) -> list[dict]:
+        content = message.get("content")
+        return [b for b in content if isinstance(b, dict)] if isinstance(
+            content, list) else []
+
+    unanswered = []
+    for index, call in enumerate(stub.calls):
+        messages = call["messages"]
+        for position, message in enumerate(messages):
+            if message.get("role") != "assistant":
+                continue
+            ids = [b["id"] for b in blocks(message) if b.get("type") == "tool_use"]
+            if not ids:
+                continue
+            following = (messages[position + 1]
+                         if position + 1 < len(messages) else None)
+            answered = set()
+            if following is not None and following.get("role") == "user":
+                answered = {b.get("tool_use_id") for b in blocks(following)}
+            unanswered += [
+                f"call {index}, messages.{position}: {tool_id}"
+                for tool_id in ids if tool_id not in answered
+            ]
+    return unanswered
+
+
+class TestB4TheNudgeDoesNotBreakTheToolPairing:
+    """The nudge cannot be its own user turn while results are still buffered.
+
+    `act` buffers results and `plan` flushes them as ONE user turn precisely so
+    every `tool_use` id is answered immediately (C1b). `observe` appending the
+    nudge straight into `messages` put a text-only user turn BETWEEN the
+    assistant turn and its results, which is a guaranteed 400 -- so the soft
+    brake killed the run it exists to rescue, and the second strike became
+    unreachable in production.
+    """
+
+    def _stalling_run(self, graph_ctx):
+        """A real run that trips the stall with results still in the buffer.
+
+        `agent_repeat_error_limit` is tightened to 2 so the trip costs two
+        iterations rather than four: the request shape under test is the same
+        either way, and the shorter script is the one a reader can follow.
+        """
+        ctx, _engine, _task_id = graph_ctx
+        ctx = dataclasses.replace(ctx, settings=ctx.settings.model_copy(
+            update={"agent_repeat_error_limit": 2}))
+        failing = [("read_file", {"path": "no/such.tex"})]
+        stub = StubModel([
+            stub_response(tool_calls=failing),   # iteration 0
+            stub_response(tool_calls=failing),   # iteration 1 -- stalls here
+            stub_response(text="done"),          # iteration 2, with the nudge
+        ])
+        return stub, run_graph(stub, ctx)
+
+    def test_every_tool_use_is_answered_in_the_next_turn(self, graph_ctx) -> None:
+        stub, _task = self._stalling_run(graph_ctx)
+
+        assert _unanswered_tool_uses(stub) == []
+
+    def test_the_nudge_still_reaches_the_model(self, graph_ctx) -> None:
+        # The pairing assertion above also passes if the nudge is simply
+        # dropped, which would silently disable C16 instead of 400ing it.
+        stub, _task = self._stalling_run(graph_ctx)
+
+        assert any("already tried" in str(call["messages"]) for call in stub.calls)
+
+    def test_the_nudged_run_reaches_a_clean_finish(self, graph_ctx) -> None:
+        # Live, this run failed with `error: ... BadRequestError 400`.
+        _stub, task = self._stalling_run(graph_ctx)
+
+        assert task.halt_reason is None
+        assert task.status in TASK_TERMINAL_STATUSES
+
+    def test_the_nudge_is_said_once(self, graph_ctx) -> None:
+        # `stalls` stays up until progress resets it, so a nudge emitted from
+        # a non-zero counter would repeat on every later turn.
+        stub, _task = self._stalling_run(graph_ctx)
+
+        said = sum(str(call["messages"]).count("already tried")
+                   for call in stub.calls[-1:])
+        assert said == 1
