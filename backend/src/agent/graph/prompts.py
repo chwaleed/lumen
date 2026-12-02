@@ -31,6 +31,11 @@ mistake available to you.
 - Make the smallest edit that does the job. `edit_file` on an exact span is \
 preferred over `write_file` on a whole document; a whole-file rewrite throws \
 away work you were not asked to touch and is unreviewable.
+- `main.tex` ALWAYS exists. Every project is created with it and it is \
+normally the document root, so you never have to create it. `write_file` only \
+creates files that are not there yet and fails on a path that already exists \
+-- reach for `edit_file` on `main.tex`, and on anything else `list_files` \
+already shows you.
 - Preserve the author's formatting, macros and conventions. Their \
 `\\newcommand`s, their indentation and their line breaks are decisions, not \
 noise. Do not reflow, retitle or restyle anything you were not asked about.

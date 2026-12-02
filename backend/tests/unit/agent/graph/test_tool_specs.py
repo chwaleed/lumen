@@ -61,6 +61,24 @@ class TestTheRequestCarriesWhatTheModelNeeds:
         system = stub.calls[-1]["system"]
         assert any(SYSTEM_PROMPT == block["text"] for block in system)
 
+    def test_the_prompt_says_main_tex_already_exists(self) -> None:
+        """Agents kept calling `write_file` on `main.tex` and burning a turn on
+        "'main.tex' already exists. Use edit_file to change it".
+
+        `create_default_project_files` creates `main.tex` unconditionally for
+        every project (`src/file_entries/service.py:34`), so the agent can be
+        told this as a fact rather than discovering it per run. Asserted on the
+        prompt text because that is the only place the knowledge lives -- there
+        is no code path to exercise.
+
+        Deliberately NOT asserted for `references.bib`: that one is created
+        only for the `academic` template, so the same sentence about it would
+        be false on every other project.
+        """
+        assert "`main.tex` ALWAYS exists" in SYSTEM_PROMPT
+        # And why, so the fact is actionable rather than trivia.
+        assert "fails on a path that already exists" in SYSTEM_PROMPT
+
     def test_the_system_block_is_cached(self, graph_ctx) -> None:
         # `tools` and `system` render ahead of every message, so this is the
         # most valuable breakpoint in the request: the prefix is identical on
