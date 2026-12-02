@@ -216,8 +216,9 @@ def client_enqueue_task(task_id: int, user_id: int) -> str:
 
     `DBOSClient` is DBOS's supported answer to exactly this shape -- enqueue
     from a web server, execute in a worker. It talks only to the system
-    database and registers no workflow code, so the API still never hosts a
-    runtime, imports no graph and runs no recovery.
+    database and registers no workflow code, so the API writes the queue row
+    without hosting a runtime: nothing here launches DBOS, claims an executor
+    id, polls the queue or recovers a workflow.
 
     Two options are load-bearing and neither is the client's default:
 
