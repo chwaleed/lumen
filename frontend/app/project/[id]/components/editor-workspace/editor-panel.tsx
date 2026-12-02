@@ -1,7 +1,7 @@
 "use client";
 
 import type { editor as MonacoEditor } from "monaco-editor";
-import { PanelLeftOpen } from "lucide-react";
+import { Loader2, PanelLeftOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useThemeStore } from "@/lib/stores/theme-store";
 import { ImagePreview } from "./image-preview";
@@ -11,6 +11,7 @@ import { MonacoLatexEditor } from "@/app/project/[id]/components/monaco-latex-ed
 import { SelectionActionPopup } from "@/app/project/[id]/components/selection-action-popup";
 import { quickSendToAgent } from "@/app/project/[id]/quick-agent-send";
 import { useProjectEditorHook, type EditorFile } from "@/app/project/[id]/use-project-editor-hook";
+import { useQuickEditHook } from "@/app/project/[id]/use-quick-edit-hook";
 import type { EditorSelection } from "./use-editor-selection";
 
 type EditorPanelProps = {
@@ -147,6 +148,44 @@ function EditorPanelAiChat() {
   );
 }
 
+/**
+ * Sits directly above the floating box, which is where the quick edit was
+ * asked for. A refusal has nowhere else to go on this path -- the agent panel
+ * is not involved and is deliberately left closed.
+ */
+function EditorPanelQuickEditStatus() {
+  const busy = useQuickEditHook((state) => state.busy);
+  const message = useQuickEditHook((state) => state.message);
+  const clearMessage = useQuickEditHook((state) => state.clearMessage);
+
+  if (!busy && !message) {
+    return null;
+  }
+
+  return (
+    <div className="absolute bottom-20 right-6 z-20 max-w-[calc(100%-3rem)] md:max-w-[450px]">
+      {busy ? (
+        <p
+          role="status"
+          className="flex items-center gap-2 rounded-xl border bg-background px-3 py-2 text-sm text-muted-foreground shadow-lg"
+        >
+          <Loader2 className="size-4 shrink-0 animate-spin" />
+          Editing the selection...
+        </p>
+      ) : (
+        <button
+          type="button"
+          aria-label="Dismiss the quick edit error"
+          onClick={clearMessage}
+          className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-left text-sm text-destructive shadow-lg"
+        >
+          {message}
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function EditorPanel({ selection, ...bodyProps }: EditorPanelProps) {
   return (
     <div className="relative flex h-full min-h-0 flex-col bg-background">
@@ -161,6 +200,8 @@ export function EditorPanel({ selection, ...bodyProps }: EditorPanelProps) {
         onSubmitPrompt={selection.submitPrompt}
         onSelectAction={selection.runAction}
       />
+
+      <EditorPanelQuickEditStatus />
 
       <EditorPanelAiChat />
     </div>
