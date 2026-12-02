@@ -341,6 +341,15 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
 
       consecutiveFailures = 0;
       const task = poll.payload.data;
+
+      // Checked again after the request, not only before it: the picker can
+      // switch runs while a poll is on the wire, and writing this one back
+      // then swaps the transcript under the user and orphans every payload
+      // fetch the run they chose has in flight.
+      if (get().task?.id !== taskId) {
+        return;
+      }
+
       set({ task });
       await fetchNewSteps(projectId, taskId, set, get);
 

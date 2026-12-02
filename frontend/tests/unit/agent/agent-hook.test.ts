@@ -443,6 +443,30 @@ describe("useAgentHook", () => {
       expect(useAgentHook.getState().task?.status).toBe("completed");
     });
 
+    it("does not put back a run the picker has moved off", async () => {
+      useAgentHook.setState({ task: task({ id: 11, status: "running" }) });
+      // The switch lands after the poll went out but before it came back,
+      // which is the window the guard before the request cannot see.
+      axiosRequest.mockImplementationOnce(async () => {
+        useAgentHook.setState({
+          task: task({ id: 9, status: "completed" }),
+          steps: [],
+          details: {},
+        });
+        return {
+          status: 200,
+          data: { success: true, message: "ok", data: task({ id: 11, status: "running" }) },
+        };
+      });
+
+      await useAgentHook.getState().resume("7", 11);
+
+      // Writing the polled run back here would swap the transcript under the
+      // user and orphan every payload fetch the new run has in flight.
+      expect(useAgentHook.getState().task?.id).toBe(9);
+      expect(useAgentHook.getState().steps).toEqual([]);
+    });
+
     it("does nothing when the project has never run the agent", async () => {
       respondWithApi(200, { success: true, data: [] });
 
