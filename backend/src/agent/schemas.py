@@ -37,6 +37,42 @@ class TaskCreate(BaseModel):
     mode: Literal["auto", "review"] = MODE_REVIEW
 
 
+class QuickEditRequest(BaseModel):
+    """What the one-shot edit takes: a passage, and what to do to it.
+
+    `selection` is NOT stripped, and that is deliberate rather than an
+    oversight. The reply is spliced back at the offsets the selection came
+    from, so the model is asked to preserve the passage's leading and trailing
+    whitespace -- stripping it here would mean asking the model to preserve
+    whitespace it was never shown. Its length is bounded in the service
+    instead, against the configured byte ceiling: a limit the deployer can move
+    does not belong in a frozen schema constraint.
+
+    `path` is optional because the editor may not have one (an unsaved buffer),
+    and it is a hint only -- nothing is read from disk by this route.
+    """
+
+    selection: Annotated[str, StringConstraints(min_length=1)]
+    # Bounded at the trust boundary, like `TaskCreate.prompt`: shorter, because
+    # an instruction for one passage is a sentence, not a brief.
+    instruction: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2_000)
+    ]
+    path: str | None = None
+
+
+class QuickEditResponse(BaseModel):
+    """The replacement, and nothing else.
+
+    No task id, no status, no overlay row: the editor applies this text to the
+    selection it already has, and Monaco's own undo stack is the way back. A
+    refusal is an error response rather than a null here, so the panel never
+    has to decide what an empty replacement means.
+    """
+
+    replacement: str
+
+
 class PathSelection(BaseModel):
     """The optional `paths` body accept and reject take. None means every
     pending path, which is the accept-all default the panel offers."""

@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,6 +25,7 @@ from src.agent.models import (
     TASK_AWAITING_REVIEW,
     TASK_COMPLETED,
     AgentFileEdit,
+    AgentQuickEdit,
     AgentStep,
     AgentTask,
 )
@@ -39,8 +41,9 @@ from src.file_snapshots.service import (
     get_latest_file_snapshot,
 )
 from src.main import create_app
+from tests.unit.agent.graph.conftest import StubModel, stub_response
 
-BODY = "\n".join(f"line {n}" for n in range(1, 10))
+BODY ="\n".join(f"line {n}" for n in range(1, 10))
 EDITED = BODY.replace("line 1", "LINE ONE")
 
 
@@ -778,3 +781,188 @@ def test_cancelling_a_queued_run_still_says_why_it_stopped(api) -> None:
     # `observe`'s own constant, so the panel never has to match two wordings
     # for one event.
     assert cancelled["halt_reason"].startswith("cancelled:")
+
+
+# ---------------------------------------------------------------------------
+# The one-shot edit. No task, no overlay, no poll -- and the same daily cap.
+# ---------------------------------------------------------------------------
+
+
+def reply(monkeypatch: pytest.MonkeyPatch, *responses) -> StubModel:
+    """Script the model behind the quick-edit route.
+
+    Patched at `build_client`, so the REAL `quick_edit` runs -- prompt, guards,
+    refusal handling and pricing -- with only the SDK call stubbed. Patching
+    the service's own `run_quick_edit` instead would prove nothing about the
+    cost that gets recorded.
+    """
+    from src.agent import quick_edit as quick_edit_module
+
+    stub = StubModel(list(responses))
+    monkeypatch.setattr(
+        quick_edit_module, "build_client",
+        lambda settings: SimpleNamespace(messages=stub),
+    )
+    return stub
+
+
+def edit(client: TestClient, headers: dict[str, str], project_id: int, **body):
+    payload = {"selection": "The results was good.", "instruction": "fix grammar", **body}
+    return client.post(
+        f"/projects/{project_id}/agent/quick-edit", json=payload, headers=headers
+    )
+
+
+def quick_edit_rows(uid: int) -> list[AgentQuickEdit]:
+    with db() as session:
+        return list(session.exec(
+            select(AgentQuickEdit).where(AgentQuickEdit.user_id == uid)
+        ).all())
+
+
+class TestQuickEdit:
+    def test_returns_the_replacement_and_creates_no_task(self, api, monkeypatch) -> None:
+        """The whole point: text in, text out, nothing to track. The editor
+        applies it to the selection it already has and Monaco undoes it."""
+        client, enqueued = api
+        headers = auth(client, "qe-happy@example.com")
+        project_id = new_project(client, headers)
+        reply(monkeypatch, stub_response(text="The results were good.", output_tokens=8))
+
+        response = edit(client, headers, project_id)
+
+        assert response.status_code == 200, response.text
+        assert response.json()["data"] == {"replacement": "The results were good."}
+        # No run, so nothing was queued and the project's active slot is free.
+        assert enqueued == []
+        assert client.get(
+            f"/projects/{project_id}/agent/tasks", headers=headers
+        ).json()["data"] == []
+
+    def test_the_selection_and_instruction_reach_the_model(self, api, monkeypatch) -> None:
+        client, _ = api
+        headers = auth(client, "qe-prompt@example.com")
+        project_id = new_project(client, headers)
+        stub = reply(monkeypatch, stub_response(text="x"))
+
+        edit(client, headers, project_id,
+             selection="  \\emph{draft} text\n", instruction="make it formal",
+             path="chapters/one.tex")
+
+        sent = stub.calls[0]["messages"][0]["content"]
+        assert "  \\emph{draft} text\n" in sent
+        assert "make it formal" in sent
+        assert "chapters/one.tex" in sent
+
+    def test_the_cost_is_recorded(self, api, monkeypatch) -> None:
+        """800 input at $5/Mtok plus 100 output at $25/Mtok is 6500 µ$."""
+        client, _ = api
+        headers = auth(client, "qe-cost@example.com")
+        project_id = new_project(client, headers)
+        reply(monkeypatch, stub_response(text="x", input_tokens=800, output_tokens=100))
+
+        edit(client, headers, project_id)
+
+        rows = quick_edit_rows(user_id("qe-cost@example.com"))
+        assert len(rows) == 1
+        assert rows[0].project_id == project_id
+        assert rows[0].input_tokens == 800
+        assert rows[0].output_tokens == 100
+        assert rows[0].cost_microdollars == 6500
+
+    def test_the_daily_cap_counts_what_a_quick_edit_spent(self, api, monkeypatch) -> None:
+        """The load-bearing one, end to end: a quick edit must move the number
+        `budget.py` returns, or this route is uncapped AI spend. 800_000 input
+        tokens at $5/Mtok is $4, and (5_000_000 - 4_000_000) // 25 = 40_000 --
+        against the 200_000 a user who has spent nothing gets (E4, above)."""
+        client, _ = api
+        headers = auth(client, "qe-cap@example.com")
+        project_id = new_project(client, headers)
+        reply(monkeypatch, stub_response(text="x", input_tokens=800_000))
+
+        assert edit(client, headers, project_id).status_code == 200
+
+        # Same cap, narrower ceiling -- the quick edit spent from it.
+        assert submit(client, headers, project_id).json()["data"]["max_tokens"] == 40_000
+
+    def test_429_past_the_cap_and_the_model_is_never_called(self, api, monkeypatch) -> None:
+        client, _ = api
+        headers = auth(client, "qe-broke@example.com")
+        project_id = new_project(client, headers)
+        spend(user_id("qe-broke@example.com"), project_id, 4_990_000)
+        stub = reply(monkeypatch)
+
+        response = edit(client, headers, project_id)
+
+        assert response.status_code == 429, response.text
+        assert response.json()["success"] is False
+        # Refused before the request, so nothing was spent and nothing recorded.
+        assert stub.calls == []
+        assert quick_edit_rows(user_id("qe-broke@example.com")) == []
+
+    def test_an_oversized_selection_is_413(self, api, monkeypatch) -> None:
+        client, _ = api
+        headers = auth(client, "qe-huge@example.com")
+        project_id = new_project(client, headers)
+        stub = reply(monkeypatch)
+        settings = get_settings()
+
+        response = edit(client, headers, project_id,
+                        selection="x" * (settings.agent_max_read_bytes + 1))
+
+        assert response.status_code == 413, response.text
+        assert stub.calls == []
+
+    def test_a_refusal_is_422_and_still_charged(self, api, monkeypatch) -> None:
+        """A refusal is an HTTP 200 that billed for the input it declined, so
+        the spend row has to outlive the error the user sees."""
+        client, _ = api
+        headers = auth(client, "qe-refused@example.com")
+        project_id = new_project(client, headers)
+        reply(monkeypatch, stub_response(stop_reason="refusal", input_tokens=400))
+
+        response = edit(client, headers, project_id)
+
+        assert response.status_code == 422, response.text
+        assert response.json()["success"] is False
+        rows = quick_edit_rows(user_id("qe-refused@example.com"))
+        assert len(rows) == 1
+        assert rows[0].cost_microdollars == 2000
+
+    def test_an_empty_selection_is_422(self, api, monkeypatch) -> None:
+        client, _ = api
+        headers = auth(client, "qe-empty@example.com")
+        project_id = new_project(client, headers)
+        reply(monkeypatch)
+
+        assert edit(client, headers, project_id, selection="").status_code == 422
+
+    def test_another_users_project_is_404_never_403(self, api, monkeypatch) -> None:
+        """ADR 0003, for the tenth route as for the other nine: a 403 would
+        confirm the project exists."""
+        client, _ = api
+        owner = auth(client, "qe-owner@example.com")
+        project_id = new_project(client, owner, "owned")
+        stranger = auth(client, "qe-stranger@example.com")
+        stub = reply(monkeypatch, stub_response(text="x"))
+
+        response = edit(client, stranger, project_id)
+
+        assert response.status_code == 404, response.text
+        assert response.json()["success"] is False
+        # Ownership is resolved before anything is spent.
+        assert stub.calls == []
+
+    def test_the_route_is_mounted_once(self, api) -> None:
+        """The surface grew by exactly one route; `TestOwnership` filters on
+        `/agent/tasks` and so cannot see this one."""
+        from src.main import create_app
+
+        app = create_app(init_db_on_startup=False)
+        mounted = {
+            (method, route.path)
+            for route in app.routes
+            for method in getattr(route, "methods", set())
+            if "/agent/quick-edit" in getattr(route, "path", "")
+        }
+        assert mounted == {("POST", "/projects/{project_id}/agent/quick-edit")}

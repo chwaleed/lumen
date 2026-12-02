@@ -1,5 +1,6 @@
-"""The nine agent routes. Thin by construction: every one of them resolves the
-project, calls `service.py`, and serialises what comes back.
+"""The agent routes: nine for a run, and one for a one-shot edit. Thin by
+construction: every one of them resolves the project, calls `service.py`, and
+serialises what comes back.
 
 Every route 404s for another user's project, and the 404 comes from the same
 `get_project_for_user` the rest of the API uses -- ADR 0003, and the reason the
@@ -16,6 +17,8 @@ from src.agent.models import AgentStep, AgentTask
 from src.agent.schemas import (
     DiffResponse,
     PathSelection,
+    QuickEditRequest,
+    QuickEditResponse,
     StepPage,
     StepResponse,
     TaskCreate,
@@ -105,6 +108,28 @@ def post_task(
     task = service.submit_task(session, project, current_user, payload, settings)
     return ApiResponseBuilder.success(
         data=_task(session, task), message="Agent task queued."
+    )
+
+
+@router.post("/{project_id}/agent/quick-edit", response_model=ApiResponse)
+def post_quick_edit(
+    project_id: int,
+    payload: QuickEditRequest,
+    current_user: CurrentUser,
+    session: DbSession,
+    settings: AppSettings,
+) -> ApiResponse:
+    """Rewrite a selection with one model call. 429 past the daily cap.
+
+    Not a task: there is no 201, no id and nothing to poll. 413 for a selection
+    over the byte ceiling, 422 when the model declined or returned nothing
+    usable -- both carry a sentence the editor can show beside the selection.
+    """
+    project = get_project_for_user(session, current_user, project_id)
+    replacement = service.quick_edit(session, project, current_user, payload, settings)
+    return ApiResponseBuilder.success(
+        data=QuickEditResponse(replacement=replacement).model_dump(),
+        message="Edit ready.",
     )
 
 

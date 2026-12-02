@@ -1,4 +1,4 @@
-"""The agent's service layer: the nine routes' worth of validation and DB work.
+"""The agent's service layer: the routes' worth of validation and DB work.
 
 It COMPOSES what the earlier phases already shipped and reimplements none of
 it. Accept, reject, undo and the availability check are Phase 1's transaction
@@ -7,6 +7,10 @@ spend cap is `budget.py`; cancelling an in-flight build is the compile
 feature's own `cancel_job`. What is new here is submit's two refusals -- one
 active run per project, and the budget -- and the read-only shapes the panel
 polls.
+
+`quick_edit` is the exception to the composition: it is one model call with no
+task, no overlay and no queue behind it. It still goes through `budget.py`,
+because the cap is the one thing every path to a model has to share.
 """
 from __future__ import annotations
 
@@ -34,12 +38,15 @@ from src.agent.models import (
     TASK_CANCELLED,
     TASK_TERMINAL_STATUSES,
     AgentFileEdit,
+    AgentQuickEdit,
     AgentStep,
     AgentTask,
 )
 from src.agent.overlay import overlay_rows
+from src.agent.quick_edit import SelectionTooLarge, max_tokens_for
+from src.agent.quick_edit import quick_edit as run_quick_edit
 from src.agent.replacements import ReplacementError
-from src.agent.schemas import AppliedFile, FileDiff, TaskCreate
+from src.agent.schemas import AppliedFile, FileDiff, QuickEditRequest, TaskCreate
 from src.auth.models import User
 from src.compiles.models import TERMINAL_STATUSES as COMPILE_TERMINAL
 from src.compiles.models import CompileJob
@@ -66,6 +73,10 @@ OVER_BUDGET = (
     "You have used {spent} of your {cap} microdollar agent budget for the "
     "last 24 hours, which leaves fewer than {floor} tokens to work with. "
     "Try again later."
+)
+OVER_BUDGET_EDIT = (
+    "You have used {spent} of your {cap} microdollar AI budget for the last 24 "
+    "hours, which is not enough left for this edit. Try again later."
 )
 
 
@@ -160,6 +171,69 @@ def submit_task(
 
     _enqueue(task)
     return task
+
+
+def quick_edit(
+    session: Session,
+    project: Project,
+    user: User,
+    payload: QuickEditRequest,
+    settings: Settings,
+) -> str:
+    """One model call, priced against the same daily cap as a run.
+
+    No task row, no overlay and no enqueue: there is nothing to track, because
+    the call either returns the replacement to the editor or it does not. What
+    it DOES share with submit is the budget, and in the same direction -- 429
+    past the cap -- because a path to the model that spent from nothing would
+    be §6.1's attack with the task row removed.
+
+    The 429 is answered against `max_tokens_for`, the ceiling this exact
+    request will carry, rather than against `agent_min_tokens`: that floor is
+    the smallest run worth starting and refusing a 300-token edit by it would
+    reject every quick edit while $4 of budget was still unspent.
+
+    The spend row is written and COMMITTED before a refusal is raised. A
+    refusal is an HTTP 200 that billed for the input it read, so the row has to
+    outlive the 422 the user sees; losing it would make refusals the cheap way
+    to spend uncounted.
+    """
+    needed = max_tokens_for(payload.selection, settings)
+    budget = user_budget(session, user.id, settings)
+    if budget.max_tokens < needed:
+        raise projects_exception(
+            OVER_BUDGET_EDIT.format(
+                spent=budget.spent,
+                cap=settings.agent_user_cost_cap_microdollars,
+            ),
+            http_status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
+    try:
+        result = run_quick_edit(
+            payload.selection, payload.instruction, settings, path=payload.path
+        )
+    except SelectionTooLarge as exc:
+        raise projects_exception(
+            str(exc), http_status.HTTP_413_CONTENT_TOO_LARGE
+        ) from None
+
+    session.add(AgentQuickEdit(
+        user_id=user.id,
+        project_id=project.id,
+        input_tokens=result.input_tokens,
+        cache_creation_tokens=result.cache_creation_tokens,
+        cache_read_tokens=result.cache_read_tokens,
+        output_tokens=result.output_tokens,
+        cost_microdollars=result.cost_microdollars,
+    ))
+    session.commit()
+
+    if result.refusal is not None:
+        raise projects_exception(
+            result.refusal, http_status.HTTP_422_UNPROCESSABLE_CONTENT
+        )
+    return result.replacement
 
 
 def list_tasks(session: Session, project: Project) -> list[AgentTask]:
