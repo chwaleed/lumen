@@ -200,6 +200,18 @@
 .context-view.monaco-component {
   display: none !important;
 }
+
+/* Radix wraps a ScrollArea's content in an inline-styled `display: table`,
+   which sizes to its widest child -- so one long line stretches the whole
+   scroller instead of scrolling inside the element that overflows. Our
+   `ScrollArea` never renders a horizontal scrollbar, so that width is not
+   reachable anyway: it just silently clips. Block makes the content track the
+   viewport, and anything wide (an agent code block, a tool payload) scrolls
+   in its own box. Inline styles mean `!important` is the only lever. */
+[data-slot="scroll-area-viewport"] > div {
+  display: block !important;
+}
+
 @layer components {
   .landing-hero-backdrop {
     background:
