@@ -116,6 +116,49 @@ class AgentTask(SQLModel, table=True):
         DateTime(timezone=True), nullable=True))
 
 
+class AgentQuickEdit(SQLModel, table=True):
+    """One one-shot edit's spend. This table exists for `budget.py` and for
+    nothing else.
+
+    A quick edit is a single model call with no task, no overlay and no
+    transcript, so none of the agent's rows describe it. That makes it a NEW
+    PATH TO THE MODEL, and §6.1's cap is a sum over `agent_tasks` -- which means
+    without this row a user could spend roughly $0.06 a call, for ever,
+    completely uncounted. Exactly the attack the cap exists to prevent, reached
+    by a route that never creates a task.
+
+    So the row carries the two things the cap needs -- the user and the clock --
+    plus the four counters, because `cost_microdollars` is a derived number and
+    a pricing change would otherwise leave no way to tell what was actually
+    bought. `project_id` is here for support rather than for the cap: the cap is
+    per user on purpose (per project is the boundary the attack walks around).
+
+    Written on EVERY call, including a refused one: a refusal is an HTTP 200
+    that bills for the input it read.
+    """
+
+    __tablename__ = "agent_quick_edits"
+    __table_args__ = (
+        # The budget query's exact shape: this user, this window.
+        Index("idx_agent_quick_edits_user_created", "user_id", "created_at"),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(Integer, primary_key=True))
+    user_id: int = Field(sa_column=Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False))
+    project_id: int = Field(sa_column=Column(
+        Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False))
+
+    input_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    cache_creation_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    cache_read_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    output_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+    cost_microdollars: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default="0"))
+
+    created_at: datetime = Field(default_factory=utc_now, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()))
+
+
 class AgentStep(SQLModel, table=True):
     """The transcript. The system of record for what a run did.
 
