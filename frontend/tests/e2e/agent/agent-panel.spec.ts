@@ -374,7 +374,9 @@ test.describe("agent panel @backend", () => {
     // Cancel is a real call too, and it is what leaves the project submittable
     // again for the next test run.
     await panel.getByRole("button", { name: "Cancel run" }).click();
-    await expect(panel.getByText("Cancelled")).toBeVisible();
+    // Exact, because cancelling now also writes a halt reason, and "Stopped
+    // early: cancelled: ..." is a substring match on the status badge's text.
+    await expect(panel.getByText("Cancelled", { exact: true })).toBeVisible();
     await proof("real run cancelled");
   });
 });
