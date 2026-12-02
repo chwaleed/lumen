@@ -2,7 +2,7 @@ import { afterAll, beforeEach, describe, expect, it } from "bun:test";
 import { axiosRequest, resetAxiosMock, respondWithApi } from "../support/axios-mock";
 import { useQuickEditHook } from "@/app/project/[id]/use-quick-edit-hook";
 import { useProjectEditorHook } from "@/app/project/[id]/use-project-editor-hook";
-import { quickSendToAgent } from "@/app/project/[id]/quick-agent-send";
+import { runQuickEditOnSelection } from "@/app/project/[id]/components/editor-workspace/use-editor-selection";
 import { useAgentHook } from "@/app/project/[id]/use-agent-hook";
 
 const SELECTION = "  The results was good.\n";
@@ -152,59 +152,94 @@ describe("useQuickEditHook.run", () => {
   });
 });
 
-describe("quickSendToAgent with a selection", () => {
+describe("useQuickEditHook.cancel", () => {
+  /** The signal the client was handed, so the abort is the real one. */
+  function sentSignal() {
+    return (axiosRequest.mock.calls.at(-1)?.[0] as { signal?: AbortSignal } | undefined)?.signal;
+  }
+
+  it("aborts the request and reports nothing at all", async () => {
+    respondWithApi(200, { success: true, data: { replacement: REPLACEMENT } });
+    const editor = fakeEditor();
+
+    const inFlight = run(editor);
+    const signal = sentSignal();
+    expect(signal?.aborted).toBe(false);
+
+    useQuickEditHook.getState().cancel();
+
+    expect(signal?.aborted).toBe(true);
+    expect(await inFlight).toBe(false);
+
+    // The document is untouched and the cancel is not an error: a user action
+    // has no message to show.
+    expect(editor.edits).toHaveLength(0);
+    expect(useQuickEditHook.getState()).toMatchObject({ busy: false, message: null });
+  });
+
+  it("frees the next submit, which is not refused as a double send", async () => {
+    respondWithApi(200, { success: true, data: { replacement: REPLACEMENT } });
+    const editor = fakeEditor();
+
+    const cancelled = run(editor);
+    useQuickEditHook.getState().cancel();
+    await cancelled;
+
+    expect(await run(editor)).toBe(true);
+    expect(editor.edits).toHaveLength(1);
+  });
+
+  it("does nothing when no edit is in flight", () => {
+    useQuickEditHook.getState().cancel();
+
+    expect(useQuickEditHook.getState()).toMatchObject({ busy: false, message: null });
+  });
+});
+
+describe("runQuickEditOnSelection", () => {
   function selectedEditor(editor: ReturnType<typeof fakeEditor>) {
     resetEditor({
-      aiChatPrompt: "fix the grammar",
       activeFileId: "f1",
       openFiles: [{ id: "f1", name: "one.tex" }],
-      // `isEmpty` is what `hasEditorSelection` reads off the live editor.
-      editorInstance: {
-        ...editor,
-        getSelection: () => ({ ...editor.getSelection(), isEmpty: () => false }),
-      } as never,
+      editorInstance: editor as never,
     });
   }
 
-  it("clears and collapses the box, and starts no agent run", async () => {
+  it("sends the instruction and the passage as separate fields", async () => {
     respondWithApi(200, { success: true, data: { replacement: REPLACEMENT } });
     const editor = fakeEditor();
     selectedEditor(editor);
 
-    await quickSendToAgent();
+    expect(await runQuickEditOnSelection("Rewrite this passage.")).toBe(true);
 
+    // The passage is never inlined into the instruction -- that is what the
+    // backend's 2000-character instruction cap used to choke on.
+    expect(requestBody()).toEqual({
+      selection: SELECTION,
+      instruction: "Rewrite this passage.",
+      path: "one.tex",
+    });
     expect(editor.edits).toHaveLength(1);
-    expect(useProjectEditorHook.getState().aiChatPrompt).toBe("");
-    expect(useProjectEditorHook.getState().isAiChatExpanded).toBe(false);
-    expect(useProjectEditorHook.getState().aiChatHistory).toEqual(["fix the grammar"]);
+  });
 
-    // No task, no panel: a quick edit is not a run.
+  it("starts no agent run and leaves the chat box alone", async () => {
+    respondWithApi(200, { success: true, data: { replacement: REPLACEMENT } });
+    selectedEditor(fakeEditor());
+
+    await runQuickEditOnSelection("Rewrite this passage.");
+
+    // Not a run: no task, no panel, no expanded chat.
     expect(useAgentHook.getState().task).toBeNull();
     expect(useProjectEditorHook.getState().activeSidebarTab).toBe("files");
+    expect(useProjectEditorHook.getState().aiChatPrompt).toBe("");
+    expect(axiosRequest.mock.calls.at(-1)?.[0]?.url).toBe("/api/projects/p1/agent/quick-edit");
     expect(axiosRequest).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the prompt in the box when the edit is refused", async () => {
-    respondWithApi(422, { success: false, message: "The model returned nothing usable.", data: null });
-    selectedEditor(fakeEditor());
+  it("does nothing without a mounted editor", async () => {
+    resetEditor({ editorInstance: null });
 
-    await quickSendToAgent();
-
-    expect(useProjectEditorHook.getState().aiChatPrompt).toBe("fix the grammar");
-    expect(useProjectEditorHook.getState().isAiChatExpanded).toBe(true);
-    expect(useQuickEditHook.getState().message).toBe("The model returned nothing usable.");
-  });
-
-  it("still starts a run when nothing is selected", async () => {
-    respondWithApi(200, { success: true, data: null });
-    resetEditor({
-      aiChatPrompt: "tighten chapter two",
-      editorInstance: { getSelection: () => ({ isEmpty: () => true }) } as never,
-    });
-
-    await quickSendToAgent();
-
-    expect(axiosRequest.mock.calls.at(-1)?.[0]?.url).toBe("/api/projects/p1/agent/tasks");
-    expect(useProjectEditorHook.getState().activeSidebarTab).toBe("ai");
+    expect(await runQuickEditOnSelection("Rewrite this passage.")).toBe(false);
+    expect(axiosRequest).not.toHaveBeenCalled();
   });
 });
