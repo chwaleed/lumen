@@ -1,0 +1,377 @@
+import type { Page } from "@playwright/test";
+import { signInAsNewUser } from "../support/auth";
+import { expect, test } from "../support/test-base";
+
+/**
+ * E11 -- the panel drives a run end to end.
+ *
+ * Two layers, because they fail for different reasons:
+ *
+ * - The stubbed tests still need the API (the project route is a Server
+ *   Component, so `page.route` cannot fake the project itself) but fake the
+ *   agent endpoints in the browser. They drive the whole flow deterministically
+ *   without a model: step list, totals, cancel, per-file accept, undo.
+ * - "reaches the real agent routes" stubs nothing. It is this phase's seam, and
+ *   the only thing that proves the panel and the router agree on the contract.
+ *   It deliberately stops at "the run was accepted and is on the queue": a run
+ *   that finishes needs a real model call, which no test makes.
+ */
+
+const TASK_ID = 11;
+
+/** The mutable world the stub serves. Tests advance it between polls. */
+type AgentWorld = {
+  task: Record<string, unknown> | null;
+  steps: Record<string, unknown>[];
+  files: Record<string, unknown>[];
+};
+
+function envelope(data: unknown, message = "ok") {
+  return JSON.stringify({ success: true, message, data });
+}
+
+function task(overrides: Record<string, unknown> = {}) {
+  return {
+    id: TASK_ID,
+    status: "queued",
+    mode: "review",
+    prompt: "Tighten the introduction.",
+    iterations_used: 0,
+    max_iterations: 25,
+    compiles_used: 0,
+    max_compiles: 20,
+    tokens_used: 0,
+    max_tokens: 2_000_000,
+    cost_microdollars: 0,
+    halt_reason: null,
+    summary: null,
+    review_expires_at: null,
+    undo_available: false,
+    created_at: "2026-12-02T10:00:00Z",
+    started_at: null,
+    finished_at: null,
+    ...overrides,
+  };
+}
+
+function step(overrides: Record<string, unknown> = {}) {
+  return {
+    seq: 1,
+    node: "plan",
+    iteration: 1,
+    tool_name: null,
+    message: "Reading chapters/intro.tex first.",
+    error: null,
+    duration_ms: 2140,
+    cost_microdollars: 4200,
+    created_at: "2026-12-02T10:00:01Z",
+    ...overrides,
+  };
+}
+
+function file(overrides: Record<string, unknown> = {}) {
+  return {
+    path: "chapters/intro.tex",
+    op: "edit",
+    status: "pending",
+    preview_content: "\\section{Introduction}\nA tighter opening.",
+    conflicted: false,
+    drifted: false,
+    ...overrides,
+  };
+}
+
+/**
+ * Fakes the agent endpoints the store talks to.
+ *
+ * One handler for all of them rather than eight `page.route` calls: Playwright
+ * resolves overlapping patterns by registration order, and a single dispatch
+ * keeps that from mattering.
+ */
+async function stubAgent(page: Page, world: AgentWorld) {
+  const submitted: Record<string, unknown>[] = [];
+
+  await page.route("**/api/projects/*/agent/**", async (route) => {
+    const url = new URL(route.request().url());
+    const method = route.request().method();
+    const json = (data: unknown) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: envelope(data) });
+
+    if (url.pathname.endsWith("/agent/tasks")) {
+      if (method === "POST") {
+        const body = route.request().postDataJSON() as Record<string, unknown>;
+        submitted.push(body);
+        world.task = task({ status: "queued", prompt: body.prompt, mode: body.mode });
+        return json(world.task);
+      }
+      return json(world.task ? [world.task] : []);
+    }
+
+    // The poll endpoint, and what every accept/reject/undo re-reads afterwards.
+    if (/\/agent\/tasks\/\d+$/.test(url.pathname)) {
+      return json(world.task);
+    }
+
+    if (url.pathname.endsWith("/steps")) {
+      const offset = Number(url.searchParams.get("offset") ?? 0);
+      return json({ steps: world.steps.slice(offset), total: world.steps.length });
+    }
+
+    if (url.pathname.endsWith("/diff")) {
+      return json({ files: world.files });
+    }
+
+    if (url.pathname.endsWith("/cancel")) {
+      world.task = { ...world.task, status: "cancelled" };
+      return json(world.task);
+    }
+
+    if (url.pathname.endsWith("/accept") || url.pathname.endsWith("/reject")) {
+      const accepted = url.pathname.endsWith("/accept");
+      const body = route.request().postDataJSON() as { paths?: string[] };
+      const paths = body?.paths;
+
+      world.files = world.files.map((entry) =>
+        !paths || paths.includes(entry.path as string)
+          ? { ...entry, status: accepted ? "applied" : "rejected" }
+          : entry
+      );
+      const settled = world.files.every((entry) => entry.status !== "pending");
+      world.task = {
+        ...world.task,
+        // Undo exists as soon as something has been written, and review stays
+        // open while any file is still pending.
+        undo_available: accepted,
+        status: settled ? (accepted ? "completed" : "rejected") : "awaiting_review",
+      };
+      return json(world.files);
+    }
+
+    if (url.pathname.endsWith("/undo")) {
+      world.files = world.files.map((entry) => ({ ...entry, status: "pending" }));
+      world.task = { ...world.task, undo_available: false, status: "awaiting_review" };
+      return json(world.files);
+    }
+
+    return json(null);
+  });
+
+  return submitted;
+}
+
+async function newProject(page: Page, name: string) {
+  const created = await page.request.post("/api/projects", {
+    data: { name, template_id: "academic" },
+  });
+  expect(created.ok()).toBe(true);
+  return (await created.json()).data.id as number;
+}
+
+/**
+ * Opens the editor and waits for it to be interactive.
+ *
+ * Playwright considers a server-rendered button clickable the moment it is
+ * painted, which is before React has attached its handler. Monaco only ever
+ * mounts on the client, so its presence stands in for "hydrated".
+ */
+async function openPanel(page: Page, projectId: number) {
+  await page.goto(`/project/${projectId}`);
+  await expect(page.locator(".monaco-editor").first()).toBeVisible({ timeout: 30_000 });
+  await page.getByRole("button", { name: "Open the agent panel" }).click();
+  return page.getByRole("complementary", { name: "Agent" });
+}
+
+test.describe("agent panel @backend", () => {
+  let projectId: number;
+
+  test.beforeEach(async ({ page }) => {
+    await signInAsNewUser(page, "agent");
+    projectId = await newProject(page, "Agent Project");
+  });
+
+  test("drives a run from prompt to accepted diff", async ({ page, proof }) => {
+    const world: AgentWorld = { task: null, steps: [], files: [] };
+    await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+    await expect(panel.getByLabel("Agent prompt")).toBeVisible();
+    // Review is the default: an agent that silently rewrites a thesis is not a
+    // good first impression.
+    await expect(panel.getByRole("button", { name: "Review" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    await proof("empty agent panel in review mode");
+
+    await panel.getByLabel("Agent prompt").fill("Tighten the introduction.");
+
+    // The first poll finds a running task with one step on it.
+    world.steps = [step()];
+    const submit = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/agent/tasks") && response.request().method() === "POST"
+    );
+    await panel.getByRole("button", { name: "Start agent" }).click();
+    // Wait for the POST to land before advancing the world: the handler writes
+    // the queued task, and mutating first would be overwritten by it.
+    await submit;
+    world.task = task({ status: "running", iterations_used: 1, cost_microdollars: 4200 });
+
+    await expect(panel.getByText("Running")).toBeVisible();
+    await expect(panel.getByText("Reading chapters/intro.tex first.")).toBeVisible();
+    await expect(panel.getByLabel("Run totals")).toContainText("1/25");
+    await proof("live step list while the run goes");
+
+    // The step list grows and the totals move as the run progresses.
+    world.steps = [...world.steps, step({ seq: 2, node: "act", tool_name: "edit_file", message: "Rewrote the opening paragraph.", duration_ms: 940 })];
+    world.task = task({ status: "running", iterations_used: 2, compiles_used: 1, cost_microdollars: 12500 });
+
+    await expect(panel.getByText("Rewrote the opening paragraph.")).toBeVisible();
+    await expect(panel.getByLabel("Agent steps").locator("li")).toHaveCount(2);
+    await expect(panel.getByLabel("Run totals")).toContainText("2/25");
+    await expect(panel.getByLabel("Run totals")).toContainText("1/20");
+    await expect(panel.getByLabel("Run totals")).toContainText("$0.0125");
+
+    // Review: one clean file, one drifted, one conflicted.
+    world.files = [
+      file(),
+      file({ path: "chapters/method.tex", drifted: true }),
+      file({ path: "chapters/results.tex", conflicted: true }),
+    ];
+    world.task = task({
+      status: "awaiting_review",
+      iterations_used: 3,
+      compiles_used: 1,
+      cost_microdollars: 18811,
+      review_expires_at: "2026-12-04T17:38:16Z",
+      summary: "Rewrote the introduction and tightened the method.",
+    });
+
+    const review = panel.getByRole("region", { name: "Agent review" });
+    await expect(review).toBeVisible();
+    await expect(panel.getByText("Awaiting review")).toBeVisible();
+
+    // Accept-all is the default action, with per-file accept and reject beside
+    // every row for the runs that are not accepted whole.
+    await expect(review.getByRole("button", { name: "Accept all" })).toBeVisible();
+    const rows = review.locator("[data-agent-file]");
+    await expect(rows).toHaveCount(3);
+    await expect(rows.nth(0).getByRole("button", { name: "Accept" })).toBeEnabled();
+    await expect(rows.nth(0).getByRole("button", { name: "Reject" })).toBeEnabled();
+
+    // Drift is a warning, not a blocker: the row says so and Accept still works.
+    await expect(rows.nth(1)).toContainText("a file the agent read has changed");
+    await expect(rows.nth(1).getByRole("button", { name: "Accept" })).toBeEnabled();
+
+    // A conflicted file is called out rather than hidden, and its own Accept is
+    // disabled because the server would refuse it.
+    await expect(rows.nth(2)).toContainText("Conflicted");
+    await expect(rows.nth(2).getByRole("button", { name: "Accept" })).toBeDisabled();
+
+    // The expiry is surfaced so the sweeper's auto-reject is not a surprise.
+    await expect(review).toContainText("rejected automatically after");
+    await proof("per-file diff awaiting review");
+
+    // Per-file accept leaves the others pending.
+    await rows.nth(0).getByRole("button", { name: "Accept" }).click();
+    await expect(rows.nth(0)).toContainText("applied");
+    await expect(rows.nth(1).getByRole("button", { name: "Accept" })).toBeVisible();
+
+    // After accept, undo is offered while it is still valid.
+    const undo = review.getByRole("button", { name: "Undo these changes" });
+    await expect(undo).toBeVisible();
+    await proof("one file accepted, undo offered");
+
+    await undo.click();
+    await expect(review.getByRole("button", { name: "Undo these changes" })).toHaveCount(0);
+    await expect(rows.nth(0).getByRole("button", { name: "Accept" })).toBeVisible();
+    await proof("undone, back to pending");
+  });
+
+  test("accepts the whole diff in one click", async ({ page, proof }) => {
+    const world: AgentWorld = {
+      task: task({
+        status: "awaiting_review",
+        iterations_used: 3,
+        review_expires_at: "2026-12-04T17:38:16Z",
+      }),
+      steps: [step()],
+      files: [file(), file({ path: "chapters/method.tex" })],
+    };
+    await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+    const review = panel.getByRole("region", { name: "Agent review" });
+
+    await review.getByRole("button", { name: "Accept all" }).click();
+
+    await expect(review.locator("[data-agent-file]").nth(0)).toContainText("applied");
+    await expect(review.locator("[data-agent-file]").nth(1)).toContainText("applied");
+    await expect(panel.getByText("Completed")).toBeVisible();
+    await proof("whole diff accepted");
+  });
+
+  test("cancels a run that is still going", async ({ page, proof }) => {
+    const world: AgentWorld = {
+      task: task({ status: "running", iterations_used: 2 }),
+      steps: [step()],
+      files: [],
+    };
+    await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+    await expect(panel.getByText("Running")).toBeVisible();
+
+    await panel.getByRole("button", { name: "Cancel run" }).click();
+
+    await expect(panel.getByText("Cancelled")).toBeVisible();
+    // The prompt box comes back once nothing is in flight.
+    await expect(panel.getByRole("button", { name: "Start agent" })).toBeVisible();
+    await proof("cancelled run");
+  });
+
+  test("sends the chosen mode with the prompt", async ({ page }) => {
+    const world: AgentWorld = { task: null, steps: [], files: [] };
+    const submitted = await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+    await panel.getByRole("button", { name: "Auto" }).click();
+    await panel.getByLabel("Agent prompt").fill("Fix every undefined reference.");
+    await panel.getByRole("button", { name: "Start agent" }).click();
+
+    await expect(panel.getByText("Queued")).toBeVisible();
+    expect(submitted[0]).toEqual({
+      prompt: "Fix every undefined reference.",
+      mode: "auto",
+    });
+  });
+
+  /**
+   * The seam: no stubs at all, so this is the first real call the panel makes
+   * against the agent router. It asserts the contract holds end to end --
+   * relative path, proxy, router, service, database -- and stops short of a
+   * finished run, which would need a model call.
+   */
+  test("reaches the real agent routes @backend", async ({ page, proof }) => {
+    const panel = await openPanel(page, projectId);
+
+    // A project with no runs: the list route answered, and the panel believes it.
+    await expect(panel.getByText("Ask the agent to change this project")).toBeVisible();
+
+    await panel.getByLabel("Agent prompt").fill("Add a short conclusion section.");
+    await panel.getByRole("button", { name: "Start agent" }).click();
+
+    // The submit route created a row with this project's ceilings snapshotted
+    // onto it, and the panel is now watching it.
+    await expect(panel.getByText("Add a short conclusion section.")).toBeVisible();
+    await expect(panel.getByLabel("Run totals")).toContainText("/25");
+    await expect(panel.getByRole("button", { name: "Cancel run" })).toBeVisible();
+    await proof("real run accepted by the backend");
+
+    // Cancel is a real call too, and it is what leaves the project submittable
+    // again for the next test run.
+    await panel.getByRole("button", { name: "Cancel run" }).click();
+    await expect(panel.getByText("Cancelled")).toBeVisible();
+    await proof("real run cancelled");
+  });
+});
