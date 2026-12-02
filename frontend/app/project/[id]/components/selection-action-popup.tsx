@@ -1,5 +1,8 @@
-import { ArrowUp, Eye, RefreshCw, Wand2 } from "lucide-react";
+"use client";
+
+import { ArrowUp, Eye, Loader2, RefreshCw, Wand2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useQuickEditHook } from "@/app/project/[id]/use-quick-edit-hook";
 
 export type SelectionPopupState = {
   show: boolean;
@@ -18,6 +21,15 @@ type SelectionActionPopupProps = {
   onSelectAction: (action: SelectionAction) => void;
 };
 
+/**
+ * Everything a quick edit has to say, said here.
+ *
+ * The progress, the cancel and the refusal all render at the selection rather
+ * than in the floating chat box: the chat starts agent runs and opens the side
+ * panel, which a one-shot rewrite has no business doing. Reading the store
+ * directly keeps that out of the editor panel's props -- the popup is the only
+ * surface this path has.
+ */
 export function SelectionActionPopup({
   popup,
   prompt,
@@ -25,15 +37,60 @@ export function SelectionActionPopup({
   onSubmitPrompt,
   onSelectAction,
 }: SelectionActionPopupProps) {
+  const busy = useQuickEditHook((state) => state.busy);
+  const message = useQuickEditHook((state) => state.message);
+  const cancel = useQuickEditHook((state) => state.cancel);
+  const clearMessage = useQuickEditHook((state) => state.clearMessage);
+
   if (!popup.show) {
     return null;
   }
 
+  const frame =
+    "fixed z-30 w-64 overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-xl";
+  const position = { top: popup.y, left: popup.x };
+
+  if (busy) {
+    return (
+      <div className={frame} style={position}>
+        <div className="flex items-center gap-2 p-2">
+          <Loader2 className="size-4 shrink-0 animate-spin text-primary" />
+          <span role="status" className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+            Rewriting selection...
+          </span>
+          <Button
+            size="icon"
+            variant="ghost"
+            aria-label="Cancel the quick edit"
+            className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+            onClick={cancel}
+          >
+            <X className="size-4" />
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div
-      className="fixed z-30 w-64 overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-xl"
-      style={{ top: popup.y, left: popup.x }}
-    >
+    <div className={frame} style={position}>
+      {message ? (
+        <div className="flex items-start gap-2 border-b border-border/50 bg-destructive/10 p-2">
+          <p role="alert" className="min-w-0 flex-1 text-sm text-destructive">
+            {message}
+          </p>
+          <Button
+            size="icon"
+            variant="ghost"
+            aria-label="Dismiss the quick edit error"
+            className="size-6 shrink-0 text-destructive hover:text-destructive"
+            onClick={clearMessage}
+          >
+            <X className="size-3.5" />
+          </Button>
+        </div>
+      ) : null}
+
       <div className="border-b border-border/50 bg-muted/30 p-2">
         <div className="relative flex items-center">
           <input
