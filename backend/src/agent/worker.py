@@ -191,16 +191,28 @@ def enqueue_task(task_id: int, user_id: int) -> WorkflowHandle[None]:
 
 
 def start(settings: Settings | None = None) -> Settings:
-    """Bring DBOS up: configure, register the queue, launch.
+    """Bring DBOS up: configure, launch, THEN register the queue.
 
-    In this order, and the order is not cosmetic -- a queue registered after
-    `launch()` is not polled, and `launch()` is also what scans for incomplete
-    workflows left by a dead process and recovers them.
+    The order is not cosmetic, and it is the opposite of what this function
+    tried first. On `dbos==3.7.0` `DBOS.register_queue` is a runtime step: it
+    persists the queue's configuration to the system database and returns a
+    `Queue` reflecting what was stored. Called before `launch()` it raises
+    "System database accessed before DBOS was launched", so every call to
+    `start()` died on its second line.
+
+    Registering after `launch()` is therefore not a compromise but the designed
+    usage -- the poller reads the `queues` table rather than an in-process
+    registry, which is also why `on_conflict` exists: each restart re-registers
+    the same queue and updates the stored config.
+
+    `launch()` is also what scans for incomplete workflows left by a dead
+    process and recovers them, so a queue registered immediately after it is
+    in place before any recovered workflow can be dequeued.
     """
     settings = settings or get_settings()
     DBOS(config=dbos_config(settings))
-    register_queue(settings)
     DBOS.launch()
+    register_queue(settings)
     return settings
 
 

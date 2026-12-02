@@ -80,8 +80,21 @@ def run_migrations_offline() -> None:
 _DBOS_MIGRATE_LOCK_KEY = 0x6C756D656E_64626F
 
 
-def _migrate_dbos(connection) -> None:
+def _migrate_dbos(connectable) -> None:
     """Bring schema `dbos` current BEFORE Alembic runs its own revisions.
+
+    Takes its OWN short-lived connection, and that is load-bearing rather than
+    tidy. The first version of this ran on Alembic's connection, and under
+    SQLAlchemy 2.0 -- which has no autocommit -- `exec_driver_sql` for the lock
+    opened a transaction that was never committed. Alembic then ran its
+    revisions inside that transaction, and closing the connection rolled the
+    whole upgrade back: schema `dbos` appeared, `public` stayed empty, and
+    `alembic upgrade head` exited 0. A silent no-op migration on every Postgres
+    deploy, invisible to the SQLite suite because this function returns early
+    there. Found by the first `-m postgres` run.
+
+    A session advisory lock is released when its session ends, so closing this
+    connection unlocks even if `DBOS.migrate` raises.
 
     `DBOS.launch()` migrates its own system schema, which races this file --
     the same class of problem a LangGraph `checkpointer.setup()` would have had,
@@ -99,19 +112,21 @@ def _migrate_dbos(connection) -> None:
     no-op there rather than a failure, which is what keeps the default test run
     free of a Postgres dependency.
     """
-    if connection.dialect.name != "postgresql":
+    if connectable.dialect.name != "postgresql":
         return
 
     from dbos import DBOS
 
     url = _get_database_url()
-    connection.exec_driver_sql(
-        "SELECT pg_advisory_lock(%s)", (_DBOS_MIGRATE_LOCK_KEY,))
-    try:
-        DBOS.migrate(system_database_url=url, schema="dbos")
-    finally:
-        connection.exec_driver_sql(
-            "SELECT pg_advisory_unlock(%s)", (_DBOS_MIGRATE_LOCK_KEY,))
+    with connectable.connect() as lock_connection:
+        lock_connection.exec_driver_sql(
+            "SELECT pg_advisory_lock(%s)", (_DBOS_MIGRATE_LOCK_KEY,))
+        try:
+            DBOS.migrate(system_database_url=url, schema="dbos")
+        finally:
+            lock_connection.exec_driver_sql(
+                "SELECT pg_advisory_unlock(%s)", (_DBOS_MIGRATE_LOCK_KEY,))
+            lock_connection.commit()
 
 
 def run_migrations_online() -> None:
@@ -124,8 +139,10 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
 
+    # Before Alembic's connection is opened, on a connection of its own.
+    _migrate_dbos(connectable)
+
     with connectable.connect() as connection:
-        _migrate_dbos(connection)
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
