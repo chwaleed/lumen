@@ -15,15 +15,16 @@ Read with [roadmap.md](roadmap.md) (what gets built) and
 
 ## 1. Why the SDD keeps changing
 
-The cause is one sentence, `chapters/ch_4_SDD.tex:9`:
+The cause was one sentence, `chapters/ch_4_SDD.tex:9`, which read:
 
 > Each model in this chapter describes the system as built. The diagrams were produced from the
 > implemented modules rather than drawn ahead of them [...]
 
-That sentence makes Chapter 4 a mirror of the repository. A mirror is invalidated by every
+That sentence made Chapter 4 a mirror of the repository. A mirror is invalidated by every
 commit that adds a table, a service or a state. **154 commits have landed since `SDD.pdf` was
-built**, so the mirror is already stale. It will go stale again under any process that leaves
-that sentence in place.
+built**, so the mirror is already stale, and it would go stale again under any process that
+left that sentence in place. It has been replaced (§2, point 1); the rest of this section
+records the drift that accumulated underneath it and still has to be cleared.
 
 ### Drift that exists today
 
@@ -63,10 +64,22 @@ One rule, and everything else in this plan follows from it:
 
 Three consequences:
 
-1. **Delete the provenance sentence** (`ch_4:9`). Replace it with nothing. The chapter should
-   describe the design in the completed voice and never explain where the diagrams came from.
-   A chapter that does not claim to mirror the repository cannot be falsified by the
-   repository.
+1. **Reverse the provenance sentence** (`ch_4:9`). **Done.** It now reads:
+
+   > Each model in this chapter specifies the system rather than reporting on it. The design of
+   > each module was settled before that module was built, and the implementation conforms to
+   > it, so the class diagram carries the attributes and operations the source provides, and
+   > the schema diagram carries the column types and constraints the migrations create.
+
+   This keeps the credibility claim of the original, that the figures carry real attributes and
+   real constraints, and reverses the direction that caused the churn. A chapter that specifies
+   the system cannot be falsified by the system.
+
+   It also resolves an internal contradiction. Chapter 1 already states the design-first order
+   in two places: "Requirements were collected and documented before development began"
+   (`ch_1:371`) and "The database design began with an entity-relationship model [...] The
+   model was normalised before creating the database tables" (`ch_1:365`). Chapter 4 claimed
+   the opposite. An examiner reading both would have found it.
 
 2. **Draw every diagram for the final system**, including the parts not yet built. A table that
    will exist appears in the ERD now. A service that will exist appears in the architecture
@@ -76,6 +89,21 @@ Three consequences:
 3. **Anything in the SDD is a build commitment.** The thesis describes a delivered system, so a
    figure that shows a billing table is a promise to ship billing. This is the real cost of the
    freeze and the reason §9 asks for three decisions before any figure is redrawn.
+
+### 2.1 When a build-time decision contradicts the design
+
+This is the actual mechanism of the drift. The documentation is written first and the code is
+built from it, but a decision taken at the keyboard quietly diverges from the figure, and the
+figure is only noticed months later. Three rules, in order:
+
+1. **Conform by default.** The design was settled deliberately, so a variation taken mid-build
+   needs a reason beyond its being more convenient in the moment. Most on-spot decisions should
+   simply be reverted to what the figure says.
+2. **If the design is genuinely wrong, change both in the same commit.** The figure and the
+   chapter text move with the code, never after it. A commit that changes the shape of the
+   system and leaves the figure alone is the thing this plan exists to prevent.
+3. **If it adds or removes an entity, it is a scope change,** not a detail. It goes through §9
+   and it trips the check in §8, which is what forces rule 2 instead of relying on memory.
 
 ---
 
@@ -168,7 +196,7 @@ for the two TikZ figures are in `Figures/src/`; the rest are PDFs that need rege
 
 | Location | Edit |
 |---|---|
-| `:9` | Delete the provenance paragraph entirely |
+| `:9` | **Done.** Provenance paragraph reversed to the design-first wording in §2 |
 | `:73` | "Behind it are five services" becomes the final service list from §4 |
 | `:48` | Add Payment Gateway and Email Delivery to the three external services |
 | `:152` | Key classes gains the agent classes and the billing classes |
@@ -330,8 +358,8 @@ Stages E and F disappear from the build plan. If billing is in, add 2 figures an
 
 | | |
 |---|---|
-| Root cause | `ch_4:9` commits the chapter to mirroring the repository |
-| Fix | Delete that sentence, draw every figure for the final system, freeze scope |
+| Root cause | `ch_4:9` committed the chapter to mirroring the repository |
+| Fix | Reverse that sentence (**done**), draw every figure for the final system, freeze scope |
 | Scope rule | Five modules forever, additive leaf requirements, nothing renumbered |
 | One-time cost | 5 new figures, 11 redraws, text edits in Chapters 2, 3 and 4 |
 | Enforcement | One test comparing declared entities against `__tablename__` |
