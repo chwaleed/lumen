@@ -1,10 +1,10 @@
 "use client";
 
 import { useEffect } from "react";
-import { PanelRightClose, Sparkles } from "lucide-react";
+import { Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { SidebarHeader } from "@/components/editor-sidebar/sidebar-header";
 import {
   isInFlight,
   useAgentHook,
@@ -17,6 +17,8 @@ import { AgentTotals } from "./agent-totals";
 
 type AgentPanelProps = {
   projectId: string;
+  /** Closes the sidebar this panel lives in. */
+  onClose: () => void;
 };
 
 const STATUS_LABELS: Record<AgentTaskStatus, string> = {
@@ -29,8 +31,7 @@ const STATUS_LABELS: Record<AgentTaskStatus, string> = {
   cancelled: "Cancelled",
 };
 
-export function AgentPanel({ projectId }: AgentPanelProps) {
-  const panelOpen = useAgentHook((state) => state.panelOpen);
+export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
   const prompt = useAgentHook((state) => state.prompt);
   const mode = useAgentHook((state) => state.mode);
   const task = useAgentHook((state) => state.task);
@@ -39,7 +40,6 @@ export function AgentPanel({ projectId }: AgentPanelProps) {
   const message = useAgentHook((state) => state.message);
   const busy = useAgentHook((state) => state.busy);
 
-  const setPanelOpen = useAgentHook((state) => state.setPanelOpen);
   const setPrompt = useAgentHook((state) => state.setPrompt);
   const setMode = useAgentHook((state) => state.setMode);
   const submit = useAgentHook((state) => state.submit);
@@ -55,49 +55,29 @@ export function AgentPanel({ projectId }: AgentPanelProps) {
     void loadLatest(projectId);
   }, [loadLatest, projectId]);
 
-  if (!panelOpen) {
-    return (
-      <div className="hidden w-10 shrink-0 flex-col items-center border-l border-border bg-muted/20 py-3 md:flex">
-        <Button
-          variant={task && isInFlight(task.status) ? "secondary" : "ghost"}
-          size="icon-sm"
-          aria-label="Open the agent panel"
-          onClick={() => setPanelOpen(true)}
-        >
-          <Sparkles className="size-4" />
-        </Button>
-      </div>
-    );
-  }
-
   const inFlight = Boolean(task && isInFlight(task.status));
   const showReview = Boolean(task && (files.length > 0 || task.undo_available));
 
   return (
-    <aside
-      aria-label="Agent"
-      className="flex w-full max-w-[400px] shrink-0 flex-col border-l border-border bg-background md:w-[360px]"
-    >
-      <header className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-3">
-        <Sparkles className="size-4 text-primary" />
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-          Agent
-        </h2>
-        {task ? (
-          <Badge variant={inFlight ? "default" : "secondary"}>
-            {STATUS_LABELS[task.status]}
-          </Badge>
-        ) : null}
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          className="ml-auto"
-          aria-label="Close the agent panel"
-          onClick={() => setPanelOpen(false)}
-        >
-          <PanelRightClose className="size-4" />
-        </Button>
-      </header>
+    <aside aria-label="Agent" className="flex h-full min-w-0 flex-col">
+      {/* The sidebar owns the chrome, so this reuses its header rather than
+          stacking a second one inside the tab. */}
+      <SidebarHeader
+        title={
+          <div className="flex items-center gap-2">
+            <Sparkles className="size-4 text-primary" />
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              Agent
+            </h2>
+            {task ? (
+              <Badge variant={inFlight ? "default" : "secondary"}>
+                {STATUS_LABELS[task.status]}
+              </Badge>
+            ) : null}
+          </div>
+        }
+        onClose={onClose}
+      />
 
       <ScrollArea className="min-h-0 flex-1">
         <div className="space-y-3 p-3">

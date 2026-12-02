@@ -93,6 +93,7 @@ export function EditorWorkspace({ projectId }: EditorWorkspaceProps) {
         sidebarOpen={sidebarOpen}
         projectName={projectName}
         files={filesTree}
+        aiTab={<AgentPanel projectId={projectId} onClose={() => setSidebarOpen(false)} />}
         setSidebarOpen={setSidebarOpen}
         onOpenFile={(file) => {
           selection.clear();
@@ -202,8 +203,6 @@ export function EditorWorkspace({ projectId }: EditorWorkspaceProps) {
             ) : null}
           </ResizablePanelGroup>
         </div>
-
-        <AgentPanel projectId={projectId} />
       </div>
 
       <StatusBar />

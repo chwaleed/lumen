@@ -1,7 +1,6 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
-import { SidebarAiTab } from "./sidebar-ai-tab";
 import { SidebarFilesTab } from "./sidebar-files-tab";
 import type { FileNode, PendingCreateEntry, SidebarProps } from "./types";
 
@@ -15,6 +14,7 @@ export function EditorSidebar({
   layout = "overlay",
   projectName,
   files: incomingFiles,
+  aiTab,
   setSidebarOpen,
   onOpenFile,
   onCreateEntry,
@@ -240,7 +240,7 @@ export function EditorSidebar({
           onCloseSidebar={() => setSidebarOpen(false)}
         />
       ) : null}
-      {activeSidebarTab === "ai" ? <SidebarAiTab onCloseSidebar={() => setSidebarOpen(false)} /> : null}
+      {activeSidebarTab === "ai" ? aiTab : null}
     </div>
   );
 }

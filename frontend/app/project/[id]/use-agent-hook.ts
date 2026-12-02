@@ -129,7 +129,6 @@ export function formatDuration(milliseconds: number | null) {
 }
 
 type AgentState = {
-  panelOpen: boolean;
   prompt: string;
   mode: AgentMode;
   task: AgentTask | null;
@@ -139,7 +138,6 @@ type AgentState = {
   // over the daily cap, a refused accept.
   message: string | null;
   busy: boolean;
-  setPanelOpen: (open: boolean) => void;
   setPrompt: (prompt: string) => void;
   setMode: (mode: AgentMode) => void;
   submit: (projectId: string) => Promise<void>;
@@ -154,7 +152,6 @@ type AgentState = {
 };
 
 const INITIAL = {
-  panelOpen: false,
   prompt: "",
   // Review, not auto: an agent that silently rewrites a thesis is not a good
   // first impression (design.md §12).
@@ -173,7 +170,6 @@ function tasksPath(projectId: string) {
 export const useAgentHook = create<AgentState>()((set, get) => ({
   ...INITIAL,
 
-  setPanelOpen: (panelOpen) => set({ panelOpen }),
   setPrompt: (prompt) => set({ prompt }),
   setMode: (mode) => set({ mode }),
 
@@ -327,7 +323,7 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
   reject: (projectId, paths) => applyReview(projectId, "reject", paths, set, get),
   undo: (projectId) => applyReview(projectId, "undo", undefined, set, get),
 
-  reset: () => set({ ...INITIAL, panelOpen: get().panelOpen }),
+  reset: () => set(INITIAL),
 }));
 
 type SetState = (partial: Partial<AgentState>) => void;

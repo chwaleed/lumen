@@ -173,11 +173,14 @@ async function newProject(page: Page, name: string) {
  * Playwright considers a server-rendered button clickable the moment it is
  * painted, which is before React has attached its handler. Monaco only ever
  * mounts on the client, so its presence stands in for "hydrated".
+ *
+ * The panel is the left sidebar's agent tab, so the activity bar's Sparkles
+ * button is what reveals it.
  */
 async function openPanel(page: Page, projectId: number) {
   await page.goto(`/project/${projectId}`);
   await expect(page.locator(".monaco-editor").first()).toBeVisible({ timeout: 30_000 });
-  await page.getByRole("button", { name: "Open the agent panel" }).click();
+  await page.getByRole("button", { name: "Agent", exact: true }).click();
   return page.getByRole("complementary", { name: "Agent" });
 }
 

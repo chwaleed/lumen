@@ -10,6 +10,11 @@ export type SidebarProps = {
   layout?: "docked" | "overlay";
   projectName: string;
   files: FileNode[];
+  /**
+   * The "ai" tab's body. Passed in because the agent panel is page-specific
+   * (it sits on the project route's store) and this sidebar is shared.
+   */
+  aiTab?: React.ReactNode;
   setSidebarOpen: (open: boolean) => void;
   onOpenFile: (file: FileNode) => void;
   onCreateEntry: (parentId: string | null, type: FileNode["type"], name: string) => Promise<void>;
