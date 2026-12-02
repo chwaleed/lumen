@@ -20,3 +20,10 @@ backend/.m2check.db
 
 # Subagent-driven-development scratch: ledger, briefs, review packages.
 .superpowers/
+
+# Agent worktrees: throwaway checkouts, not a second copy of the repo to track.
+.claude/worktrees/
+
+# Playwright's default output when a run starts from the repo root rather than
+# frontend/, where tests/artifacts/ already covers it.
+/test-results/
