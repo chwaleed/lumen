@@ -59,22 +59,37 @@ async function openEditor(page: Page, projectId: number) {
  * crosses the wire *verbatim*, which needs the leading whitespace in it.
  */
 async function selectWholeLine(page: Page) {
-  const line = page.locator(".monaco-editor .view-line").first();
-  await line.click();
+  await page.locator(".monaco-editor").first().click();
   await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.type(ORIGINAL);
-  await expect(page.locator(".monaco-editor").first()).toContainText("The results was good.");
+  await expect(page.getByText("4 words")).toBeVisible();
+  // Monaco's `value` is a controlled prop, so the store round-trip after the
+  // last keystroke lands as one more edit -- which moves the cursor and drops
+  // whatever was selected. Typing and immediately dragging races it.
+  await page.waitForTimeout(500);
 
-  const box = await line.boundingBox();
+  // Found by its text, not by position: Monaco recycles `.view-line` nodes and
+  // their DOM order is not the visual one, so `.first()` can hand back a
+  // leftover line and the drag then happens in empty space below the document.
+  const line = page
+    .locator(".monaco-editor .view-line")
+    .filter({ hasText: "The results was good." })
+    .first();
+  await expect(line).toBeVisible();
+
+  // The rendered text's own box, not the line's: a `.view-line` is as wide as
+  // the whole content area, and releasing past its edge puts the mouse-up over
+  // the preview panel, where Monaco never sees it and the popup never opens.
+  const box = await line.locator("> span").first().boundingBox();
   if (!box) {
-    throw new Error("the editor line has no box to drag across");
+    throw new Error("the editor line has no rendered text to drag across");
   }
 
-  // From the very left of the line, so the indentation is inside the range,
-  // out past its end, so the whole line is.
+  // From the very left of the line, so the indentation is inside the range, to
+  // just past the last character, so the whole line is.
   await page.mouse.move(box.x + 1, box.y + box.height / 2);
   await page.mouse.down();
-  await page.mouse.move(box.x + box.width + 120, box.y + box.height / 2, { steps: 12 });
+  await page.mouse.move(box.x + box.width + 4, box.y + box.height / 2, { steps: 12 });
   await page.mouse.up();
 
   await expect(page.getByPlaceholder("Enter prompt")).toBeVisible();
@@ -124,7 +139,7 @@ test.describe("quick edit @backend", () => {
     await expect(page.getByPlaceholder(CHAT_INPUT)).toHaveCount(0);
 
     // One `executeEdits`, so one Ctrl+Z takes the whole passage back.
-    await page.locator(".monaco-editor .view-line").first().click();
+    await editor.click();
     await page.keyboard.press("ControlOrMeta+z");
     await expect(editor).toContainText("The results was good.");
     await proof("one undo restored the original passage");
@@ -172,7 +187,7 @@ test.describe("quick edit @backend", () => {
     await expect(page.getByText("Rewriting selection...")).toHaveCount(0);
     await expect(page.locator(".monaco-editor").first()).toContainText("The results was good.");
     await expect(page.locator(".monaco-editor").first()).not.toContainText("results were good");
-    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Dismiss the quick edit error" })).toHaveCount(0);
     await expect(page.locator(".monaco-editor .selected-text").first()).toBeVisible();
     await proof("cancelled, document untouched and selection intact");
 

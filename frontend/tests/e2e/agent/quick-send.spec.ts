@@ -7,9 +7,8 @@ import { expect, test } from "../support/test-base";
  * proving is the hand-off: it starts a real run and then opens the side panel
  * on the Agent tab, where the step list, the totals and the review live.
  *
- * With a passage selected it must start nothing instead: that is a single AI
- * call for the quick-edit endpoint, not a plan/act/observe loop with tools and
- * compiles.
+ * Rewriting a selected passage no longer comes through here at all -- it fires
+ * from the selection popup and is covered in `tests/e2e/quick-edit`.
  *
  * The agent endpoints are stubbed in the browser (the project route is a Server
  * Component, so the project itself still needs the API). A finished run would
@@ -85,18 +84,6 @@ async function openEditor(page: Page, projectId: number) {
   await expect(page.locator(".monaco-editor").first()).toBeVisible({ timeout: 30_000 });
 }
 
-/** Drags across a line of the document, which is what reveals the popup. */
-async function selectFirstLine(page: Page) {
-  const line = page.locator(".monaco-editor .view-line").first();
-  const box = await line.boundingBox();
-  expect(box).not.toBeNull();
-
-  await page.mouse.move(box!.x + 2, box!.y + box!.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(box!.x + box!.width, box!.y + box!.height / 2, { steps: 8 });
-  await page.mouse.up();
-}
-
 test.describe("floating ai chat @backend", () => {
   let projectId: number;
 
@@ -141,29 +128,5 @@ test.describe("floating ai chat @backend", () => {
     await page.getByRole("button", { name: "Prompt history" }).click();
     await expect(page.getByRole("menuitem", { name: "Tighten the introduction." })).toBeVisible();
     await proof("run reported in the panel, quick box reset");
-  });
-
-  test("starts no run for a selected passage", async ({ page, proof }) => {
-    const submitted = await stubAgent(page);
-    await openEditor(page, projectId);
-
-    await selectFirstLine(page);
-    await page.getByRole("button", { name: "Rewrite" }).click();
-
-    // The action still writes its prefixed prompt into the floating chat.
-    const input = page.getByPlaceholder("Ask AI to edit or chat with doc...");
-    await expect(input).toHaveValue(/^Rewrite this selection:/);
-    await proof("selection action prefilled the floating chat");
-
-    await input.press("Enter");
-
-    // And submitting it starts nothing: rewriting one sentence is a single AI
-    // call for the quick-edit endpoint, not a full agent run. The box falls
-    // through untouched, which is what that call will pick up.
-    await expect(input).toHaveValue(/^Rewrite this selection:/);
-    await page.waitForTimeout(500);
-    expect(submitted).toHaveLength(0);
-    await expect(page.getByRole("complementary", { name: "Agent" })).toHaveCount(0);
-    await proof("selection left for the quick-edit path, no run started");
   });
 });
