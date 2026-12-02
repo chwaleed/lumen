@@ -114,6 +114,20 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
               />
               <AgentTotals task={task} />
 
+              {/* Only while it is still running, because the only useful
+                  response is to stop it -- after the fact this would be a
+                  complaint about something already paid for.
+
+                  No figure, by product decision: the server sends `costly`
+                  and never a share, so there is nothing here to read as a
+                  price. The sentence says what the user can act on. */}
+              {inFlight && task.costly ? (
+                <p className="text-xs text-muted-foreground">
+                  This run is taking much more work than usual. Stop it if it
+                  has gone the wrong way.
+                </p>
+              ) : null}
+
               <AgentTranscript
                 prompt={task.prompt}
                 steps={steps}

@@ -13,6 +13,7 @@ from sqlmodel import Session
 
 from src.agent import service
 from src.agent.apply import undo_available
+from src.agent.budget import is_costly
 from src.agent.models import AgentStep, AgentTask
 from src.agent.schemas import (
     DiffResponse,
@@ -39,7 +40,7 @@ DbSession = Annotated[Session, Depends(get_session)]
 AppSettings = Annotated[Settings, Depends(get_settings)]
 
 
-def _task(session: Session, task: AgentTask) -> dict:
+def _task(session: Session, task: AgentTask, settings: Settings) -> dict:
     """One task row on the wire.
 
     `undo_available` is asked per task, including in the list. A project has
@@ -66,6 +67,7 @@ def _task(session: Session, task: AgentTask) -> dict:
         ),
         max_tokens=task.max_tokens,
         cost_microdollars=task.cost_microdollars,
+        costly=is_costly(task, settings),
         halt_reason=task.halt_reason,
         summary=task.summary,
         review_expires_at=task.review_expires_at,
@@ -110,7 +112,7 @@ def post_task(
     project = get_project_for_user(session, current_user, project_id)
     task = service.submit_task(session, project, current_user, payload, settings)
     return ApiResponseBuilder.success(
-        data=_task(session, task), message="Agent task queued."
+        data=_task(session, task, settings), message="Agent task queued."
     )
 
 
@@ -138,22 +140,27 @@ def post_quick_edit(
 
 @router.get("/{project_id}/agent/tasks", response_model=ApiResponse)
 def get_tasks(
-    project_id: int, current_user: CurrentUser, session: DbSession
+    project_id: int, current_user: CurrentUser, session: DbSession,
+    settings: AppSettings
 ) -> ApiResponse:
     project = get_project_for_user(session, current_user, project_id)
     tasks = service.list_tasks(session, project)
     return ApiResponseBuilder.success(
-        data=[_task(session, task) for task in tasks], message="Agent tasks."
+        data=[_task(session, task, settings) for task in tasks],
+        message="Agent tasks.",
     )
 
 
 @router.get("/{project_id}/agent/tasks/{task_id}", response_model=ApiResponse)
 def get_task(
-    project_id: int, task_id: int, current_user: CurrentUser, session: DbSession
+    project_id: int, task_id: int, current_user: CurrentUser, session: DbSession,
+    settings: AppSettings
 ) -> ApiResponse:
     project = get_project_for_user(session, current_user, project_id)
     task = service.get_task(session, project, task_id)
-    return ApiResponseBuilder.success(data=_task(session, task), message="Agent task.")
+    return ApiResponseBuilder.success(
+        data=_task(session, task, settings), message="Agent task."
+    )
 
 
 @router.get("/{project_id}/agent/tasks/{task_id}/steps", response_model=ApiResponse)
@@ -267,13 +274,14 @@ def post_task_reject(
 
 @router.post("/{project_id}/agent/tasks/{task_id}/cancel", response_model=ApiResponse)
 def post_task_cancel(
-    project_id: int, task_id: int, current_user: CurrentUser, session: DbSession
+    project_id: int, task_id: int, current_user: CurrentUser, session: DbSession,
+    settings: AppSettings
 ) -> ApiResponse:
     project = get_project_for_user(session, current_user, project_id)
     task = service.get_task(session, project, task_id)
     task = service.cancel_task(session, task)
     return ApiResponseBuilder.success(
-        data=_task(session, task), message="Agent task cancelled."
+        data=_task(session, task, settings), message="Agent task cancelled."
     )
 
 

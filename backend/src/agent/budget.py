@@ -111,3 +111,37 @@ def clamp(spent: int, settings: Settings) -> Budget:
 def user_budget(session: Session, user_id: int, settings: Settings) -> Budget:
     """The clamp applied to what this user has actually spent."""
     return clamp(spent_microdollars(session, user_id), settings)
+
+
+def run_ceiling_microdollars(task: AgentTask, settings: Settings) -> int:
+    """The most this run could ever cost, from the row alone.
+
+    `max_tokens` is the snapshotted token ceiling and this module prices
+    everything at the OUTPUT rate, so the product is a true upper bound:
+    whatever mix of input, cache and output the run actually bills at, it can
+    only come in under this. No second query, and no inverting the clamp --
+    which would be wrong whenever `agent_max_tokens` was the binding half of
+    its `min()` rather than what the user could afford.
+    """
+    return task.max_tokens * round(settings.agent_output_cost_per_mtok)
+
+
+def is_costly(task: AgentTask, settings: Settings) -> bool:
+    """Whether this run has spent enough of its ceiling to be worth saying so.
+
+    Relative to the run's OWN ceiling rather than to a figure in
+    microdollars, so the warning keeps meaning the same thing across plans: a
+    free tier with a smaller cap gets a proportionally smaller ceiling at
+    submit, and so trips this sooner, which is the behaviour a user on that
+    tier needs.
+
+    Returns a bool and the API ships only the bool. The cost itself stays
+    server-side, so the panel can warn without putting a price in front of
+    someone who was never meant to see one.
+    """
+    ceiling = run_ceiling_microdollars(task, settings)
+    if ceiling <= 0:
+        # A free model, or a run clamped to nothing. There is no budget to
+        # spend a share of, so nothing to warn about.
+        return False
+    return task.cost_microdollars >= ceiling * settings.agent_costly_budget_share

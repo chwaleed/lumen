@@ -13,7 +13,14 @@ from pathlib import Path
 import pytest
 from sqlmodel import Session
 
-from src.agent.budget import WINDOW, clamp, spent_microdollars, user_budget
+from src.agent.budget import (
+    WINDOW,
+    clamp,
+    is_costly,
+    run_ceiling_microdollars,
+    spent_microdollars,
+    user_budget,
+)
 from src.agent.models import TASK_COMPLETED, AgentTask
 from src.core.config import Settings
 from src.core.security import utc_now
@@ -153,3 +160,64 @@ class TestWindow:
 
     def test_the_window_is_a_day(self) -> None:
         assert WINDOW == timedelta(hours=24)
+
+
+class TestIsCostly:
+    """The warning that a run is spending heavily, while it can still be stopped.
+
+    A SHARE of the run's own ceiling rather than a figure in microdollars, so
+    the same setting keeps meaning the same thing on a cheaper plan: submit
+    clamps `max_tokens` to what the user could afford, so a smaller budget
+    produces a smaller ceiling and trips this sooner.
+    """
+
+    def _task(self, cost: int, max_tokens: int = 200_000) -> AgentTask:
+        return AgentTask(
+            project_id=1, user_id=1, prompt="p", mode="review",
+            status=TASK_COMPLETED, max_iterations=25, max_compiles=20,
+            max_tokens=max_tokens, cost_microdollars=cost,
+        )
+
+    def test_the_ceiling_is_the_most_the_run_could_cost(self) -> None:
+        # Priced at the OUTPUT rate like the rest of this module, so it is a
+        # true upper bound whatever mix the run actually bills at.
+        settings = Settings(AGENT_OUTPUT_COST_PER_MTOK=25.00)
+        assert run_ceiling_microdollars(self._task(0), settings) == 5_000_000
+
+    def test_a_typical_run_says_nothing(self) -> None:
+        # Measured median was 33,839 microdollars against a ~4.9M ceiling,
+        # which is 0.7%. The warning must be silent here or it is noise.
+        settings = Settings(AGENT_COSTLY_BUDGET_SHARE=0.05)
+        assert is_costly(self._task(33_839), settings) is False
+
+    def test_the_expensive_outlier_is_flagged(self) -> None:
+        # Task 31 from the live data: 6 iterations, 323,332 microdollars
+        # against a 180,517-token ceiling -- 7.16%, the only run of 13 over
+        # the threshold.
+        settings = Settings(AGENT_COSTLY_BUDGET_SHARE=0.05)
+        assert is_costly(self._task(323_332, max_tokens=180_517), settings) is True
+
+    def test_a_smaller_plan_trips_it_sooner(self) -> None:
+        """The whole reason this is a share.
+
+        The same spend on a run clamped to a tenth of the budget is a tenth
+        of the way through a much smaller allowance, and the user on that
+        plan is the one who needs telling.
+        """
+        settings = Settings(AGENT_COSTLY_BUDGET_SHARE=0.05)
+        spend = 60_000
+        assert is_costly(self._task(spend, max_tokens=200_000), settings) is False
+        assert is_costly(self._task(spend, max_tokens=20_000), settings) is True
+
+    def test_the_share_is_read_from_settings(self) -> None:
+        # Against a literal 0.05 this passes without the setting being read,
+        # which is how a config knob becomes decoration.
+        task = self._task(500_000)
+        assert is_costly(task, Settings(AGENT_COSTLY_BUDGET_SHARE=0.5)) is False
+        assert is_costly(task, Settings(AGENT_COSTLY_BUDGET_SHARE=0.05)) is True
+
+    def test_a_free_model_warns_about_nothing(self) -> None:
+        # Priced at zero the ceiling is zero, and `cost >= 0` would otherwise
+        # flag every run the moment it started.
+        settings = Settings(AGENT_OUTPUT_COST_PER_MTOK=0.0)
+        assert is_costly(self._task(0), settings) is False

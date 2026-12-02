@@ -52,6 +52,10 @@ export type AgentTask = {
   tokens_used: number;
   max_tokens: number;
   cost_microdollars: number;
+  // The server's judgement that this run has spent a large share of its own
+  // budget. A bool and not the share: the API deliberately never sends a
+  // figure a user could read as a price.
+  costly: boolean;
   halt_reason: string | null;
   summary: string | null;
   review_expires_at: string | null;

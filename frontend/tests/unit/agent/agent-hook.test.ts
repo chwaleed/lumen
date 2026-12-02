@@ -37,6 +37,7 @@ function task(overrides: Partial<AgentTask> = {}): AgentTask {
     tokens_used: 0,
     max_tokens: 2_000_000,
     cost_microdollars: 0,
+    costly: false,
     halt_reason: null,
     summary: null,
     review_expires_at: null,

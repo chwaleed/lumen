@@ -97,6 +97,12 @@ class TaskResponse(BaseModel):
     tokens_used: int
     max_tokens: int
     cost_microdollars: int
+    # Whether this run has spent enough of its own ceiling to be worth telling
+    # the user about while they can still stop it. A bool and not the share,
+    # because a percentage is a price in disguise -- anyone could multiply it
+    # back out -- and the panel only ever needs to know whether to say
+    # something.
+    costly: bool
     halt_reason: str | None
     summary: str | None
     review_expires_at: datetime | None

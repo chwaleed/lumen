@@ -192,6 +192,22 @@ class Settings(BaseSettings):
     # Below this clamped ceiling submit returns 429 rather than admitting the
     # run: a run that can afford four tokens is a confusing way to fail.
     agent_min_tokens: int = Field(default=20_000, alias="AGENT_MIN_TOKENS")
+    # When one run has spent this share of the most it was ever allowed to
+    # cost, the panel says so while there is still time to stop it.
+    #
+    # A SHARE and not a figure in microdollars, because the figure would be
+    # wrong twice over: it is tuned to today's cap, so a cheaper plan would
+    # never trip it, and it is tuned to today's test project, so a 45-file
+    # thesis would trip it on every run and teach the user to ignore the
+    # warning. A share moves with both.
+    #
+    # 0.05 from 13 measured runs: the shares were 0.70%-7.16% of each run's
+    # own ceiling, the one outlier (6 iterations, 10x the median cost) sat at
+    # 7.16% and the next highest at 2.79%. Recompute this against live data
+    # once real projects have run -- those 13 were all small prose edits on a
+    # 43-line file.
+    agent_costly_budget_share: float = Field(
+        default=0.05, alias="AGENT_COSTLY_BUDGET_SHARE")
 
     # The model. Required for the worker, optional for everything else -- 591
     # tests import this package with no key, and C19 pins that.
