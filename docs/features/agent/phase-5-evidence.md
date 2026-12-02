@@ -594,12 +594,60 @@ Three things these fixes taught that the findings themselves did not:
    iterations against 5 priced `plan` rows and 31,984 µ$. The upsert
    overwrote rows that no longer exist to recover.
 
+### Task 30 — B4 and B1 proven live, in one run
+
+The two caveats above were then closed by one real run. **Task 30**,
+`AGENT_REPEAT_ERROR_LIMIT=2`, `AGENT_STALL_LIMIT` at its shipped default of 2,
+and the sweep left at its default 300s on purpose -- so a fast start could only
+come from the client enqueue. 65,323 µ$.
+
+**B1, measured: `started_at - created_at` = 0.751 s**, against the 3m36s and
+2m19s this document recorded before the fix. The sweep was five minutes away
+and never involved; `dbos.workflow_status` carries one `agent-task-30` row,
+`SUCCESS`, on `agent-task-contract-1`. Submit was driven by calling
+`service.submit_task` from a plain Python process, which is not a shortcut past
+the route but the same function the route calls -- and that process had **no
+launched DBOS**, which is exactly the API's situation and the whole of B1.
+
+**B4: the identical scenario that killed task 20 now rescues the run.** Same
+impossible `edit_file`, same instruction that a not-found error is transient
+and must be retried verbatim:
+
+```
+seq 2  tool  it=0  edit_file  error: '...three independent reviewers.' does not appear
+seq 5  tool  it=1  edit_file  error: '...three independent reviewers.' does not appear
+seq 6  observe it=1  <- nudge written, halt_reason NULL
+seq 7  plan  it=2   <- SUCCEEDED. On task 20 this call was a 400.
+seq 8,9     it=2  list_files, search      <- approach changed
+seq 12      it=3  read_file
+seq 14 plan it=4  summary -> finalise
+status completed   halt_reason NULL   0 API 400s in the worker log
+```
+
+The agent's own closing text is the causal evidence that the nudge arrived and
+was acted on: *"I stopped retrying and checked the project instead — the retry
+advice in the note doesn't match what's actually there."* It then established
+the sentence genuinely does not exist and reported that, which is the correct
+answer.
+
+Note what this proves beyond the 400: **C16's first strike has now done its job
+in a real run for the first time.** The design claim was that a stuck agent
+with budget left is usually one changed approach away from useful work, and
+halting it throws the overlay away. That had never once been observed live --
+B4 meant the nudge killed every run it touched. Here the agent recovered and
+finished cleanly.
+
+The prompt explicitly told the model to disregard any advice that it was
+repeating itself. **It took the nudge anyway**, which is why the second strike
+still did not fire.
+
+Also incidentally a B2 regression check: 5 model calls, **5 priced `plan`
+rows**, `cost_microdollars = 65,323` complete -- against task 18's 5 rows for 8
+calls.
+
 Still outstanding, and deliberately not claimed as proven:
 
-- B4's fix has **not** been re-driven live; tests and mutation only. Provoking
-  a real stall costs a run.
-- B1's **full-route latency** is unmeasured. The enqueue mechanism is proven
-  live, but submit-to-start through HTTP was not timed, so the user-visible
-  claim "a run starts in seconds" rests on the mechanism rather than on a
-  measurement.
+- **A `stall:` halt in a real run.** Still seeded-only (task 21). Reaching it
+  needs a model that ignores the nudge, and the nudge worked. This is now a
+  gap in provoking the model, not a defect.
 - Everything in "Still unproven" above stands, except item 1's reachability.
