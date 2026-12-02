@@ -17,7 +17,8 @@ and `claude-opus-5`.
 **It found four bugs, three of them serious, and one of them means a documented
 Phase 3 brake cannot work in production at all.** They are listed in
 "What the live failure paths found" and none of them is fixed here — this task
-reports, it does not patch.
+reports, it does not patch. **All four were fixed afterwards; see
+"Resolution" at the end for the commits and how each fix was proven.**
 
 **Total real spend for this round: ~170,500 microdollars ($0.17)** over five
 live runs (see "What this cost").
@@ -511,8 +512,9 @@ that existed for path 1 and path 3 anyway.
 
 Explicitly, so nobody reads a gap as a pass.
 
-1. **A `stall:` halt in a real run.** Unreachable until B4 is fixed. Only the
-   seeded task 21 shows it.
+1. **A `stall:` halt in a real run.** Was unreachable because of B4; now
+   reachable since `65aa199`, but still never driven. Only the seeded task 21
+   shows it.
 2. **`repeated_calls`, `alternating` and `stagnant_diagnostics` against real
    model behaviour.** Only `repeated_errors` was provoked live.
    `stagnant_diagnostics` additionally needs three real compiles.
@@ -543,8 +545,9 @@ Explicitly, so nobody reads a gap as a pass.
 
 ## Carried forward
 
-- Four bugs above, unfixed by design. **B4 and B2 are the two that should block
-  a release**: one disables a documented brake, the other under-reports money.
+- All four bugs above are **now fixed** — see "Resolution" at the end. They were
+  recorded unfixed on purpose: the finding and the fix are separate events, and
+  a gate record that edits its own findings afterwards cannot be audited.
 - **The pattern is now three for three.** Phase 3's JSON-schema bug, the DBOS
   migration rollback, and now B1/B2/B4 — each lived on a path no test ran,
   behind a suite that was green. The common shape is a **stub that accepts
@@ -556,3 +559,47 @@ Explicitly, so nobody reads a gap as a pass.
 - Assert on the **project's content**, not on the absence of a call. The
   snapshot fingerprint is what made path 4's "never auto-accepts" a real
   assertion instead of a restatement of the code.
+
+## Resolution
+
+Appended after the fact. The findings above are left exactly as the live runs
+produced them -- a gate record that rewrites its own findings once they are
+fixed cannot be audited, and the value of this document is that four bugs
+survived a green suite.
+
+| | fix | commit | proven by |
+|---|---|---|---|
+| **B4** | The nudge rides as a trailing text block inside `plan`'s flushed `tool_result` turn, carried by a new `AgentState.nudge` | `65aa199` | A test walking `StubModel.calls` -- the built **requests** -- asserting every `tool_use` id is answered in the next turn. Mutating the fix out reproduces the failure at `call 2, messages.3`, the same position as the live `messages.4` 400. |
+| **B2** | Resume seeds `iteration` from `max(agent_steps.iteration) + 1` instead of 0 | `17a2efd` | A transcript seeded as a mid-iteration-2 crash leaves it, carrying task 18's real figures. Forcing `_resume_iteration` to `return 0` fails 3 of 4. |
+| **B1** | `worker.client_enqueue_task` via DBOS's `DBOSClient`, which exists for exactly this shape -- enqueue from a web server, execute in a worker | `2feabf3` | Two client enqueues of one task produced **one** `dbos.workflow_status` row, dequeued to `SUCCESS` on `agent-task-contract-1`. Tasks 27 and 28. |
+| **B3** | `drifted` compares the committed baseline to the current committed snapshot, excluding this task's own staged edits | `79fc2f4` | A file read, edited and re-read reports `drifted: false`; a file changed outside the run reports `true`. |
+
+Suite after all four: **920 passed, 1 skipped, 10 deselected**, plus the 3
+`postgres`-marked DBOS recovery tests green against a throwaway database.
+
+Three things these fixes taught that the findings themselves did not:
+
+1. **A request-shape assertion alone would have let B4's fix be wrong.**
+   Dropping the nudge entirely also satisfies the pairing assertion -- and
+   silently disables the C16 brake instead of 400ing it. Three companion
+   assertions (the nudge reaches the model, the run ends with `halt_reason is
+   None`, the nudge is said once) are what make the fix verified rather than
+   merely green. Found by mutating the fix in the direction of *omission*, not
+   of corruption.
+2. **B3's fix would have introduced a new false positive** without its
+   `EDIT_APPLIED` branch: every accepted file would have flagged, because the
+   old read set happened to match the applied content. A fix for a false
+   positive is itself a detector and needs the same mutation treatment.
+3. **B2's fix does not repair recorded data.** Task 18 still reads 8
+   iterations against 5 priced `plan` rows and 31,984 µ$. The upsert
+   overwrote rows that no longer exist to recover.
+
+Still outstanding, and deliberately not claimed as proven:
+
+- B4's fix has **not** been re-driven live; tests and mutation only. Provoking
+  a real stall costs a run.
+- B1's **full-route latency** is unmeasured. The enqueue mechanism is proven
+  live, but submit-to-start through HTTP was not timed, so the user-visible
+  claim "a run starts in seconds" rests on the mechanism rather than on a
+  measurement.
+- Everything in "Still unproven" above stands, except item 1's reachability.
