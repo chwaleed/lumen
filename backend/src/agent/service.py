@@ -25,6 +25,7 @@ from src.agent.apply import (
     undo_task,
 )
 from src.agent.budget import user_budget
+from src.agent.graph.observe import HALT_CANCELLED
 from src.agent.models import (
     EDIT_CONFLICTED,
     EDIT_PENDING,
@@ -337,6 +338,17 @@ def cancel_task(session: Session, task: AgentTask) -> AgentTask:
         )
 
     task.status = TASK_CANCELLED
+    task.halt_reason = HALT_CANCELLED
+    # Set HERE as well as in `observe`, because a run cancelled while still
+    # QUEUED never reaches `observe` at all -- it has no workflow running to
+    # notice the status -- so the reason would stay NULL for ever on the one
+    # terminal state that most obviously has a reason. Seen live: a task
+    # cancelled from the panel before the worker picked it up came back
+    # `cancelled` with `finished_at` set and nothing to show the user.
+    #
+    # `observe`'s own constant, not a second string: the panel renders this
+    # field as the explanation, and two wordings for one event is how a UI ends
+    # up matching on prose.
     task.finished_at = utc_now()
     session.add(task)
     session.commit()

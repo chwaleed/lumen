@@ -753,3 +753,28 @@ class TestCancel:
         )
 
         assert response.status_code == 409, response.text
+
+
+def test_cancelling_a_queued_run_still_says_why_it_stopped(api) -> None:
+    """A run cancelled before the worker picks it up never reaches `observe`.
+
+    `observe` is what normally writes the cancellation reason, by noticing the
+    status on its next pass -- but a QUEUED task has no workflow running to
+    notice anything, so the field stayed NULL for ever on the one terminal
+    state that most obviously has a reason. Seen live in the panel: cancelled,
+    finished, and nothing to show the user.
+    """
+    client, _ = api
+    headers = auth(client, "cancel-reason@example.com")
+    project_id = new_project(client, headers)
+    task_id = submit(client, headers, project_id).json()["data"]["id"]
+
+    cancelled = client.post(
+        f"/projects/{project_id}/agent/tasks/{task_id}/cancel", headers=headers
+    ).json()["data"]
+
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["halt_reason"] is not None
+    # `observe`'s own constant, so the panel never has to match two wordings
+    # for one event.
+    assert cancelled["halt_reason"].startswith("cancelled:")
