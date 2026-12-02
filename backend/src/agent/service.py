@@ -32,6 +32,7 @@ from src.agent.apply import (
 from src.agent.budget import user_budget
 from src.agent.graph.observe import HALT_CANCELLED
 from src.agent.models import (
+    EDIT_APPLIED,
     EDIT_CONFLICTED,
     EDIT_PENDING,
     OP_CREATE,
@@ -60,11 +61,6 @@ from src.shared.project_access import projects_exception
 from src.shared.project_files import project_source_paths
 
 logger = logging.getLogger(__name__)
-
-# The tool whose steps carry the read set. A literal because `tools/files.py`
-# passes one too and there is no shared constant to import; the two are pinned
-# together by the diff test, which stages its row through the real tool path.
-READ_TOOL = "read_file"
 
 ACTIVE_CONFLICT = (
     "This project already has an agent run in progress; it is {status}. "
@@ -375,24 +371,6 @@ def step_summary(tool_name: str | None, tool_output: dict | None) -> str | None:
         return None
 
 
-def _read_set(session: Session, task_id: int) -> dict[str, str]:
-    """Path -> the hash of the whole file at the version the agent last read.
-
-    `read_file` records it per read, so paging does not matter. The last read
-    wins: it is what the agent was reasoning from when it staged the edit.
-    """
-    payloads = session.exec(
-        select(AgentStep.tool_output)
-        .where(AgentStep.task_id == task_id, AgentStep.tool_name == READ_TOOL)
-        .order_by(AgentStep.seq)
-    ).all()
-    reads: dict[str, str] = {}
-    for payload in payloads:
-        if isinstance(payload, dict) and payload.get("path") and payload.get("content_sha256"):
-            reads[payload["path"]] = payload["content_sha256"]
-    return reads
-
-
 def _conflicted(session: Session, task: AgentTask, row: AgentFileEdit) -> bool:
     """Would accept refuse this row?
 
@@ -424,28 +402,49 @@ def _conflicted(session: Session, task: AgentTask, row: AgentFileEdit) -> bool:
     return False
 
 
-def _drifted(session: Session, row: AgentFileEdit, reads: dict[str, str]) -> bool:
-    """Has the file moved since the agent read it? A warning, never a blocker.
+def _drifted(session: Session, row: AgentFileEdit) -> bool:
+    """Has anything OTHER THAN THIS RUN changed the file? A warning, never a
+    blocker.
 
-    The read set is consulted first because §13's drift is about what the agent
-    SAW. The row's own base hash is the fallback rather than a second
-    definition: it is the same quantity for a file the agent edited, and the
-    sweep nulls `tool_output` once a task is past its retention window.
+    Both sides of the comparison are the project's COMMITTED content, which is
+    what makes the answer mean "someone else": the snapshot this run was
+    working from, against the snapshot the project has now. The run's own
+    staged edits are in the overlay and appear in neither.
+
+    `base_content_sha256` is that baseline. `stage_edit` sets it from the
+    then-latest snapshot on the first edit to a path and deliberately never
+    moves it afterwards, so it is exactly the committed content the run read.
+
+    This used to consult the run's read set first, on the reading that §13's
+    drift is about what the agent SAW. It cannot be read that way: `read_file`
+    serves the overlay-MERGED view, so every read after the first edit records
+    the hash of the run's own staged content, and comparing that against the
+    project reported drift on every file the agent edited and read back -- which
+    is nearly every file it puts up for review. A warning that fires every time
+    is one the reviewer learns to skip. Nor did the read set hold anything the
+    base does not: a read before the first edit saw committed content, which is
+    the base, and after it the overlay wins.
     """
     if row.op == OP_CREATE or row.file_entry_id is None:
         # Nothing preceded a create, so it has no version to have drifted from;
         # a null entry means the file is gone, which `conflicted` already says
         # in stronger terms.
         return False
+
     snapshot = get_latest_file_snapshot(session, row.file_entry_id)
+    if row.status == EDIT_APPLIED:
+        # Accept moved the project itself, so this run's committed baseline is
+        # now the snapshot it wrote, and drift is anything written since.
+        # `apply.py` decides undo-ability by this same test, so the panel's
+        # warning and undo's refusal cannot disagree.
+        return snapshot is None or snapshot.id != row.applied_snapshot_id
+
     current = content_hash("" if snapshot is None else snapshot.content)
-    recorded = reads.get(row.path) or row.base_content_sha256
-    return recorded is not None and recorded != current
+    return row.base_content_sha256 is not None and row.base_content_sha256 != current
 
 
 def task_diff(session: Session, task: AgentTask) -> list[FileDiff]:
     """The overlay as the review panel reads it, conflict and drift per file."""
-    reads = _read_set(session, task.id)
     return [
         FileDiff(
             path=row.path,
@@ -453,7 +452,7 @@ def task_diff(session: Session, task: AgentTask) -> list[FileDiff]:
             status=row.status,
             preview_content=row.preview_content,
             conflicted=_conflicted(session, task, row),
-            drifted=_drifted(session, row, reads),
+            drifted=_drifted(session, row),
         )
         for row in overlay_rows(session, task.id)
     ]

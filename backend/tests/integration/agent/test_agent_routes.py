@@ -29,6 +29,9 @@ from src.agent.models import (
     AgentStep,
     AgentTask,
 )
+from src.agent.tools.base import ToolContext
+from src.agent.tools.files import read_file
+from src.agent.tools.writes import edit_file
 from src.auth.models import User
 from src.compiles.models import STATUS_CANCELLED, STATUS_RUNNING, CompileJob
 from src.core.config import get_settings
@@ -166,6 +169,45 @@ def write(entry_id: int, body: str) -> None:
 def latest(entry_id: int) -> str:
     with db() as session:
         return get_latest_file_snapshot(session, entry_id).content
+
+
+def tool_ctx(task_id: int) -> ToolContext:
+    """What the graph hands a tool, against the database the app is using.
+
+    So a test can stage through `edit_file` and `read_file` themselves. The
+    drift tests need the real tools: the hashes `read_file` records are the
+    thing under test, and a hand-built step row can record a hash the tool
+    would never have written.
+    """
+    settings = get_settings()
+    engine = get_engine(settings)
+    with db() as session:
+        task = session.get(AgentTask, task_id)
+        return ToolContext(
+            task_id=task.id, project_id=task.project_id, user_id=task.user_id,
+            session_factory=lambda: Session(engine), settings=settings,
+        )
+
+
+def agent_run(client: TestClient, headers: dict[str, str],
+              project_id: int) -> tuple[int, int]:
+    """A queued task and the project's own main.tex holding BODY.
+
+    `reviewable`'s honest sibling: it stages nothing, leaving the caller to do
+    it through the tools and set the status afterwards. It writes to the
+    template's `main.tex` rather than adding one, which `seed_file` does: the
+    tools resolve a path through the project tree, so a second entry of the
+    same name is not the file they would find.
+    """
+    task_id = submit(client, headers, project_id).json()["data"]["id"]
+    with db() as session:
+        entry_id = session.exec(
+            select(FileEntry.id).where(
+                FileEntry.project_id == project_id, FileEntry.name == "main.tex"
+            )
+        ).one()
+    write(entry_id, BODY)
+    return task_id, entry_id
 
 
 def reviewable(client: TestClient, headers: dict[str, str], project_id: int) -> tuple[int, int]:
@@ -753,31 +795,88 @@ class TestDiff:
             f"/projects/{project_id}/agent/tasks/{task_id}/accept", headers=headers
         ).json()["data"][0]["status"] == "applied"
 
-    def test_drift_comes_from_the_read_set_when_one_was_recorded(self, api) -> None:
-        """§13's read-set drift: the version the agent actually read."""
-        client, _ = api
-        headers = auth(client, "readset@example.com")
-        project_id = new_project(client, headers)
-        task_id, entry_id = reviewable(client, headers, project_id)
-        # The agent read the file AFTER the human's change, so what it reasoned
-        # from is current and nothing has drifted -- even though the row's own
-        # base hash is older.
-        moved = BODY + "\na new paragraph"
-        write(entry_id, moved)
-        with db() as session:
-            session.add(AgentStep(
-                task_id=task_id, seq=1, node="act", iteration=1,
-                tool_name="read_file",
-                tool_output={"path": "main.tex", "version": 2,
-                             "content_sha256": content_hash(moved)},
-            ))
-            session.commit()
+    def test_a_file_the_agent_edited_and_read_back_has_not_drifted(self, api) -> None:
+        """B3. Drift means SOMETHING ELSE changed the file, and the agent's own
+        staged edit is not something else.
 
+        Driven through the real tools rather than hand-built rows, because the
+        bug lived in what the tools record: `read_file` serves the
+        overlay-merged view, so the hash it wrote after the edit was of the
+        run's own staged content. Comparing that against the project made
+        `drifted` true on essentially every reviewed file, which trains the
+        user to ignore the warning.
+        """
+        client, _ = api
+        headers = auth(client, "readback@example.com")
+        project_id = new_project(client, headers)
+        task_id, entry_id = agent_run(client, headers, project_id)
+        ctx = tool_ctx(task_id)
+
+        read_file(ctx, "main.tex")
+        edit_file(ctx, "main.tex", "line 1", "LINE ONE")
+        reread = read_file(ctx, "main.tex")
+
+        # The precondition the bug needed: the agent really does read back its
+        # own staged text, so the last recorded read hash is NOT the project's.
+        assert "LINE ONE" in reread.content
+        assert reread.content_sha256 != content_hash(latest(entry_id))
+
+        set_status(task_id, TASK_AWAITING_REVIEW)
         files = client.get(
             f"/projects/{project_id}/agent/tasks/{task_id}/diff", headers=headers
         ).json()["data"]["files"]
 
         assert files[0]["drifted"] is False
+        assert files[0]["conflicted"] is False
+
+    def test_the_file_this_run_applied_has_not_drifted(self, api) -> None:
+        """Accept moving the project is this run changing it, not someone else.
+
+        The baseline moves with it: once accept has written, the run's
+        committed content is the snapshot it wrote, so comparing against the
+        pre-accept base would flag every file the panel had just applied.
+        """
+        client, _ = api
+        headers = auth(client, "applied@example.com")
+        project_id = new_project(client, headers)
+        task_id, _entry_id = reviewable(client, headers, project_id)
+        assert client.post(
+            f"/projects/{project_id}/agent/tasks/{task_id}/accept", headers=headers
+        ).json()["data"][0]["status"] == "applied"
+
+        files = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/diff", headers=headers
+        ).json()["data"]["files"]
+
+        assert files[0]["status"] == "applied"
+        assert files[0]["drifted"] is False
+
+    def test_a_file_changed_outside_the_run_has_drifted(self, api) -> None:
+        """B3's other half: real drift still reports. Same run as above, plus a
+        snapshot written straight to the project -- a human editing in the
+        editor while the review waits.
+        """
+        client, _ = api
+        headers = auth(client, "outside@example.com")
+        project_id = new_project(client, headers)
+        task_id, entry_id = agent_run(client, headers, project_id)
+        ctx = tool_ctx(task_id)
+
+        read_file(ctx, "main.tex")
+        edit_file(ctx, "main.tex", "line 1", "LINE ONE")
+        read_file(ctx, "main.tex")
+        # Something other than this run: a new committed snapshot. A different
+        # paragraph, so the staged edit's anchor still matches and this is drift
+        # and not a conflict.
+        write(entry_id, BODY + "\na new paragraph")
+
+        set_status(task_id, TASK_AWAITING_REVIEW)
+        files = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/diff", headers=headers
+        ).json()["data"]["files"]
+
+        assert files[0]["drifted"] is True
+        assert files[0]["conflicted"] is False
 
 
 # ---------------------------------------------------------------------------
