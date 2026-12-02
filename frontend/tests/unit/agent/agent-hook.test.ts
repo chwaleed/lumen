@@ -13,17 +13,19 @@ import {
   POLL_BACKOFF_MS,
   POLL_DEADLINE_MS,
   useAgentHook,
-  type AgentTaskStatus,
+  type AgentFileDiff,
+  type AgentStep,
+  type AgentTask,
 } from "@/app/project/[id]/use-agent-hook";
 
 const ORIGINAL_BACKOFF = [...POLL_BACKOFF_MS];
 const ORIGINAL_DEADLINE = POLL_DEADLINE_MS.value;
 const AGENT_INITIAL = useAgentHook.getState();
 
-function task(overrides: Record<string, unknown> = {}) {
+function task(overrides: Partial<AgentTask> = {}): AgentTask {
   return {
     id: 11,
-    status: "queued" as AgentTaskStatus,
+    status: "queued",
     mode: "review",
     prompt: "Tighten chapter 2.",
     iterations_used: 0,
@@ -44,7 +46,7 @@ function task(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function step(overrides: Record<string, unknown> = {}) {
+function step(overrides: Partial<AgentStep> = {}): AgentStep {
   return {
     seq: 1,
     node: "plan",
@@ -59,7 +61,7 @@ function step(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function file(overrides: Record<string, unknown> = {}) {
+function file(overrides: Partial<AgentFileDiff> = {}): AgentFileDiff {
   return {
     path: "chapters/intro.tex",
     op: "edit",
