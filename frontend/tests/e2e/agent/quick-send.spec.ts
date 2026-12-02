@@ -7,6 +7,10 @@ import { expect, test } from "../support/test-base";
  * proving is the hand-off: it starts a real run and then opens the side panel
  * on the Agent tab, where the step list, the totals and the review live.
  *
+ * With a passage selected it must start nothing instead: that is a single AI
+ * call for the quick-edit endpoint, not a plan/act/observe loop with tools and
+ * compiles.
+ *
  * The agent endpoints are stubbed in the browser (the project route is a Server
  * Component, so the project itself still needs the API). A finished run would
  * need a model call, which no test makes.
@@ -139,27 +143,27 @@ test.describe("floating ai chat @backend", () => {
     await proof("run reported in the panel, quick box reset");
   });
 
-  test("sends what Ask AI to edit put in the box", async ({ page, proof }) => {
+  test("starts no run for a selected passage", async ({ page, proof }) => {
     const submitted = await stubAgent(page);
     await openEditor(page, projectId);
 
     await selectFirstLine(page);
     await page.getByRole("button", { name: "Rewrite" }).click();
 
-    // The action writes a prefixed prompt into the floating chat and opens it.
+    // The action still writes its prefixed prompt into the floating chat.
     const input = page.getByPlaceholder("Ask AI to edit or chat with doc...");
     await expect(input).toHaveValue(/^Rewrite this selection:/);
     await proof("selection action prefilled the floating chat");
 
     await input.press("Enter");
 
-    const prompt = submitted[0]?.prompt as string;
-    expect(prompt.startsWith("Rewrite this selection:\n")).toBe(true);
-    expect(prompt.trim().length).toBeGreaterThan("Rewrite this selection:".length);
-
-    const panel = page.getByRole("complementary", { name: "Agent" });
-    await expect(panel).toBeVisible();
-    await expect(panel.getByText("Running")).toBeVisible();
-    await proof("selection rewrite running in the panel");
+    // And submitting it starts nothing: rewriting one sentence is a single AI
+    // call for the quick-edit endpoint, not a full agent run. The box falls
+    // through untouched, which is what that call will pick up.
+    await expect(input).toHaveValue(/^Rewrite this selection:/);
+    await page.waitForTimeout(500);
+    expect(submitted).toHaveLength(0);
+    await expect(page.getByRole("complementary", { name: "Agent" })).toHaveCount(0);
+    await proof("selection left for the quick-edit path, no run started");
   });
 });
