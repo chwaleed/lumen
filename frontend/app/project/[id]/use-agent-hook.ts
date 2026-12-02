@@ -514,7 +514,17 @@ async function fetchNewSteps(
     return;
   }
 
-  set({ steps: [...get().steps, ...incoming] });
+  // Deduplicated by seq, not trusted to be new. `offset` is read before the
+  // request and appended after it, so two overlapping fetches both page from
+  // the same offset and both append the same rows -- which is every step
+  // rendered twice. Strict mode's double effect does it on the first paint in
+  // dev, and a poll that overruns its interval does it in production.
+  const seen = new Set(get().steps.map((step) => step.seq));
+  const fresh = incoming.filter((step) => !seen.has(step.seq));
+
+  if (fresh.length) {
+    set({ steps: [...get().steps, ...fresh] });
+  }
 }
 
 /**

@@ -408,6 +408,28 @@ describe("useAgentHook", () => {
       expect(state.files[0].drifted).toBe(true);
     });
 
+    it("holds a step once when two loads overlap", async () => {
+      // Strict mode mounts the panel's effect twice in dev, and a poll that
+      // overruns its interval does the same in production: both read `offset`
+      // before either appends, so both page from 0 and both append the same
+      // rows. Deduplicating by seq is what keeps the transcript from doubling.
+      respondInOrderWithApi([
+        // Both loads run in lockstep, so both list calls land before either
+        // step call -- which is the whole point: both page from offset 0.
+        { status: 200, success: true, data: [task({ status: "completed" })] },
+        { status: 200, success: true, data: [task({ status: "completed" })] },
+        { status: 200, success: true, data: { steps: [step()], total: 1 } },
+        { status: 200, success: true, data: { steps: [step()], total: 1 } },
+      ]);
+
+      await Promise.all([
+        useAgentHook.getState().loadLatest("7"),
+        useAgentHook.getState().loadLatest("7"),
+      ]);
+
+      expect(useAgentHook.getState().steps).toHaveLength(1);
+    });
+
     it("resumes polling a run that is still going", async () => {
       respondInOrderWithApi([
         { status: 200, success: true, data: [task({ status: "running" })] },
