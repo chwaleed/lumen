@@ -23,6 +23,7 @@ export function ActivityBar({ activeSidebarTab, sidebarOpen, setActiveSidebarTab
         variant={activeSidebarTab === "files" && sidebarOpen ? "secondary" : "ghost"}
         size="icon"
         className="rounded-xl"
+        aria-label="Files"
         onClick={() => handleTabClick("files")}
       >
         <Folder className="size-5" />
@@ -32,6 +33,7 @@ export function ActivityBar({ activeSidebarTab, sidebarOpen, setActiveSidebarTab
         variant={activeSidebarTab === "ai" && sidebarOpen ? "secondary" : "ghost"}
         size="icon"
         className="rounded-xl"
+        aria-label="Agent"
         onClick={() => handleTabClick("ai")}
       >
         <Sparkles className="size-5" />
