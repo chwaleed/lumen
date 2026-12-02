@@ -351,14 +351,15 @@ class TestBudgetAtSubmit:
 # ---------------------------------------------------------------------------
 
 
-# (method, suffix, body). Parametrised rather than written out nine times: nine
-# hand-written tests are nine chances to forget the check on the tenth route
+# (method, suffix, body). Parametrised rather than written out ten times: ten
+# hand-written tests are ten chances to forget the check on the eleventh route
 # someone adds later, and this list is the thing that fails when they do.
 ROUTES = [
     ("POST", "", {"prompt": "p", "mode": "review"}),
     ("GET", "", None),
     ("GET", "/{task_id}", None),
     ("GET", "/{task_id}/steps", None),
+    ("GET", "/{task_id}/steps/1", None),
     ("GET", "/{task_id}/diff", None),
     ("POST", "/{task_id}/accept", {}),
     ("POST", "/{task_id}/reject", {}),
@@ -369,7 +370,7 @@ ROUTES = [
 
 class TestOwnership:
     def test_every_route_is_covered(self) -> None:
-        """The surface is nine routes; if it grows, this list has to too."""
+        """The surface is ten routes; if it grows, this list has to too."""
         from src.main import create_app
 
         app = create_app(init_db_on_startup=False)
@@ -379,7 +380,7 @@ class TestOwnership:
             for method in getattr(route, "methods", set())
             if "/agent/tasks" in getattr(route, "path", "")
         }
-        assert len(mounted) == len(ROUTES) == 9
+        assert len(mounted) == len(ROUTES) == 10
 
     @pytest.mark.parametrize("method,suffix,body", ROUTES, ids=lambda v: str(v))
     def test_another_users_project_is_404(self, api, method, suffix, body) -> None:
@@ -388,6 +389,11 @@ class TestOwnership:
         owner = auth(client, "owner@example.com")
         project_id = new_project(client, owner, "owned")
         task_id, _entry_id = reviewable(client, owner, project_id)
+        # A real step at seq 1, so the detail route's 404 is the ownership
+        # check's and not "no such step" standing in for it.
+        with db() as session:
+            session.add(AgentStep(task_id=task_id, seq=1, node="plan", iteration=1))
+            session.commit()
         stranger = auth(client, "stranger@example.com")
 
         url = (
@@ -539,6 +545,152 @@ class TestReads:
         data = response.json()["data"]
         assert data["total"] == 5
         assert [step["seq"] for step in data["steps"]] == [3, 4]
+
+
+class TestStepDetail:
+    """The other half of the split: one step in full, fetched on demand."""
+
+    def test_one_step_carries_the_payloads_the_list_omits(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "detail@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        with db() as session:
+            session.add(AgentStep(
+                task_id=task_id, seq=2, node="tool", iteration=1,
+                tool_name="edit_file",
+                tool_input={"path": "main.tex", "replace_all": False},
+                tool_output={"path": "main.tex", "replaced": 1},
+                message="Renamed the section.", duration_ms=310,
+                input_tokens=900, cache_creation_tokens=10,
+                cache_read_tokens=4000, output_tokens=120,
+                cost_microdollars=4200,
+            ))
+            session.commit()
+
+        response = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/steps/2", headers=headers
+        )
+
+        assert response.status_code == 200, response.text
+        step = response.json()["data"]
+        assert step["tool_input"] == {"path": "main.tex", "replace_all": False}
+        assert step["tool_output"] == {"path": "main.tex", "replaced": 1}
+        assert step["seq"] == 2
+        assert step["node"] == "tool"
+        assert step["iteration"] == 1
+        assert step["tool_name"] == "edit_file"
+        assert step["message"] == "Renamed the section."
+        assert step["error"] is None
+        assert step["duration_ms"] == 310
+        assert step["input_tokens"] == 900
+        assert step["cache_creation_tokens"] == 10
+        assert step["cache_read_tokens"] == 4000
+        assert step["output_tokens"] == 120
+        assert step["cost_microdollars"] == 4200
+        assert step["payload_pruned"] is False
+        assert step["created_at"]
+
+    def test_a_seq_that_does_not_exist_is_404(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "noseq@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+
+        response = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/steps/99", headers=headers
+        )
+
+        assert response.status_code == 404, response.text
+
+    def test_a_row_with_no_payload_is_not_reported_as_pruned(self, api) -> None:
+        """A `plan` row never had a `tool_output`. Distinct from a redacted one."""
+        client, _ = api
+        headers = auth(client, "neverhad@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        with db() as session:
+            session.add(AgentStep(task_id=task_id, seq=1, node="plan", iteration=1,
+                                  message="I'll find the section first."))
+            session.commit()
+
+        step = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/steps/1", headers=headers
+        ).json()["data"]
+
+        assert step["tool_output"] is None
+        assert step["payload_pruned"] is False
+
+    def test_a_swept_row_says_the_payload_was_pruned(self, api) -> None:
+        """§7.1. The sweep nulls the payload and keeps the row, so the panel is
+        told "no longer retained" rather than handed an empty box.
+
+        Pruned by the real `prune_step_payloads`, not by nulling the columns
+        here: the flag is derived from the same two conditions that sweep
+        selects on, and a hand-redacted row would not prove they agree.
+        """
+        from src.agent.sweeper import prune_step_payloads
+
+        client, _ = api
+        headers = auth(client, "pruned@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        settings = get_settings()
+        with db() as session:
+            session.add(AgentStep(
+                task_id=task_id, seq=1, node="tool", iteration=1,
+                tool_name="read_file",
+                tool_input={"path": "main.tex", "offset": 0, "limit": 400},
+                tool_output={"path": "main.tex", "version": 1,
+                             "content_sha256": content_hash(BODY)},
+                message="Reading the file first.", cost_microdollars=4200,
+            ))
+            task = session.get(AgentTask, task_id)
+            task.status = TASK_COMPLETED
+            task.finished_at = utc_now() - timedelta(
+                days=settings.agent_step_payload_retention_days + 1
+            )
+            session.add(task)
+            session.commit()
+            assert prune_step_payloads(session, settings) == 1
+            session.commit()
+
+        step = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/steps/1", headers=headers
+        ).json()["data"]
+
+        assert step["payload_pruned"] is True
+        assert step["tool_input"] is None
+        assert step["tool_output"] is None
+        assert step["message"] is None
+        # The row and its counters survive the redaction, which is the point of
+        # keeping it: the audit trail outlives the file bodies.
+        assert step["tool_name"] == "read_file"
+        assert step["cost_microdollars"] == 4200
+
+    def test_a_terminal_task_inside_retention_is_not_pruned(self, api) -> None:
+        """The flag tracks the sweep's window, not merely "finished"."""
+        client, _ = api
+        headers = auth(client, "retained@example.com")
+        project_id = new_project(client, headers)
+        task_id = submit(client, headers, project_id).json()["data"]["id"]
+        with db() as session:
+            session.add(AgentStep(
+                task_id=task_id, seq=1, node="tool", iteration=1,
+                tool_name="outline", tool_output={"headings": 1},
+            ))
+            task = session.get(AgentTask, task_id)
+            task.status = TASK_COMPLETED
+            task.finished_at = utc_now() - timedelta(days=1)
+            session.add(task)
+            session.commit()
+
+        step = client.get(
+            f"/projects/{project_id}/agent/tasks/{task_id}/steps/1", headers=headers
+        ).json()["data"]
+
+        assert step["payload_pruned"] is False
+        assert step["tool_output"] == {"headings": 1}
 
 
 # ---------------------------------------------------------------------------

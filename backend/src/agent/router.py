@@ -1,10 +1,10 @@
-"""The agent routes: nine for a run, and one for a one-shot edit. Thin by
+"""The agent routes: ten for a run, and one for a one-shot edit. Thin by
 construction: every one of them resolves the project, calls `service.py`, and
 serialises what comes back.
 
 Every route 404s for another user's project, and the 404 comes from the same
 `get_project_for_user` the rest of the API uses -- ADR 0003, and the reason the
-ownership test is parametrised over all nine rather than written out per route.
+ownership test is parametrised over all ten rather than written out per route.
 """
 from typing import Annotated
 
@@ -19,6 +19,7 @@ from src.agent.schemas import (
     PathSelection,
     QuickEditRequest,
     QuickEditResponse,
+    StepDetail,
     StepPage,
     StepResponse,
     TaskCreate,
@@ -170,6 +171,49 @@ def get_task_steps(
     return ApiResponseBuilder.success(
         data=StepPage(steps=[_step(step) for step in steps], total=total).model_dump(),
         message="Agent task steps.",
+    )
+
+
+@router.get(
+    "/{project_id}/agent/tasks/{task_id}/steps/{seq}", response_model=ApiResponse
+)
+def get_task_step(
+    project_id: int,
+    task_id: int,
+    seq: int,
+    current_user: CurrentUser,
+    session: DbSession,
+    settings: AppSettings,
+) -> ApiResponse:
+    """One step in full: what an expanded tool call shows.
+
+    The payloads the list omits live here, fetched on demand rather than on
+    every poll. `payload_pruned` says the sweep has redacted them, so the panel
+    can say so instead of rendering an empty box.
+    """
+    project = get_project_for_user(session, current_user, project_id)
+    task = service.get_task(session, project, task_id)
+    step = service.task_step(session, task, seq)
+    return ApiResponseBuilder.success(
+        data=StepDetail(
+            seq=step.seq,
+            node=step.node,
+            iteration=step.iteration,
+            tool_name=step.tool_name,
+            tool_input=step.tool_input,
+            tool_output=step.tool_output,
+            message=step.message,
+            error=step.error,
+            duration_ms=step.duration_ms,
+            input_tokens=step.input_tokens,
+            cache_creation_tokens=step.cache_creation_tokens,
+            cache_read_tokens=step.cache_read_tokens,
+            output_tokens=step.output_tokens,
+            cost_microdollars=step.cost_microdollars,
+            payload_pruned=service.payloads_pruned(task, settings),
+            created_at=step.created_at,
+        ).model_dump(),
+        message="Agent task step.",
     )
 
 

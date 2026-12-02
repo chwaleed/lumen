@@ -132,6 +132,37 @@ class StepResponse(BaseModel):
     created_at: datetime
 
 
+class StepDetail(BaseModel):
+    """One transcript row in full, for an expanded tool call.
+
+    The other half of the split `StepResponse` exists for: the list ships no
+    payload and is polled every second, this ships the whole row and is fetched
+    when a user opens one step.
+
+    `payload_pruned` because the sweep NULLS `tool_input`, `tool_output` and
+    `message` on a terminal task past its retention window (§7.1) and keeps the
+    row. Without the flag the panel cannot tell a step that never had a payload
+    from one whose payload is gone, and would render an empty box for both.
+    """
+
+    seq: int
+    node: str
+    iteration: int
+    tool_name: str | None
+    tool_input: dict | None
+    tool_output: dict | None
+    message: str | None
+    error: str | None
+    duration_ms: int | None
+    input_tokens: int | None
+    cache_creation_tokens: int | None
+    cache_read_tokens: int | None
+    output_tokens: int | None
+    cost_microdollars: int | None
+    payload_pruned: bool
+    created_at: datetime
+
+
 class StepPage(BaseModel):
     """`total` so the panel can page without asking twice."""
 

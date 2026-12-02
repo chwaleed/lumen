@@ -15,6 +15,7 @@ because the cap is the one thing every path to a model has to share.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta
 
 from fastapi import status as http_status
 from sqlalchemy import func
@@ -52,7 +53,7 @@ from src.compiles.models import TERMINAL_STATUSES as COMPILE_TERMINAL
 from src.compiles.models import CompileJob
 from src.compiles.service import cancel_job
 from src.core.config import Settings
-from src.core.security import utc_now
+from src.core.security import ensure_utc, utc_now
 from src.file_snapshots.service import content_hash, get_latest_file_snapshot
 from src.projects.models import Project
 from src.shared.project_access import projects_exception
@@ -274,6 +275,46 @@ def task_steps(
         .limit(limit)
     ).all()
     return list(rows), total
+
+
+def task_step(session: Session, task: AgentTask, seq: int) -> AgentStep:
+    """One transcript row of THIS task, in full. 404 for anything else.
+
+    By `seq` and not by id: `seq` is the position the list already shipped, and
+    it is what the panel has in hand when a user expands a row.
+    """
+    step = session.exec(
+        select(AgentStep).where(AgentStep.task_id == task.id, AgentStep.seq == seq)
+    ).first()
+    if step is None:
+        raise projects_exception(
+            "Agent task step not found.", http_status.HTTP_404_NOT_FOUND
+        )
+    return step
+
+
+def payloads_pruned(
+    task: AgentTask, settings: Settings, now: datetime | None = None
+) -> bool:
+    """Whether the sweep has redacted this task's step payloads -- §7.1.
+
+    Derived from the TASK, deliberately, because it is the task the sweep
+    selects on: `prune_step_payloads` nulls three columns and leaves nothing on
+    the row to tell a redacted payload from one that was never written. The
+    same two conditions it uses, so the answer cannot drift from the thing it
+    describes -- terminal, and finished before the retention cutoff.
+
+    A step row read from a pruned task therefore reports pruned even if it was
+    an empty `plan` row to begin with. That is the safe direction: "no longer
+    retained" on a row that held nothing is a true statement about the run,
+    while an empty box on a row whose payload existed is a bug report.
+    """
+    if task.status not in TASK_TERMINAL_STATUSES or task.finished_at is None:
+        return False
+    cutoff = (now or utc_now()) - timedelta(
+        days=settings.agent_step_payload_retention_days
+    )
+    return ensure_utc(task.finished_at) < cutoff
 
 
 def _plural(count: int, noun: str) -> str:
