@@ -11,10 +11,15 @@ behaviour is still the harness's rather than a second invention.
 """
 from __future__ import annotations
 
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sqlmodel import Session
 
+from src.agent.budget import clamp, spent_microdollars, user_budget
+from src.agent.models import TASK_COMPLETED, AgentQuickEdit, AgentTask
 from src.agent.quick_edit import (
     EMPTY,
     MIN_MAX_TOKENS,
@@ -25,7 +30,12 @@ from src.agent.quick_edit import (
     max_tokens_for,
     quick_edit,
 )
+from src.auth.models import User
+from src.auth.utils import hash_password
 from src.core.config import Settings
+from src.core.security import utc_now
+from src.db.session import _engines, get_engine, init_db
+from src.projects.models import Project
 from tests.unit.agent.graph.conftest import StubModel, stub_response
 
 SELECTION = "    The results was good, and the data were analysed.\n"
@@ -34,6 +44,32 @@ INSTRUCTION = "fix the subject-verb agreement"
 
 def settings(**overrides) -> Settings:
     return Settings(database_url="sqlite://", **overrides)
+
+
+@pytest.fixture()
+def fx(tmp_path: Path):
+    """A user with a project, on a migrated throwaway database.
+
+    `init_db` rather than `create_all`: the table is created by its Alembic
+    revision, so a test that passes here is a test the deploy will reproduce.
+    """
+    url = f"sqlite:///{(tmp_path / 'quick-edit.db').as_posix()}"
+    config = Settings(database_url=url)
+    init_db(config)
+    engine = get_engine(config)
+    with Session(engine) as session:
+        user = User(name="Q", email="quick@example.com",
+                    password_hash=hash_password("password123"))
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+        project = Project(name="thesis", user_id=user.id)
+        session.add(project)
+        session.commit()
+        session.refresh(project)
+        yield config, engine, user.id, project.id
+    _engines.pop(url, None)
+    engine.dispose()
 
 
 def _client(*responses):
@@ -213,3 +249,75 @@ class TestTheResponse:
         )
 
         assert result.cost_microdollars == 15_000
+
+
+class TestTheDailyCapCountsIt:
+    """The load-bearing one. A quick edit creates no `agent_tasks` row, so if
+    `budget.py` summed only that table this spend would be invisible -- and a
+    new, uncapped path to the model is precisely what §6.1 exists to stop."""
+
+    def test_a_quick_edit_moves_the_number_the_budget_returns(self, fx) -> None:
+        config, engine, uid, project_id = fx
+        with Session(engine) as session:
+            before = spent_microdollars(session, uid)
+            session.add(AgentQuickEdit(
+                user_id=uid, project_id=project_id, input_tokens=1000,
+                output_tokens=100, cost_microdollars=7500))
+            session.commit()
+
+            assert before == 0
+            assert spent_microdollars(session, uid) == 7500
+            # And it narrows what the next run may start under, which is the
+            # half that makes the cap bite rather than merely report.
+            assert user_budget(session, uid, config).max_tokens < clamp(0, config).max_tokens
+
+    def test_quick_edits_and_runs_spend_from_the_same_cap(self, fx) -> None:
+        config, engine, uid, project_id = fx
+        with Session(engine) as session:
+            session.add(AgentTask(
+                project_id=project_id, user_id=uid, prompt="p", mode="review",
+                status=TASK_COMPLETED, max_iterations=25, max_compiles=20,
+                max_tokens=2_000_000, cost_microdollars=4_000_000))
+            session.add(AgentQuickEdit(
+                user_id=uid, project_id=project_id, cost_microdollars=500_000))
+            session.commit()
+
+            assert spent_microdollars(session, uid) == 4_500_000
+            # (5_000_000 - 4_500_000) // 25
+            assert user_budget(session, uid, config).max_tokens == 20_000
+
+    def test_a_quick_edit_can_exhaust_the_cap_on_its_own(self, fx) -> None:
+        """No per-call ceiling bounds the total, same as a run: what bounds it
+        is this sum."""
+        config, engine, uid, project_id = fx
+        with Session(engine) as session:
+            session.add(AgentQuickEdit(
+                user_id=uid, project_id=project_id, cost_microdollars=5_000_000))
+            session.commit()
+
+            assert user_budget(session, uid, config).remaining == 0
+
+    def test_a_quick_edit_outside_the_window_does_not_count(self, fx) -> None:
+        config, engine, uid, project_id = fx
+        with Session(engine) as session:
+            session.add(AgentQuickEdit(
+                user_id=uid, project_id=project_id, cost_microdollars=5_000_000,
+                created_at=utc_now() - timedelta(hours=25)))
+            session.commit()
+
+            assert spent_microdollars(session, uid) == 0
+
+    def test_another_users_quick_edit_is_not_charged_here(self, fx) -> None:
+        config, engine, uid, project_id = fx
+        with Session(engine) as session:
+            theirs = User(name="O", email="other-qe@example.com",
+                          password_hash=hash_password("password123"))
+            session.add(theirs)
+            session.commit()
+            session.refresh(theirs)
+            session.add(AgentQuickEdit(
+                user_id=theirs.id, project_id=project_id,
+                cost_microdollars=5_000_000))
+            session.commit()
+
+            assert spent_microdollars(session, uid) == 0

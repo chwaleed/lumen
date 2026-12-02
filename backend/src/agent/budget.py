@@ -21,6 +21,11 @@ can only under-spend its clamped ceiling, never over-spend it.
 
 Per user and not per project, because per project is the boundary the attack
 walks around -- one project per run, and the cap multiplies.
+
+It sums every AI spend path, not only runs: `agent_tasks` for a run and
+`agent_quick_edits` for a one-shot edit, which creates no task and would
+otherwise spend from nothing. A path this module cannot see is uncapped by
+construction, so adding one means adding it to `spent_microdollars`.
 """
 from __future__ import annotations
 
@@ -30,7 +35,7 @@ from datetime import timedelta
 from sqlalchemy import func
 from sqlmodel import Session, select
 
-from src.agent.models import AgentTask
+from src.agent.models import AgentQuickEdit, AgentTask
 from src.core.config import Settings
 from src.core.security import utc_now
 
@@ -49,17 +54,36 @@ class Budget:
 
 
 def spent_microdollars(session: Session, user_id: int) -> int:
-    """This user's agent spend over the window, summed across every project.
+    """This user's AI spend over the window, summed across every project.
+
+    EVERY path to the model, not just runs. The cap is only a cap if it sums
+    all of them: a one-shot quick edit creates no `agent_tasks` row, so summing
+    that table alone would leave a route that spends roughly $0.06 a call
+    completely uncounted -- the same attack §6.1 exists to prevent, reached
+    without submitting a task. Any future path that calls a model has to be
+    added here too, and that is the whole point of this function being the one
+    place the number comes from.
 
     `created_at` is the window's clock: a task is charged to when it was
-    submitted, which is the only one of the three timestamps every row has.
+    submitted, which is the only one of its three timestamps every row has, and
+    a quick edit has nothing else.
     """
-    return session.exec(
+    tasks = session.exec(
         select(func.coalesce(func.sum(AgentTask.cost_microdollars), 0)).where(
             AgentTask.user_id == user_id,
             AgentTask.created_at >= utc_now() - WINDOW,
         )
     ).one()
+    # A second SELECT rather than a UNION or an outer join: two sums of two
+    # tables add up in Python without either query having to know the other's
+    # shape, and the row counts here are per user per day.
+    quick_edits = session.exec(
+        select(func.coalesce(func.sum(AgentQuickEdit.cost_microdollars), 0)).where(
+            AgentQuickEdit.user_id == user_id,
+            AgentQuickEdit.created_at >= utc_now() - WINDOW,
+        )
+    ).one()
+    return tasks + quick_edits
 
 
 def clamp(spent: int, settings: Settings) -> Budget:
