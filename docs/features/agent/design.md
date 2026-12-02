@@ -1077,7 +1077,16 @@ good first impression; auto-approval is a choice the user makes.
 ## 13. Frontend
 
 The agent panel already exists as a shell in the editor workspace
-(`ui-agent-panel.jpg` in the FYP figures). Wiring it up, per roadmap 2.7:
+(`ui-agent-panel.jpg` in the FYP figures). **It is the `ai` tab in the LEFT
+sidebar** — the Sparkles button in `activity-bar.tsx`, which rendered
+`components/editor-sidebar/sidebar-ai-tab.tsx`, 95 lines of hardcoded fake
+conversation with no API calls. Named explicitly because "a shell in the editor
+workspace" was read during Phase 5 as "no shell exists": a search for
+agent-named files finds nothing, since the shell is called an AI tab. A second
+panel was built and docked on the right before the mistake was caught, and the
+editor briefly had two agent affordances with only the new one working.
+
+Wiring it up, per roadmap 2.7:
 
 - A prompt box and a mode toggle.
 - A live step list while the task runs: node, tool, one-line summary, duration.
