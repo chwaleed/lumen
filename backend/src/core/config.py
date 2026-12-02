@@ -183,6 +183,15 @@ class Settings(BaseSettings):
     # `user_id` rather than by a claim query -- §7's table.
     agent_max_concurrent_per_user: int = Field(
         default=1, alias="AGENT_MAX_CONCURRENT_PER_USER")
+    # Spend per USER over a rolling 24h -- §6.1. Deliberately below one run's
+    # `agent_max_tokens` ceiling of roughly $18: submit clamps the run's own
+    # snapshotted ceiling to what is left of this, so the daily cap is what
+    # binds and `agent_max_tokens` is only the upper bound on a single run.
+    agent_user_cost_cap_microdollars: int = Field(
+        default=5_000_000, alias="AGENT_USER_COST_CAP_MICRODOLLARS")
+    # Below this clamped ceiling submit returns 429 rather than admitting the
+    # run: a run that can afford four tokens is a confusing way to fail.
+    agent_min_tokens: int = Field(default=20_000, alias="AGENT_MIN_TOKENS")
 
     # The model. Required for the worker, optional for everything else -- 591
     # tests import this package with no key, and C19 pins that.
