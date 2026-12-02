@@ -17,10 +17,12 @@ import {
   type AgentStep,
   type AgentTask,
 } from "@/app/project/[id]/use-agent-hook";
+import { useProjectEditorHook } from "@/app/project/[id]/use-project-editor-hook";
 
 const ORIGINAL_BACKOFF = [...POLL_BACKOFF_MS];
 const ORIGINAL_DEADLINE = POLL_DEADLINE_MS.value;
 const AGENT_INITIAL = useAgentHook.getState();
+const EDITOR_INITIAL = useProjectEditorHook.getState();
 
 function task(overrides: Partial<AgentTask> = {}): AgentTask {
   return {
@@ -83,6 +85,10 @@ describe("useAgentHook", () => {
     resetAxiosMock();
     // Both this store and the axios mock are module singletons.
     useAgentHook.setState(AGENT_INITIAL, true);
+    // So is the editor store, which accept and undo now re-read through. A
+    // leftover `projectId` would make the sync fire in tests that never set
+    // one up, consuming a queued response and shifting every later mock.
+    useProjectEditorHook.setState(EDITOR_INITIAL, true);
     // Keep the suite fast: the real backoff starts at 800ms.
     POLL_BACKOFF_MS.splice(0, POLL_BACKOFF_MS.length, ...ORIGINAL_BACKOFF.map(() => 1));
     POLL_DEADLINE_MS.value = ORIGINAL_DEADLINE;
@@ -334,6 +340,104 @@ describe("useAgentHook", () => {
       expect(state.task?.undo_available).toBe(true);
       expect(state.files[0].status).toBe("applied");
       expect(requestedUrls()[0]).toBe("/api/projects/7/agent/tasks/11/accept");
+    });
+
+    it("puts the accepted text into the open document", async () => {
+      // The bug this exists for: accept wrote the file on the server and the
+      // editor kept showing what it loaded when the project opened. Worse
+      // than stale -- `saveFile` diffs against `savedFileContents`, so the
+      // next save would have written the old text back over the accepted one.
+      useProjectEditorHook.setState({
+        projectId: "7",
+        fileContents: { "1139": "old text" },
+        savedFileContents: { "1139": "old text" },
+        openFiles: [{ id: "1139", name: "main.tex", mimeType: "text/x-tex", fileUrl: null }],
+        activeFileId: "1139",
+      });
+      useAgentHook.setState({ task: task({ status: "awaiting_review" }), files: [file()] });
+
+      respondInOrderWithApi([
+        { status: 200, success: true, data: [{ path: "main.tex", status: "applied" }] },
+        // The project re-read the sync does.
+        {
+          status: 200,
+          success: true,
+          data: {
+            id: 7,
+            name: "P",
+            files: [
+              { id: 1139, name: "main.tex", type: "file", parent_id: null,
+                mime_type: "text/x-tex", file_url: null,
+                content: "new text", snapshot_version: 8 },
+            ],
+          },
+        },
+        { status: 200, success: true, data: task({ status: "completed" }) },
+        { status: 200, success: true, data: { files: [file({ status: "applied" })] } },
+      ]);
+
+      await useAgentHook.getState().accept("7");
+
+      const editor = useProjectEditorHook.getState();
+      expect(editor.fileContents["1139"]).toBe("new text");
+      // Both halves matter: this is the one that stops the next save from
+      // clobbering the accepted change.
+      expect(editor.savedFileContents["1139"]).toBe("new text");
+      expect(editor.snapshotVersions["1139"]).toBe(8);
+      // The tab the user was on survives the refresh.
+      expect(editor.activeFileId).toBe("1139");
+    });
+
+    it("keeps unsaved typing but still moves the save base", async () => {
+      // A dirty buffer is the user's work and is not thrown away. The saved
+      // base still advances, so their next save diffs against what is
+      // actually on disk rather than overwriting it.
+      useProjectEditorHook.setState({
+        projectId: "7",
+        fileContents: { "1139": "my unsaved typing" },
+        savedFileContents: { "1139": "old text" },
+        openFiles: [{ id: "1139", name: "main.tex", mimeType: "text/x-tex", fileUrl: null }],
+        activeFileId: "1139",
+      });
+      useAgentHook.setState({ task: task({ status: "awaiting_review" }), files: [file()] });
+
+      respondInOrderWithApi([
+        { status: 200, success: true, data: [{ path: "main.tex", status: "applied" }] },
+        {
+          status: 200,
+          success: true,
+          data: {
+            id: 7,
+            name: "P",
+            files: [
+              { id: 1139, name: "main.tex", type: "file", parent_id: null,
+                mime_type: "text/x-tex", file_url: null,
+                content: "agent text", snapshot_version: 8 },
+            ],
+          },
+        },
+        { status: 200, success: true, data: task({ status: "completed" }) },
+        { status: 200, success: true, data: { files: [file({ status: "applied" })] } },
+      ]);
+
+      await useAgentHook.getState().accept("7");
+
+      const editor = useProjectEditorHook.getState();
+      expect(editor.fileContents["1139"]).toBe("my unsaved typing");
+      expect(editor.savedFileContents["1139"]).toBe("agent text");
+    });
+
+    it("does not re-read the project when a review is rejected", async () => {
+      // Reject stages nothing, so the files are byte-identical and a refresh
+      // would be a wasted round trip on every dismissal.
+      useProjectEditorHook.setState({ projectId: "7" });
+      useAgentHook.setState({ task: task({ status: "awaiting_review" }), files: [file()] });
+
+      respondWithApi(200, { success: true, data: { files: [] } });
+
+      await useAgentHook.getState().reject("7");
+
+      expect(requestedUrls().some((url) => url === "/api/projects/7")).toBe(false);
     });
 
     it("sends only the named path for a per-file accept", async () => {

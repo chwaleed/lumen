@@ -68,6 +68,7 @@ type ProjectEditorState = {
   submitAiChatPrompt: () => void;
   initializeForViewport: (isMobile: boolean) => void;
   loadProject: (projectId: string) => Promise<void>;
+  syncFilesFromServer: () => Promise<void>;
   openFile: (file: FileNode) => void;
   createEntry: (parentId: string | null, type: CreateEntryType, name: string) => Promise<void>;
   uploadFile: (parentId: string | null, file: File) => Promise<void>;
@@ -322,6 +323,81 @@ export const useProjectEditorHook = create<ProjectEditorState>()((set, get) => (
         projectErrorMessage: "Unable to reach the project service. Please try again.",
       });
     }
+  },
+  /**
+   * Re-read every file from the server, for when something OTHER than the
+   * editor changed the project -- today that means accepting or undoing an
+   * agent review.
+   *
+   * `loadProject` cannot do this: it returns early once the project is loaded,
+   * and `initializeProjectState` resets the open tabs and the active file, so
+   * calling it again would either do nothing or throw the user back to
+   * `main.tex`. This keeps the tabs and replaces only what the server owns.
+   *
+   * Not merely cosmetic. `saveFile` sends `range_length: savedContent.length`
+   * against the content it last saw, so an editor still holding the pre-accept
+   * text would, on the next save, overwrite the change the user just accepted
+   * with the version the agent edited away.
+   */
+  syncFilesFromServer: async () => {
+    const { projectId } = get();
+
+    if (!projectId) {
+      return;
+    }
+
+    const { status, payload } = await requestApi<ProjectDetail>(`/api/projects/${projectId}`);
+
+    if (status < 200 || status >= 300 || !payload.success || !payload.data) {
+      // Left deliberately silent: this runs after an accept that already
+      // succeeded, and a failed refresh is a stale view rather than lost work.
+      return;
+    }
+
+    const project = payload.data;
+
+    if (!Array.isArray(project.files)) {
+      // A response without a file list is nothing to merge. Returning rather
+      // than letting `createFileContents` throw matters because this runs
+      // inside `applyReview` AFTER the accept succeeded: an exception here
+      // would skip the `busy: false` behind it and leave the panel stuck on a
+      // change that actually landed.
+      return;
+    }
+
+    const serverContents = createFileContents(project.files);
+
+    set((state) => {
+      const fileContents = { ...state.fileContents };
+
+      for (const [fileId, serverContent] of Object.entries(serverContents)) {
+        const buffer = state.fileContents[fileId];
+        const previouslySaved = state.savedFileContents[fileId];
+        // Unsaved typing is the user's, so it survives. `savedFileContents`
+        // still moves to the server's copy below, which is the half that
+        // matters: the next save then diffs against what is actually on disk
+        // instead of clobbering it.
+        const isDirty = buffer !== undefined && buffer !== previouslySaved;
+
+        if (!isDirty) {
+          fileContents[fileId] = serverContent;
+        }
+      }
+
+      // Undo of an `op=create` deletes the entry, so a tab can outlive its file.
+      const liveIds = new Set(Object.keys(serverContents));
+      const openFiles = state.openFiles.filter((file) => liveIds.has(file.id));
+      const activeSurvives = state.activeFileId !== null && liveIds.has(state.activeFileId);
+
+      return {
+        filesTree: buildFileTree(project.files),
+        fileContents,
+        savedFileContents: serverContents,
+        snapshotVersions: createSnapshotVersions(project.files),
+        openFiles,
+        activeFileId: activeSurvives ? state.activeFileId : (openFiles.at(-1)?.id ?? null),
+      };
+    });
   },
   openFile: (file) => set((state) => withOpenFile(state, file)),
   createEntry: async (parentId, type, name) => {

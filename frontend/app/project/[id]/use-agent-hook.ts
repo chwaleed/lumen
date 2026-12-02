@@ -2,14 +2,21 @@
 
 import { create } from "zustand";
 import { requestApi } from "@/lib/http/client";
+import { useProjectEditorHook } from "./use-project-editor-hook";
 
 /**
  * Agent state for the project route.
  *
  * Its own store, beside `use-compile-hook`: a run has its own lifecycle
- * (submit, poll, review, accept) and nothing in it needs the editor's file or
- * tab state. It **polls**, exactly as compiles already do -- design.md §11 is
- * explicit that streaming the transcript is a later change at one call site.
+ * (submit, poll, review, accept) that the editor's tab state has no part in.
+ * It **polls**, exactly as compiles already do -- design.md §11 is explicit
+ * that streaming the transcript is a later change at one call site.
+ *
+ * It touches the editor store in exactly ONE place, and the exception is the
+ * point: accept and undo rewrite files underneath an editor that loaded its
+ * copy when the project opened, so `applyReview` asks it to re-read them.
+ * Leaving the two stores fully independent is what made an accepted edit
+ * invisible in the open document.
  */
 
 export type AgentMode = "review" | "auto";
@@ -588,6 +595,17 @@ async function applyReview(
   if (!payload.success) {
     set({ busy: false, message: payload.message ?? `Could not ${action} these changes.` });
     return;
+  }
+
+  // Accept and undo both rewrite files on the server, and the editor is still
+  // holding what it loaded when the project opened. Without this the change
+  // lands in the database and the open document silently keeps the old text --
+  // and worse, the next save would write that old text back over it.
+  //
+  // `reject` is excluded because it stages nothing: the project's files are
+  // byte-identical before and after, so there is nothing to re-read.
+  if (action !== "reject") {
+    await useProjectEditorHook.getState().syncFilesFromServer();
   }
 
   // No success message: the per-file statuses in the refreshed diff already
