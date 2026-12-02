@@ -18,6 +18,10 @@ type ApiRequestOptions = {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: unknown;
   headers?: Record<string, string>;
+  // Aborting rejects the axios call, which lands in the catch below as an
+  // ordinary failed response. A caller that aborts on purpose should check its
+  // own `signal.aborted` rather than read that as a real error.
+  signal?: AbortSignal;
 };
 
 const apiClient = axios.create({
@@ -48,6 +52,7 @@ export async function requestApi<TData>(
       method: options.method ?? "GET",
       data: options.body,
       headers: options.headers,
+      signal: options.signal,
     });
 
     return {
@@ -68,9 +73,10 @@ export async function requestApi<TData>(
   }
 }
 
-export async function postApi<TData>(path: string, body: unknown) {
+export async function postApi<TData>(path: string, body: unknown, signal?: AbortSignal) {
   return requestApi<TData>(path, {
     method: "POST",
     body,
+    signal,
   });
 }
