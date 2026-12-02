@@ -10,10 +10,12 @@ import {
   useAgentHook,
   type AgentTaskStatus,
 } from "@/app/project/[id]/use-agent-hook";
+import { AgentMarkdown } from "./agent-markdown";
 import { AgentPromptForm } from "./agent-prompt-form";
 import { AgentReview } from "./agent-review";
-import { AgentStepList } from "./agent-step-list";
+import { AgentRunPicker } from "./agent-run-picker";
 import { AgentTotals } from "./agent-totals";
+import { AgentTranscript } from "./agent-transcript";
 
 type AgentPanelProps = {
   projectId: string;
@@ -35,7 +37,9 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
   const prompt = useAgentHook((state) => state.prompt);
   const mode = useAgentHook((state) => state.mode);
   const task = useAgentHook((state) => state.task);
+  const tasks = useAgentHook((state) => state.tasks);
   const steps = useAgentHook((state) => state.steps);
+  const details = useAgentHook((state) => state.details);
   const files = useAgentHook((state) => state.files);
   const message = useAgentHook((state) => state.message);
   const busy = useAgentHook((state) => state.busy);
@@ -48,6 +52,8 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
   const reject = useAgentHook((state) => state.reject);
   const undo = useAgentHook((state) => state.undo);
   const loadLatest = useAgentHook((state) => state.loadLatest);
+  const select = useAgentHook((state) => state.select);
+  const loadStepDetail = useAgentHook((state) => state.loadStepDetail);
 
   useEffect(() => {
     // Pick up a run already in flight, or one sitting in review: a reload
@@ -99,11 +105,26 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
 
           {task ? (
             <>
-              <p className="text-xs text-foreground">{task.prompt}</p>
+              {/* The current run's own row carries the live status, which the
+                  list fetched at load does not. */}
+              <AgentRunPicker
+                tasks={tasks.map((row) => (row.id === task.id ? task : row))}
+                currentId={task.id}
+                onSelect={(taskId) => void select(projectId, taskId)}
+              />
               <AgentTotals task={task} />
-              {task.summary ? (
-                <p className="text-xs text-muted-foreground">{task.summary}</p>
-              ) : null}
+
+              <AgentTranscript
+                prompt={task.prompt}
+                steps={steps}
+                details={details}
+                onExpand={(seq) => void loadStepDetail(projectId, seq)}
+              />
+
+              {/* The run's ending, after the conversation it ends. Markdown
+                  like every other thing the model writes: the summary is the
+                  one paragraph a user actually reads. */}
+              {task.summary ? <AgentMarkdown source={task.summary} /> : null}
               {task.halt_reason ? (
                 <p className="text-xs text-muted-foreground">
                   Stopped early: {task.halt_reason}
@@ -111,8 +132,6 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
               ) : null}
             </>
           ) : null}
-
-          <AgentStepList steps={steps} />
 
           {showReview && task ? (
             <AgentReview

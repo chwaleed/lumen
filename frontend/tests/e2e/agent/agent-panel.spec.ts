@@ -60,6 +60,7 @@ function step(overrides: Record<string, unknown> = {}) {
     node: "plan",
     iteration: 1,
     tool_name: null,
+    summary: null,
     message: "Reading chapters/intro.tex first.",
     error: null,
     duration_ms: 2140,
@@ -115,6 +116,16 @@ async function stubAgent(page: Page, world: AgentWorld) {
     if (url.pathname.endsWith("/steps")) {
       const offset = Number(url.searchParams.get("offset") ?? 0);
       return json({ steps: world.steps.slice(offset), total: world.steps.length });
+    }
+
+    // One step's payload, fetched only when its tool row is expanded.
+    if (/\/steps\/\d+$/.test(url.pathname)) {
+      return json({
+        tool_input: { path: "chapters/intro.tex", replace_all: false },
+        tool_output: { path: "chapters/intro.tex", replaced: 1 },
+        message: "Renamed the section.",
+        payload_pruned: false,
+      });
     }
 
     if (url.pathname.endsWith("/diff")) {
@@ -223,14 +234,33 @@ test.describe("agent panel @backend", () => {
     await expect(panel.getByText("Running")).toBeVisible();
     await expect(panel.getByText("Reading chapters/intro.tex first.")).toBeVisible();
     await expect(panel.getByLabel("Run totals")).toContainText("1/25");
-    await proof("live step list while the run goes");
+    await proof("live transcript while the run goes");
 
-    // The step list grows and the totals move as the run progresses.
-    world.steps = [...world.steps, step({ seq: 2, node: "act", tool_name: "edit_file", message: "Rewrote the opening paragraph.", duration_ms: 940 })];
+    // The transcript grows and the totals move as the run progresses. A tool
+    // call joins its turn's collapsed group rather than becoming a row of its
+    // own, so the prompt plus one turn is still two items.
+    world.steps = [
+      ...world.steps,
+      step({
+        seq: 2,
+        node: "tool",
+        tool_name: "edit_file",
+        summary: "chapters/intro.tex · 1 replacement",
+        message: null,
+        duration_ms: 940,
+      }),
+    ];
     world.task = task({ status: "running", iterations_used: 2, compiles_used: 1, cost_microdollars: 12500 });
 
-    await expect(panel.getByText("Rewrote the opening paragraph.")).toBeVisible();
-    await expect(panel.getByLabel("Agent steps").locator("li")).toHaveCount(2);
+    const group = panel.locator("[data-agent-tool-group]");
+    await expect(group).toContainText("1 tool call");
+    await expect(panel.getByLabel("Agent transcript").locator("> li")).toHaveCount(2);
+
+    // Expanding the group, then the call, fetches that step's payload.
+    await group.getByText("1 tool call").click();
+    await panel.locator("[data-agent-step='2']").getByText("edit_file").click();
+    await expect(panel.locator("[data-agent-step='2']")).toContainText("chapters/intro.tex");
+
     await expect(panel.getByLabel("Run totals")).toContainText("2/25");
     await expect(panel.getByLabel("Run totals")).toContainText("1/20");
     await expect(panel.getByLabel("Run totals")).toContainText("$0.0125");

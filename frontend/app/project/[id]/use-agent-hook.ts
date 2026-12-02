@@ -55,23 +55,99 @@ export type AgentTask = {
 };
 
 /**
- * One transcript row.
+ * One transcript row, as the polled list ships it.
  *
- * `tool_input`/`tool_output` are deliberately absent from the contract -- they
- * hold truncated file bodies, so the panel renders `message` as the one-line
- * summary instead.
+ * `tool_input`/`tool_output` are deliberately absent -- they hold truncated
+ * file bodies, and the list is polled every second. `summary` is the
+ * server-derived one-liner a collapsed tool row shows ("main.tex · 1
+ * replacement"); the payload itself comes from the per-step detail route when
+ * a user opens that row.
  */
 export type AgentStep = {
   seq: number;
   node: string;
   iteration: number;
   tool_name: string | null;
+  summary: string | null;
   message: string | null;
   error: string | null;
   duration_ms: number | null;
   cost_microdollars: number | null;
   created_at: string;
 };
+
+/**
+ * One step in full, fetched only when its row is expanded.
+ *
+ * `payload_pruned` is why this is not just two nullable fields: the retention
+ * sweep NULLs the payloads of a finished run and keeps the row, so without the
+ * flag "never had a payload" and "payload is gone" both render as an empty box.
+ */
+export type AgentStepDetail = {
+  tool_input: unknown;
+  tool_output: unknown;
+  /** The step's own text, which is what a row with no payload has to show. */
+  message: string | null;
+  payload_pruned: boolean;
+};
+
+/**
+ * One assistant turn: its text, then every tool call it made.
+ *
+ * Grouped by `iteration`, because a single model turn can emit several tool
+ * calls and they belong under one collapsed group rather than as a row each.
+ */
+export type AgentTurn = {
+  /** The seq of the step that opened the turn -- a stable React key. */
+  seq: number;
+  iteration: number;
+  node: string;
+  message: string | null;
+  error: string | null;
+  duration_ms: number | null;
+  calls: AgentStep[];
+};
+
+/**
+ * Fold a flat transcript into chat turns.
+ *
+ * - `plan` (and anything else with text) starts a turn and is its message.
+ * - every `tool` of that iteration joins that turn's collapsed group.
+ * - `observe` is dropped: it carries iteration and token accounting, no text,
+ *   so rendering it as a chat bubble would be a blank message per iteration.
+ * - `finalise` closes the run and never adopts tool calls.
+ */
+export function groupSteps(steps: AgentStep[]): AgentTurn[] {
+  const turns: AgentTurn[] = [];
+
+  for (const step of steps) {
+    if (step.node === "observe") {
+      continue;
+    }
+
+    const open = turns.at(-1);
+    const belongs = open && open.iteration === step.iteration && open.node !== "finalise";
+
+    if (step.node === "tool" && belongs) {
+      open.calls.push(step);
+      continue;
+    }
+
+    turns.push({
+      seq: step.seq,
+      iteration: step.iteration,
+      node: step.node,
+      // A tool call with no plan step before it still needs a group to sit in,
+      // so it opens a turn with no text of its own.
+      message: step.node === "tool" ? null : step.message,
+      error: step.node === "tool" ? null : step.error,
+      duration_ms: step.duration_ms,
+      calls: step.node === "tool" ? [step] : [],
+    });
+  }
+
+  return turns;
+}
 
 export type AgentFileDiff = {
   path: string;
@@ -132,7 +208,13 @@ type AgentState = {
   prompt: string;
   mode: AgentMode;
   task: AgentTask | null;
+  // This project's runs, newest first: the picker reads previous transcripts
+  // back instead of the panel only ever showing the latest run.
+  tasks: AgentTask[];
   steps: AgentStep[];
+  // Expanded tool calls, keyed by step seq. `null` while the fetch is in
+  // flight, which is also what stops a second fetch for the same row.
+  details: Record<number, AgentStepDetail | null>;
   files: AgentFileDiff[];
   // Whatever the server last said went wrong: a 409 for an active run, a 429
   // over the daily cap, a refused accept.
@@ -143,6 +225,8 @@ type AgentState = {
   submit: (projectId: string) => Promise<void>;
   resume: (projectId: string, taskId: number) => Promise<void>;
   loadLatest: (projectId: string) => Promise<void>;
+  select: (projectId: string, taskId: number) => Promise<void>;
+  loadStepDetail: (projectId: string, seq: number) => Promise<void>;
   loadDiff: (projectId: string) => Promise<void>;
   cancel: (projectId: string) => Promise<void>;
   accept: (projectId: string, paths?: string[]) => Promise<void>;
@@ -157,7 +241,9 @@ const INITIAL = {
   // first impression (design.md §12).
   mode: "review" as AgentMode,
   task: null,
+  tasks: [],
   steps: [],
+  details: {},
   files: [],
   message: null,
   busy: false,
@@ -187,7 +273,7 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
       return;
     }
 
-    set({ busy: true, message: null, steps: [], files: [], task: null });
+    set({ busy: true, message: null, steps: [], details: {}, files: [], task: null });
 
     const { payload } = await requestApi<AgentTask>(tasksPath(projectId), {
       method: "POST",
@@ -199,7 +285,14 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
       return;
     }
 
-    set({ busy: false, prompt: "", task: payload.data });
+    // Prepended rather than re-listed: `loadLatest` leaves a run started in
+    // this tab alone, so this is what keeps the picker's history current.
+    set({
+      busy: false,
+      prompt: "",
+      task: payload.data,
+      tasks: [payload.data, ...get().tasks],
+    });
     await get().resume(projectId, payload.data.id);
   },
 
@@ -272,22 +365,66 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
     }
 
     const { payload } = await requestApi<AgentTask[]>(tasksPath(projectId));
-    const task = payload.data?.[0];
+    const tasks = payload.data ?? [];
+    const task = tasks[0];
 
     if (!payload.success || !task) {
       return;
     }
 
-    set({ task, steps: [], mode: task.mode });
-    await fetchNewSteps(projectId, task.id, set, get);
+    // The whole list, not just the newest: the picker needs it to reach the
+    // runs before this one.
+    set({ tasks });
+    await openTask(projectId, task, set, get);
+  },
 
-    if (isInFlight(task.status)) {
-      await get().resume(projectId, task.id);
+  /** Read an earlier run's transcript back, from the picker. */
+  select: async (projectId, taskId) => {
+    const task = get().tasks.find((row) => row.id === taskId);
+    if (!task || task.id === get().task?.id) {
       return;
     }
-    if (task.status === "awaiting_review") {
-      await get().loadDiff(projectId);
+    await openTask(projectId, task, set, get);
+  },
+
+  /**
+   * Fetch one step's payload, once.
+   *
+   * Called when a tool row is expanded, never on a poll: the payload is the
+   * expensive half of a step and most rows are never opened. The `seq in
+   * details` guard is also the cache -- re-expanding a row refetches nothing.
+   */
+  loadStepDetail: async (projectId, seq) => {
+    const task = get().task;
+    if (!task || seq in get().details) {
+      return;
     }
+
+    set({ details: { ...get().details, [seq]: null } });
+
+    const { payload } = await requestApi<AgentStepDetail>(
+      `${tasksPath(projectId)}/${task.id}/steps/${seq}`
+    );
+
+    // Still the same run? A switched task cleared `details`, and writing into
+    // it now would attach this payload to another run's step.
+    if (get().task?.id !== task.id) {
+      return;
+    }
+
+    set({
+      details: {
+        ...get().details,
+        [seq]: payload.data ?? {
+          tool_input: null,
+          tool_output: null,
+          message: null,
+          // A failed fetch is not a pruned payload: say "nothing recorded"
+          // rather than claiming retention dropped it.
+          payload_pruned: false,
+        },
+      },
+    });
   },
 
   loadDiff: async (projectId) => {
@@ -330,6 +467,27 @@ type SetState = (partial: Partial<AgentState>) => void;
 type GetState = () => AgentState;
 
 /**
+ * Show a run: its transcript, its diff, and its polling if it is still going.
+ *
+ * Shared by `loadLatest` and `select`, so an older run read back from the
+ * picker lands in exactly the state a freshly loaded one does -- and both
+ * clear the per-step payload cache, which is keyed by seq and would otherwise
+ * show one run's payload under another's step.
+ */
+async function openTask(projectId: string, task: AgentTask, set: SetState, get: GetState) {
+  set({ task, steps: [], details: {}, files: [], message: null, mode: task.mode });
+  await fetchNewSteps(projectId, task.id, set, get);
+
+  if (isInFlight(task.status)) {
+    await get().resume(projectId, task.id);
+    return;
+  }
+  if (task.status === "awaiting_review") {
+    await get().loadDiff(projectId);
+  }
+}
+
+/**
  * Fetch only the steps this client has not seen.
  *
  * The transcript is append-only, so paging from what is already held keeps
@@ -355,6 +513,7 @@ async function fetchNewSteps(
   if (get().task?.id !== taskId) {
     return;
   }
+
   set({ steps: [...get().steps, ...incoming] });
 }
 

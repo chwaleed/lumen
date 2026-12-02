@@ -52,6 +52,7 @@ function step(overrides: Partial<AgentStep> = {}): AgentStep {
     node: "plan",
     iteration: 1,
     tool_name: null,
+    summary: null,
     message: "Reading the file first.",
     error: null,
     duration_ms: 2140,
@@ -428,6 +429,24 @@ describe("useAgentHook", () => {
       expect(useAgentHook.getState().task).toBeNull();
     });
 
+    it("keeps the whole list so earlier runs stay reachable", async () => {
+      respondInOrderWithApi([
+        {
+          status: 200,
+          success: true,
+          data: [task({ id: 12, status: "completed" }), task({ id: 11, status: "rejected" })],
+        },
+        { status: 200, success: true, data: { steps: [step()], total: 1 } },
+      ]);
+
+      await useAgentHook.getState().loadLatest("7");
+
+      // The panel used to show only the newest run, which is what "history is
+      // not coming in the panel" meant.
+      expect(useAgentHook.getState().tasks.map((row) => row.id)).toEqual([12, 11]);
+      expect(useAgentHook.getState().task?.id).toBe(12);
+    });
+
     it("leaves a run started in this tab alone", async () => {
       useAgentHook.setState({ task: task({ id: 99, status: "running" }) });
 
@@ -435,6 +454,78 @@ describe("useAgentHook", () => {
 
       expect(useAgentHook.getState().task?.id).toBe(99);
       expect(axiosRequest).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("step detail", () => {
+    const detail = {
+      tool_input: { path: "main.tex" },
+      tool_output: { ok: true },
+      message: "Renamed the section.",
+      payload_pruned: false,
+    };
+
+    beforeEach(() => {
+      useAgentHook.setState({ task: task({ status: "completed" }), steps: [step({ seq: 5 })] });
+    });
+
+    it("fetches a step's payload when its row is expanded", async () => {
+      respondWithApi(200, { success: true, data: detail });
+
+      await useAgentHook.getState().loadStepDetail("7", 5);
+
+      expect(requestedUrls()).toEqual(["/api/projects/7/agent/tasks/11/steps/5"]);
+      expect(useAgentHook.getState().details[5]).toEqual(detail);
+    });
+
+    it("serves a re-expanded row from the cache", async () => {
+      respondWithApi(200, { success: true, data: detail });
+      await useAgentHook.getState().loadStepDetail("7", 5);
+
+      await useAgentHook.getState().loadStepDetail("7", 5);
+
+      // Payloads hold truncated file bodies; asking twice for one that cannot
+      // change is pure waste.
+      expect(axiosRequest.mock.calls.length).toBe(1);
+    });
+
+    it("tells a pruned payload apart from a step that never had one", async () => {
+      respondWithApi(200, {
+        success: true,
+        data: { tool_input: null, tool_output: null, message: null, payload_pruned: true },
+      });
+
+      await useAgentHook.getState().loadStepDetail("7", 5);
+
+      // Without the flag the panel would render an empty box for both.
+      expect(useAgentHook.getState().details[5]?.payload_pruned).toBe(true);
+    });
+
+    it("does not claim retention dropped a payload when the fetch failed", async () => {
+      respondWithApi(502, { success: false, message: "Unable to reach the service." });
+
+      await useAgentHook.getState().loadStepDetail("7", 5);
+
+      expect(useAgentHook.getState().details[5]).toEqual({
+        tool_input: null,
+        tool_output: null,
+        message: null,
+        payload_pruned: false,
+      });
+    });
+
+    it("drops the cache when another run is opened", async () => {
+      useAgentHook.setState({
+        tasks: [task({ id: 11, status: "completed" }), task({ id: 10, status: "rejected" })],
+        details: { 5: detail },
+      });
+      respondInOrderWithApi([{ status: 200, success: true, data: { steps: [], total: 0 } }]);
+
+      await useAgentHook.getState().select("7", 10);
+
+      // `details` is keyed by seq, which repeats across runs.
+      expect(useAgentHook.getState().task?.id).toBe(10);
+      expect(useAgentHook.getState().details).toEqual({});
     });
   });
 
