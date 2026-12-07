@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import time
 
+from src.agent.graph.conversation import append_messages, prune_compacted
 from src.agent.graph.model import ModelResult, build_client, call_model
 from src.agent.graph.prompts import SYSTEM_PROMPT
 from src.agent.graph.state import AgentState
@@ -81,7 +82,8 @@ def plan(state: AgentState, ctx: ToolContext, client=None,
     duration_ms = int((time.monotonic() - started) * 1000)
 
     halt_reason = HALT_REFUSAL if result.refused else None
-    _record(state, ctx, result, halt_reason, duration_ms)
+    turn = [*flushed, {"role": "assistant", "content": result.content}]
+    _record(state, ctx, result, halt_reason, duration_ms, turn)
 
     out = {
         # The flushed turn is appended too, not only sent: the next request is
@@ -133,12 +135,23 @@ def _flush(state: AgentState) -> list[dict]:
 
 
 def _record(state: AgentState, ctx: ToolContext, result: ModelResult,
-            halt_reason: str | None, duration_ms: int) -> None:
-    """One `node="plan"` row per model turn. §10: a run is replayable from here.
+            halt_reason: str | None, duration_ms: int,
+            turn: list[dict]) -> None:
+    """One `node="plan"` row per model turn, and the turn itself if the task is
+    threaded. §10: a run is replayable from here.
 
     The counters cross from the API's names to the ROW's names in this one
     place -- `ModelResult` already did the `_input` rename, so the mapping is
     a straight copy and cannot drift a second time.
+
+    `agent_steps` and `agent_messages` are written in ONE transaction and are
+    still two different things: the step row is the HUMAN transcript the panel
+    renders, the messages are the MODEL's conversation. Sharing the transaction
+    only means a turn cannot be reported without being stored, which matters
+    because the next run rebuilds its request from the stored copy.
+
+    A task with no conversation stores nothing and behaves exactly as it did
+    before threading existed.
     """
     with ctx.session() as session:
         task = session.get(AgentTask, state["task_id"])
@@ -154,4 +167,14 @@ def _record(state: AgentState, ctx: ToolContext, result: ModelResult,
             cost_microdollars=result.cost_microdollars,
             duration_ms=duration_ms,
         )
+        if task.conversation_id is not None:
+            append_messages(session, task.conversation_id, turn)
+            # Pruned here rather than by a sweep: this is the moment a
+            # compaction block becomes stored, and from it the rows before it
+            # are already being ignored by the API. `append_messages` has not
+            # committed, so the insert and the delete land together -- the
+            # conversation is never briefly missing the block that justifies
+            # deleting its history.
+            session.flush()
+            prune_compacted(session, task.conversation_id)
         session.commit()

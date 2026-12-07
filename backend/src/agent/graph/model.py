@@ -106,7 +106,7 @@ def with_cache_breakpoints(messages: list, settings: Settings) -> list:
     `cache_creation_input_tokens` at 0 and no error -- which is why the step is
     counted in blocks of real content rather than in messages.
     """
-    turns = [{**message, "content": _content_blocks(message)} for message in messages]
+    turns = [{**message, "content": content_blocks(message)} for message in messages]
     blocks = [block for turn in turns for block in turn["content"]]
     for index in _breakpoint_indices(len(blocks)):
         # ponytail: a block that is neither a dict nor a pydantic model cannot
@@ -191,8 +191,15 @@ def _first_text(content: list) -> str | None:
     return None
 
 
-def _content_blocks(message: dict) -> list[dict]:
-    """One message's content as a list of fresh, markerless blocks."""
+def content_blocks(message: dict) -> list[dict]:
+    """One message's content as a list of fresh, markerless blocks.
+
+    Public because `conversation.py` persists turns through it rather than
+    writing a second serialiser. The two have the same requirement -- every
+    field the API sent, nothing renamed, no `cache_control` -- and a second
+    implementation of it is the C5 failure mode waiting for somewhere new to
+    happen.
+    """
     content = message["content"]
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
