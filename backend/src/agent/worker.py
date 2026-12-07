@@ -45,6 +45,22 @@ from src.db.session import get_engine
 
 logger = logging.getLogger(__name__)
 
+if __name__ == "__main__":  # pragma: no cover - process entrypoint
+    # `python -m src.agent.worker` executes this file under the name `__main__`,
+    # and `main()` then imports `src.agent.recovery`, which imports
+    # `src.agent.worker` -- loading this same file a SECOND time under its real
+    # name and running `@DBOS.workflow` again. On `dbos==3.7.0` that logs
+    # "Duplicate registration of function 'run_agent_task'" and leaves two
+    # function objects behind one workflow name, of which DBOS keeps one.
+    #
+    # So the `__main__` copy stops HERE and hands over to the real module, which
+    # is then the only thing that ever defines the workflow. The guard is at the
+    # top of the file rather than the bottom deliberately: by the bottom the
+    # decorator has already run, and nothing done afterwards can unregister it.
+    from src.agent.worker import main as _main
+
+    raise SystemExit(_main())
+
 # The workflow CONTRACT this process implements -- never a build identifier.
 #
 # DBOS only recovers workflows whose `application_version` matches the running
@@ -327,6 +343,6 @@ def main() -> None:  # pragma: no cover - process entrypoint
             logger.exception("agent sweep failed")
         time.sleep(settings.agent_sweep_interval_seconds)
 
-
-if __name__ == "__main__":  # pragma: no cover
-    main()
+# No `if __name__ == "__main__"` down here. It is at the TOP of this file, above
+# the `@DBOS.workflow` decorator, which is the only place it can prevent the
+# double registration `-m` would otherwise cause.
