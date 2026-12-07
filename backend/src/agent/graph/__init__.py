@@ -30,6 +30,8 @@ from sqlalchemy import func
 from sqlmodel import select
 
 from src.agent.graph import nodes
+from src.agent.graph.conversation import append_messages, load_messages
+from src.agent.graph.model import content_blocks
 from src.agent.graph.state import AgentState
 from src.agent.models import (
     TASK_FAILED,
@@ -195,8 +197,9 @@ def _resume_iteration(session, task_id: int) -> int:
     return 0 if highest is None else highest + 1
 
 
-def _start(task_id: int, ctx: ToolContext) -> tuple[str, int]:
-    """Mark the run started and return the prompt and the iteration to resume at.
+def _start(task_id: int, ctx: ToolContext) -> tuple[str, int, int | None]:
+    """Mark the run started and return the prompt, the resume iteration and the
+    conversation this run continues (None for an unthreaded task).
 
     `deadline_at` is derived HERE when it is NULL, because nothing else sets
     it: the column is snapshotted at submit, which is Phase 5, so in a Phase 4
@@ -219,10 +222,57 @@ def _start(task_id: int, ctx: ToolContext) -> tuple[str, int]:
             task.deadline_at = utc_now() + timedelta(
                 seconds=ctx.settings.agent_max_wall_seconds)
         prompt = task.prompt
+        conversation_id = task.conversation_id
         iteration = _resume_iteration(session, task_id)
         session.add(task)
         session.commit()
-    return prompt, iteration
+    return prompt, iteration, conversation_id
+
+
+def _seed_messages(
+    ctx: ToolContext, conversation_id: int | None, prompt: str
+) -> list[dict]:
+    """The conversation this run starts from: what is stored, plus this prompt.
+
+    An unthreaded task returns `[{"role": "user", "content": prompt}]` -- which
+    is exactly what this function replaced, so a run with no conversation
+    behaves as it always has.
+
+    A threaded one loads the stored turns and appends the new question, and
+    STORES it: the prompt passes through neither of `plan`'s writes -- it is
+    not a flush and it is not an answer -- so a seed that only sent it would
+    leave the next run replaying a reply with no question in front of it.
+
+    The append is skipped when the prompt is already the tail, because
+    `run_task` is re-entered for the same task after a crash. There is no
+    checkpointer, so recovery restarts the run from this function with the same
+    prompt the dead attempt already stored; appending again would re-ask the
+    question, bill for it, and grow the thread on every crash.
+    """
+    turn = {"role": "user", "content": prompt}
+    if conversation_id is None:
+        return [turn]
+    with ctx.session() as session:
+        stored = load_messages(session, conversation_id)
+        if _tail_is(stored, turn):
+            return stored
+        append_messages(session, conversation_id, [turn])
+        session.commit()
+    return [*stored, turn]
+
+
+def _tail_is(stored: list[dict], turn: dict) -> bool:
+    """Whether `turn` is already the last message of `stored`.
+
+    Compared as BLOCKS, through the same serialiser the store writes, because
+    the prompt arrives as a bare string and comes back as a text block. A
+    string-to-block comparison would never match and the guard would never
+    fire.
+    """
+    return bool(stored) and (
+        stored[-1]["role"] == turn["role"]
+        and stored[-1]["content"] == content_blocks(turn)
+    )
 
 
 def _fail(task_id: int, ctx: ToolContext, halt_reason: str) -> None:
@@ -256,18 +306,23 @@ def run_task(task_id: int, client, ctx: ToolContext) -> AgentTask:
     active task per project, so a row left `running` locks the project out of
     submitting another until a human edits the database.
     """
-    prompt, iteration = _start(task_id, ctx)
+    prompt, iteration, conversation_id = _start(task_id, ctx)
     state: AgentState = {
         "task_id": task_id,
         # Where `agent_steps` leaves off, NOT zero: a recovered run that
         # re-enters an iteration the transcript already holds upserts its own
         # history away, cost included. See `_resume_iteration`.
         "iteration": iteration,
-        # The task's own prompt, as the first user turn. SYSTEM_PROMPT is
-        # deliberately NOT a message: `plan` sends it as the `system`
-        # parameter, where it renders ahead of every turn and carries its own
-        # cache breakpoint. A copy in messages[0] would be paid for twice.
-        "messages": [{"role": "user", "content": prompt}],
+        # The stored conversation, with this task's prompt as the new user
+        # turn -- NOT a fresh conversation from the prompt alone, which is what
+        # this line used to be and is why compaction state could never survive
+        # a run. An unthreaded task still seeds from the prompt alone.
+        #
+        # SYSTEM_PROMPT is deliberately NOT a message: `plan` sends it as the
+        # `system` parameter, where it renders ahead of every turn and carries
+        # its own cache breakpoint. A copy in messages[0] would be paid for
+        # twice.
+        "messages": _seed_messages(ctx, conversation_id, prompt),
         "pending_tool_calls": [],
         "tool_results": [],
         "halt_reason": None,

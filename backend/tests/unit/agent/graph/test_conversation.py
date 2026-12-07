@@ -24,6 +24,7 @@ from src.agent.graph.conversation import (
     load_messages,
     prune_compacted,
 )
+from src.agent.graph import run_task
 from src.agent.graph.plan import plan
 from src.agent.models import AgentConversation, AgentMessage
 from tests.unit.agent.graph.conftest import StubModel, stub_response, task_with
@@ -322,6 +323,100 @@ class TestPruning:
             kept = load_messages(session, conversation_id)
         assert [turn["role"] for turn in kept] == ["assistant"]
         assert kept[0]["content"][0]["type"] == "compaction"
+
+
+class TestSeeding:
+    """Asserted on the BUILT REQUEST, not on state.
+
+    The claim is about what the API receives. A stub accepts any shape, so a
+    state-level assertion passes against a seed that was assembled correctly
+    and then never sent -- which is the class of miss this feature has already
+    had four times.
+    """
+
+    PROMPT = "Fix the undefined control sequence."
+
+    def test_a_threaded_run_sends_the_stored_conversation(self, graph_ctx) -> None:
+        ctx, engine, task_id = graph_ctx
+        conversation_id = _with_conversation(engine, ctx.project_id, ctx.user_id)
+        with ctx.session() as session:
+            append_messages(session, conversation_id, [
+                {"role": "user", "content": "add a figure"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "added it"}]},
+            ])
+            session.commit()
+        stub = StubModel([stub_response(text="done")])
+
+        run_task(task_id, stub, ctx)
+
+        sent = stub.calls[0]["messages"]
+        assert [turn["role"] for turn in sent] == ["user", "assistant", "user"]
+        assert sent[0]["content"][0]["text"] == "add a figure"
+        assert sent[1]["content"][0]["text"] == "added it"
+        assert sent[2]["content"][0]["text"] == self.PROMPT
+
+    def test_a_task_with_no_conversation_sends_only_its_prompt(
+            self, graph_ctx) -> None:
+        """Today's behaviour, byte for byte, for every unthreaded run."""
+        ctx, _engine, task_id = graph_ctx
+        stub = StubModel([stub_response(text="done")])
+
+        run_task(task_id, stub, ctx)
+
+        # `cache_control` is placed by the request builder, so the block is
+        # compared on the fields the seed is responsible for.
+        sent = stub.calls[0]["messages"]
+        assert len(sent) == 1
+        assert sent[0]["role"] == "user"
+        assert [block["type"] for block in sent[0]["content"]] == ["text"]
+        assert sent[0]["content"][0]["text"] == self.PROMPT
+
+    def test_the_new_user_turn_is_stored_for_the_next_run(self, graph_ctx) -> None:
+        """Otherwise the thread forgets the message that started this run.
+
+        `plan` stores the flush and the answer; the seeded prompt passes
+        through neither, so if the seed does not store it the next run replays
+        a conversation with the assistant's reply and no question.
+        """
+        ctx, engine, task_id = graph_ctx
+        conversation_id = _with_conversation(engine, ctx.project_id, ctx.user_id)
+        stub = StubModel([stub_response(text="done")])
+
+        run_task(task_id, stub, ctx)
+
+        with ctx.session() as session:
+            stored = load_messages(session, conversation_id)
+        assert [turn["role"] for turn in stored] == ["user", "assistant"]
+        assert stored[0]["content"] == [{"type": "text", "text": self.PROMPT}]
+
+    def test_a_recovered_run_does_not_ask_its_question_twice(
+            self, graph_ctx) -> None:
+        """`run_task` is re-entered for the same task after a crash.
+
+        There is no checkpointer, so recovery restarts the run -- and the
+        prompt it would seed is already the tail of the stored conversation
+        from the attempt that died. Appending it again would charge the user
+        for a duplicated question on every crash and grow the thread without
+        bound.
+        """
+        ctx, engine, task_id = graph_ctx
+        conversation_id = _with_conversation(engine, ctx.project_id, ctx.user_id)
+        with ctx.session() as session:
+            append_messages(session, conversation_id, [
+                {"role": "user", "content": self.PROMPT},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "outline",
+                     "input": {}}]},
+            ])
+            session.commit()
+        stub = StubModel([stub_response(text="done")])
+
+        run_task(task_id, stub, ctx)
+
+        sent = stub.calls[0]["messages"]
+        assert [turn["role"] for turn in sent] == ["user"]
+        assert [block["text"] for block in sent[0]["content"]] == [self.PROMPT]
 
 
 def test_a_dangling_tool_use_turn_is_not_replayed(conversation) -> None:
