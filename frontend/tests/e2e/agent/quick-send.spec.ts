@@ -15,12 +15,15 @@ import { expect, test } from "../support/test-base";
  * need a model call, which no test makes.
  */
 
+const CONVERSATION_ID = 3;
+
 function task(overrides: Record<string, unknown> = {}) {
   return {
     id: 11,
     status: "running",
     mode: "review",
     prompt: "Tighten the introduction.",
+    conversation_id: CONVERSATION_ID,
     iterations_used: 1,
     max_iterations: 25,
     compiles_used: 0,
@@ -53,11 +56,31 @@ async function stubAgent(page: Page) {
         body: JSON.stringify({ success: true, message: "ok", data }),
       });
 
+    // A quick send goes through the panel's `submit`, so from a fresh composer
+    // it starts a thread before it sends: a passage sent from the editor
+    // belongs in the project's chat, not beside it.
+    if (url.pathname.endsWith("/agent/conversations")) {
+      if (route.request().method() === "POST") {
+        const body = route.request().postDataJSON() as { title?: string };
+        return json({
+          id: CONVERSATION_ID,
+          title: body.title ?? null,
+          created_at: "2026-12-02T10:00:00Z",
+          updated_at: "2026-12-02T10:00:00Z",
+        });
+      }
+      return json([]);
+    }
+
     if (url.pathname.endsWith("/agent/tasks")) {
       if (route.request().method() === "POST") {
         const body = route.request().postDataJSON() as Record<string, unknown>;
         submitted.push(body);
-        world.task = task({ prompt: body.prompt, mode: body.mode });
+        world.task = task({
+          prompt: body.prompt,
+          mode: body.mode,
+          conversation_id: body.conversation_id,
+        });
         return json(world.task);
       }
       return json(world.task ? [world.task] : []);
@@ -110,15 +133,21 @@ test.describe("floating ai chat @backend", () => {
 
     await page.getByRole("button", { name: "Send to agent" }).click();
 
-    // The run is real, and the mode came from the panel's own toggle.
-    expect(submitted[0]).toEqual({ prompt: "Tighten the introduction.", mode: "review" });
-
     // The hand-off: the panel is open on the Agent tab and reporting the run.
     const panel = page.getByRole("complementary", { name: "Agent" });
     await expect(panel).toBeVisible();
     await expect(panel.getByText("Tighten the introduction.")).toBeVisible();
     await expect(panel.getByText("Running")).toBeVisible();
     await expect(panel.getByLabel("Run totals")).toContainText("1/25");
+
+    // The run is real, the mode came from the panel's own toggle, and the
+    // message went into a thread. Asserted after the panel reports the run,
+    // because a quick send is now two calls and the click awaits neither.
+    expect(submitted[0]).toEqual({
+      prompt: "Tighten the introduction.",
+      mode: "review",
+      conversation_id: CONVERSATION_ID,
+    });
 
     // The quick box got out of the way: collapsed, cleared, and the prompt is
     // recoverable from its history rather than retyped.
