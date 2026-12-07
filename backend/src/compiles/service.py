@@ -241,7 +241,8 @@ def purge_stale_work_dirs(
     # raises -- the same trap sweeper.py's module docstring records.
     live_tasks = set(session.exec(
         select(AgentTask.id).where(
-            AgentTask.finished_at.is_(None)
+            ~AgentTask.status.in_(TASK_TERMINAL_STATUSES)
+            | AgentTask.finished_at.is_(None)
             | (AgentTask.finished_at >= cutoff)
         )
     ).all())
