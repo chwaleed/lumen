@@ -263,7 +263,9 @@ test.describe("agent panel @backend", () => {
 
     await expect(panel.getByLabel("Run totals")).toContainText("2/25");
     await expect(panel.getByLabel("Run totals")).toContainText("1/20");
-    await expect(panel.getByLabel("Run totals")).toContainText("$0.0125");
+    // No cost: the panel never prices a run back to the user, so the totals
+    // carry the two ceilings and nothing resembling a dollar figure.
+    await expect(panel.getByLabel("Run totals")).not.toContainText("$");
 
     // Review: one clean file, one drifted, one conflicted.
     world.files = [
