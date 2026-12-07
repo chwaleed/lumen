@@ -1,21 +1,23 @@
 "use client";
 
 import { useEffect } from "react";
-import { Sparkles } from "lucide-react";
+import { MessageSquarePlus, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SidebarHeader } from "@/components/editor-sidebar/sidebar-header";
 import {
+  holdsActiveSlot,
   isInFlight,
   useAgentHook,
   type AgentTaskStatus,
 } from "@/app/project/[id]/use-agent-hook";
+import { AgentConversationPicker } from "./agent-conversation-picker";
 import { AgentMarkdown } from "./agent-markdown";
 import { AgentPromptForm } from "./agent-prompt-form";
 import { AgentReview } from "./agent-review";
-import { AgentRunPicker } from "./agent-run-picker";
+import { AgentThread } from "./agent-thread";
 import { AgentTotals } from "./agent-totals";
-import { AgentTranscript } from "./agent-transcript";
 
 type AgentPanelProps = {
   projectId: string;
@@ -38,6 +40,8 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
   const mode = useAgentHook((state) => state.mode);
   const task = useAgentHook((state) => state.task);
   const tasks = useAgentHook((state) => state.tasks);
+  const conversations = useAgentHook((state) => state.conversations);
+  const conversationId = useAgentHook((state) => state.conversationId);
   const steps = useAgentHook((state) => state.steps);
   const details = useAgentHook((state) => state.details);
   const files = useAgentHook((state) => state.files);
@@ -52,17 +56,40 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
   const reject = useAgentHook((state) => state.reject);
   const undo = useAgentHook((state) => state.undo);
   const loadLatest = useAgentHook((state) => state.loadLatest);
+  const loadConversations = useAgentHook((state) => state.loadConversations);
+  const newChat = useAgentHook((state) => state.newChat);
+  const openConversation = useAgentHook((state) => state.openConversation);
   const select = useAgentHook((state) => state.select);
   const loadStepDetail = useAgentHook((state) => state.loadStepDetail);
 
   useEffect(() => {
     // Pick up a run already in flight, or one sitting in review: a reload
-    // otherwise hides the diff until the sweeper auto-rejects it.
+    // otherwise hides the diff until the sweeper auto-rejects it. Anything
+    // settled is left for recents, which is what this also loads.
     void loadLatest(projectId);
-  }, [loadLatest, projectId]);
+    void loadConversations(projectId);
+  }, [loadLatest, loadConversations, projectId]);
 
   const inFlight = Boolean(task && isInFlight(task.status));
   const showReview = Boolean(task && (files.length > 0 || task.undo_available));
+
+  // Nothing may move off a run that still holds the project's one slot: its
+  // diff is the thing the user has to decide on, and a message sent while one
+  // is unsettled is the server's 409 anyway.
+  const unsettled = Boolean(task && holdsActiveSlot(task.status));
+
+  // The open run's own row carries the live status; the list was fetched once.
+  const live = task ? tasks.map((row) => (row.id === task.id ? task : row)) : tasks;
+
+  // The thread, oldest message first. A one-off run belongs to no conversation
+  // and is its own single-message thread, so the panel has one transcript
+  // surface rather than a threaded one and an unthreaded one beside it.
+  const messages =
+    conversationId === null
+      ? task
+        ? [task]
+        : []
+      : live.filter((row) => row.conversation_id === conversationId).reverse();
 
   return (
     <aside aria-label="Agent" className="flex h-full min-w-0 flex-col">
@@ -85,6 +112,29 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
         onClose={onClose}
       />
 
+      {/* Above the scroll area, not in it: reaching the thread you were last
+          in should not mean scrolling a long transcript to the top first. */}
+      {conversations.length > 0 ? (
+        <div className="flex items-center gap-1 border-b border-border px-2 py-1.5">
+          <AgentConversationPicker
+            conversations={conversations}
+            currentId={conversationId}
+            disabled={unsettled}
+            onSelect={(id) => void openConversation(projectId, id)}
+          />
+          <Button
+            size="xs"
+            variant="ghost"
+            className="shrink-0 text-muted-foreground"
+            disabled={unsettled}
+            onClick={newChat}
+          >
+            <MessageSquarePlus className="size-3" />
+            New chat
+          </Button>
+        </div>
+      ) : null}
+
       <ScrollArea className="min-h-0 flex-1">
         <div className="space-y-3 p-3">
           {message ? (
@@ -103,16 +153,28 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
             </p>
           ) : null}
 
+          {messages.length > 0 ? (
+            <AgentThread
+              messages={messages}
+              openId={task?.id}
+              steps={steps}
+              details={details}
+              onOpen={(taskId) => void select(projectId, taskId)}
+              onExpand={(seq) => void loadStepDetail(projectId, seq)}
+            />
+          ) : null}
+
           {task ? (
             <>
-              {/* The current run's own row carries the live status, which the
-                  list fetched at load does not. */}
-              <AgentRunPicker
-                tasks={tasks.map((row) => (row.id === task.id ? task : row))}
-                currentId={task.id}
-                onSelect={(taskId) => void select(projectId, taskId)}
-              />
-              <AgentTotals task={task} />
+              {/* The message's ending, under the transcript it ends. Markdown
+                  like every other thing the model writes: the summary is the
+                  one paragraph a user actually reads. */}
+              {task.summary ? <AgentMarkdown source={task.summary} /> : null}
+              {task.halt_reason ? (
+                <p className="text-xs text-muted-foreground">
+                  Stopped early: {task.halt_reason}
+                </p>
+              ) : null}
 
               {/* Only while it is still running, because the only useful
                   response is to stop it -- after the fact this would be a
@@ -128,22 +190,9 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
                 </p>
               ) : null}
 
-              <AgentTranscript
-                prompt={task.prompt}
-                steps={steps}
-                details={details}
-                onExpand={(seq) => void loadStepDetail(projectId, seq)}
-              />
-
-              {/* The run's ending, after the conversation it ends. Markdown
-                  like every other thing the model writes: the summary is the
-                  one paragraph a user actually reads. */}
-              {task.summary ? <AgentMarkdown source={task.summary} /> : null}
-              {task.halt_reason ? (
-                <p className="text-xs text-muted-foreground">
-                  Stopped early: {task.halt_reason}
-                </p>
-              ) : null}
+              {/* Under the turn it belongs to, because that turn is now the
+                  last of a thread rather than the only thing on screen. */}
+              <AgentTotals task={task} />
             </>
           ) : null}
 
