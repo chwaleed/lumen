@@ -1,4 +1,5 @@
 import os
+import sys
 
 from contextlib import asynccontextmanager
 
@@ -37,6 +38,16 @@ def create_app(*, settings: Settings | None = None, init_db_on_startup: bool = T
         if init_db_on_startup:
             init_db(app_settings)
         yield
+        # Submitting an agent run builds a module-level `DBOSClient` holding a
+        # pool to the system database, and nothing else ever closes it.
+        #
+        # Looked up through `sys.modules` rather than imported, because
+        # importing `src.agent.worker` pulls in DBOS and that is precisely what
+        # an API process which never enqueued has avoided paying for. A missing
+        # module is the same fact as a missing client: nothing to close.
+        worker = sys.modules.get("src.agent.worker")
+        if worker is not None:
+            worker.close_client()
 
     app = FastAPI(title="Lumen LaTeX Editor API", lifespan=lifespan)
     register_observability(app, app_settings)

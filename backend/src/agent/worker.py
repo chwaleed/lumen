@@ -251,6 +251,31 @@ def client_enqueue_task(task_id: int, user_id: int) -> str:
     return _client.enqueue(options, task_id).workflow_id
 
 
+def close_client() -> None:
+    """Dispose this process's `DBOSClient`, if one was ever built.
+
+    `DBOSClient` connects on construction and holds a pool of roughly five
+    connections to the system database, so the one built above outlives every
+    request that caused it and sits idle until the process dies. On a single
+    self-hosted server that is five connections of Postgres's hundred held by an
+    API that may never enqueue again. `src.main` calls this from its shutdown
+    hook.
+
+    A no-op when nothing enqueued, which is the worker's case: it launches a
+    full DBOS runtime and never touches `client_enqueue_task`, so there is
+    nothing here for it to close and this must not be what opens one.
+
+    The global is cleared BEFORE `destroy()` runs. A destroy that raises would
+    otherwise leave a half-torn-down client cached as the one every later
+    enqueue reuses -- a worse failure than the leak, because it is permanent.
+    """
+    global _client
+    if _client is None:
+        return
+    client, _client = _client, None
+    client.destroy()
+
+
 def start(settings: Settings | None = None) -> Settings:
     """Bring DBOS up: configure, launch, THEN register the queue.
 
