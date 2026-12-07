@@ -9,10 +9,12 @@ import {
 import {
   formatCost,
   formatDuration,
+  holdsActiveSlot,
   isInFlight,
   POLL_BACKOFF_MS,
   POLL_DEADLINE_MS,
   useAgentHook,
+  type AgentConversation,
   type AgentFileDiff,
   type AgentStep,
   type AgentTask,
@@ -30,6 +32,7 @@ function task(overrides: Partial<AgentTask> = {}): AgentTask {
     status: "queued",
     mode: "review",
     prompt: "Tighten chapter 2.",
+    conversation_id: 3,
     iterations_used: 0,
     max_iterations: 25,
     compiles_used: 0,
@@ -81,6 +84,26 @@ function noSteps() {
   return { status: 200, success: true, data: { steps: [], total: 0 } };
 }
 
+function conversation(overrides: Partial<AgentConversation> = {}): AgentConversation {
+  return {
+    id: 3,
+    title: "Tighten chapter 2.",
+    created_at: "2026-12-02T10:00:00Z",
+    updated_at: "2026-12-02T10:00:00Z",
+    ...overrides,
+  };
+}
+
+/**
+ * The POST a fresh composer makes before its first message.
+ *
+ * Every submit from a composer with no thread open starts one, so every
+ * submit flow below begins with this rather than with the task itself.
+ */
+function startsThread() {
+  return { status: 201, success: true, data: conversation() };
+}
+
 describe("useAgentHook", () => {
   beforeEach(() => {
     resetAxiosMock();
@@ -102,6 +125,7 @@ describe("useAgentHook", () => {
 
   it("polls a submitted run through to awaiting_review and loads the diff", async () => {
     respondInOrderWithApi([
+      startsThread(),
       { status: 201, success: true, data: task({ status: "queued" }) },
       { status: 200, success: true, data: task({ status: "running", iterations_used: 1 }) },
       { status: 200, success: true, data: { steps: [step()], total: 1 } },
@@ -133,6 +157,7 @@ describe("useAgentHook", () => {
 
   it("keeps running totals from the task rather than counting steps itself", async () => {
     respondInOrderWithApi([
+      startsThread(),
       { status: 201, success: true, data: task() },
       {
         status: 200,
@@ -158,6 +183,7 @@ describe("useAgentHook", () => {
 
   it("stops polling once the run is no longer in flight", async () => {
     respondInOrderWithApi([
+      startsThread(),
       { status: 201, success: true, data: task() },
       { status: 200, success: true, data: task({ status: "completed" }) },
       noSteps(),
@@ -166,9 +192,9 @@ describe("useAgentHook", () => {
     useAgentHook.getState().setPrompt("Rename the figure labels.");
     await useAgentHook.getState().submit("7");
 
-    // POST, one poll, one step page -- and nothing more. A terminal status that
-    // is not `awaiting_review` has no diff to fetch either.
-    expect(axiosRequest.mock.calls.length).toBe(3);
+    // The thread, the POST, one poll, one step page -- and nothing more. A
+    // terminal status that is not `awaiting_review` has no diff to fetch.
+    expect(axiosRequest.mock.calls.length).toBe(4);
     expect(requestedUrls().some((url) => url.includes("/diff"))).toBe(false);
   });
 
@@ -183,6 +209,7 @@ describe("useAgentHook", () => {
 
   it("pages steps from what it already holds", async () => {
     respondInOrderWithApi([
+      startsThread(),
       { status: 201, success: true, data: task() },
       { status: 200, success: true, data: task({ status: "running" }) },
       { status: 200, success: true, data: { steps: [step(), step({ seq: 2 })], total: 2 } },
@@ -211,6 +238,9 @@ describe("useAgentHook", () => {
   });
 
   it("surfaces a refused submission instead of polling nothing", async () => {
+    // A thread already open, so the refusal under test is the task POST's and
+    // not the conversation POST's.
+    useAgentHook.setState({ conversationId: 3 });
     respondWithApi(429, {
       success: false,
       message: "You have used your agent budget for today.",
@@ -255,6 +285,7 @@ describe("useAgentHook", () => {
 
   it("stops polling a run that a newer one superseded", async () => {
     respondInOrderWithApi([
+      startsThread(),
       { status: 201, success: true, data: task({ id: 11 }) },
       { status: 200, success: true, data: task({ id: 11, status: "running" }) },
     ]);
@@ -281,6 +312,7 @@ describe("useAgentHook", () => {
   it("gives up rather than watching a run for ever", async () => {
     POLL_DEADLINE_MS.value = 0;
     respondInOrderWithApi([
+      startsThread(),
       { status: 201, success: true, data: task() },
       { status: 200, success: true, data: task({ status: "running" }) },
     ]);
@@ -293,6 +325,7 @@ describe("useAgentHook", () => {
 
   it("rides out a dropped poll instead of abandoning the run", async () => {
     respondInOrderWithApi([
+      startsThread(),
       { status: 201, success: true, data: task() },
       { status: 502, success: false, message: "Unable to reach the service." },
       { status: 200, success: true, data: task({ status: "completed" }) },
@@ -308,6 +341,7 @@ describe("useAgentHook", () => {
 
   it("stops at once when the run is gone", async () => {
     respondInOrderWithApi([
+      startsThread(),
       { status: 201, success: true, data: task() },
       { status: 404, success: false, message: "Agent task not found." },
     ]);
@@ -521,10 +555,12 @@ describe("useAgentHook", () => {
       respondInOrderWithApi([
         // Both loads run in lockstep, so both list calls land before either
         // step call -- which is the whole point: both page from offset 0.
-        { status: 200, success: true, data: [task({ status: "completed" })] },
-        { status: 200, success: true, data: [task({ status: "completed" })] },
+        { status: 200, success: true, data: [task({ status: "awaiting_review" })] },
+        { status: 200, success: true, data: [task({ status: "awaiting_review" })] },
         { status: 200, success: true, data: { steps: [step()], total: 1 } },
         { status: 200, success: true, data: { steps: [step()], total: 1 } },
+        { status: 200, success: true, data: { files: [] } },
+        { status: 200, success: true, data: { files: [] } },
       ]);
 
       await Promise.all([
@@ -580,22 +616,21 @@ describe("useAgentHook", () => {
       expect(useAgentHook.getState().task).toBeNull();
     });
 
-    it("keeps the whole list so earlier runs stay reachable", async () => {
-      respondInOrderWithApi([
-        {
-          status: 200,
-          success: true,
-          data: [task({ id: 12, status: "completed" }), task({ id: 11, status: "rejected" })],
-        },
-        { status: 200, success: true, data: { steps: [step()], total: 1 } },
-      ]);
+    it("keeps the whole list but opens nothing once every run is settled", async () => {
+      respondWithApi(200, {
+        success: true,
+        data: [task({ id: 12, status: "completed" }), task({ id: 11, status: "rejected" })],
+      });
 
       await useAgentHook.getState().loadLatest("7");
 
-      // The panel used to show only the newest run, which is what "history is
-      // not coming in the panel" meant.
+      // Held, because every thread's messages are read back out of this list.
       expect(useAgentHook.getState().tasks.map((row) => row.id)).toEqual([12, 11]);
-      expect(useAgentHook.getState().task?.id).toBe(12);
+      // But arriving at a project is a fresh composer: the last thing you
+      // asked for is rarely the next thing you want to look at, and recents is
+      // how you go back to it.
+      expect(useAgentHook.getState().task).toBeNull();
+      expect(requestedUrls().some((url) => url.includes("/steps"))).toBe(false);
     });
 
     it("leaves a run started in this tab alone", async () => {
@@ -718,6 +753,175 @@ describe("useAgentHook", () => {
       // `details` is keyed by seq, which repeats across runs.
       expect(useAgentHook.getState().task?.id).toBe(10);
       expect(useAgentHook.getState().details).toEqual({});
+    });
+  });
+
+  describe("conversations", () => {
+    it("starts a thread on the first message and names it after the prompt", async () => {
+      respondInOrderWithApi([
+        { status: 201, success: true, data: conversation({ id: 42 }) },
+        { status: 201, success: true, data: task({ conversation_id: 42 }) },
+        { status: 200, success: true, data: task({ status: "completed" }) },
+        noSteps(),
+      ]);
+
+      useAgentHook.getState().setPrompt("Tighten chapter 2.");
+      await useAgentHook.getState().submit("7");
+
+      expect(requestedUrls()[0]).toBe("/api/projects/7/agent/conversations");
+      // Named from the first message, because it is the only thing there is to
+      // name a thread after -- the composer opens before the prompt exists.
+      expect(axiosRequest.mock.calls[0]?.[0]?.data).toEqual({ title: "Tighten chapter 2." });
+      expect(useAgentHook.getState().conversationId).toBe(42);
+      // And straight into recents, which the server orders by last use.
+      expect(useAgentHook.getState().conversations.map((row) => row.id)).toEqual([42]);
+    });
+
+    it("cuts an over-long first prompt down to the title column", async () => {
+      respondInOrderWithApi([
+        { status: 201, success: true, data: conversation() },
+        { status: 201, success: true, data: task() },
+        { status: 200, success: true, data: task({ status: "completed" }) },
+        noSteps(),
+      ]);
+
+      useAgentHook.getState().setPrompt("x".repeat(500));
+      await useAgentHook.getState().submit("7");
+
+      // Over the column's width the server answers 422, which would read as
+      // "could not start a new chat" for a prompt that is merely long.
+      const body = axiosRequest.mock.calls[0]?.[0]?.data as { title: string };
+      expect(body.title).toHaveLength(200);
+    });
+
+    it("continues the open thread rather than starting another", async () => {
+      useAgentHook.setState({ conversationId: 42 });
+      respondInOrderWithApi([
+        { status: 201, success: true, data: task({ conversation_id: 42 }) },
+        { status: 200, success: true, data: task({ status: "completed" }) },
+        noSteps(),
+      ]);
+
+      useAgentHook.getState().setPrompt("Now shorten the abstract.");
+      await useAgentHook.getState().submit("7");
+
+      // One conversation per project, continuing indefinitely: the second
+      // message is `conversation_id` on submit, never a thread of its own.
+      expect(requestedUrls().some((url) => url.endsWith("/conversations"))).toBe(false);
+      expect(axiosRequest.mock.calls[0]?.[0]?.data).toEqual({
+        prompt: "Now shorten the abstract.",
+        mode: "review",
+        conversation_id: 42,
+      });
+    });
+
+    it("says so when the thread could not be started, and sends no message", async () => {
+      respondWithApi(500, { success: false, message: "Could not reach the service.", data: null });
+
+      useAgentHook.getState().setPrompt("Tighten chapter 2.");
+      await useAgentHook.getState().submit("7");
+
+      const state = useAgentHook.getState();
+      expect(state.message).toContain("Could not reach the service.");
+      expect(state.task).toBeNull();
+      expect(state.busy).toBe(false);
+      // No thread, no message: a run with nowhere to go would be a one-off
+      // the panel then shows inside a conversation it is not part of.
+      expect(axiosRequest.mock.calls.length).toBe(1);
+    });
+
+    it("lists this project's threads for recents", async () => {
+      respondWithApi(200, {
+        success: true,
+        data: [conversation({ id: 42 }), conversation({ id: 7, title: null })],
+      });
+
+      await useAgentHook.getState().loadConversations("7");
+
+      expect(requestedUrls()[0]).toBe("/api/projects/7/agent/conversations");
+      // Left in the server's order, which is by last use -- the thread you
+      // want to carry on from is the one you last sent to.
+      expect(useAgentHook.getState().conversations.map((row) => row.id)).toEqual([42, 7]);
+    });
+
+    it("reopens a thread from the runs it already holds", async () => {
+      useAgentHook.setState({
+        tasks: [
+          task({ id: 14, conversation_id: 9, status: "completed" }),
+          task({ id: 13, conversation_id: 42, status: "completed" }),
+          task({ id: 12, conversation_id: 42, status: "completed" }),
+        ],
+      });
+      respondInOrderWithApi([{ status: 200, success: true, data: { steps: [step()], total: 1 } }]);
+
+      await useAgentHook.getState().openConversation("7", 42);
+
+      const state = useAgentHook.getState();
+      expect(state.conversationId).toBe(42);
+      // The thread's newest message, and only its transcript on the wire: the
+      // messages themselves came out of `tasks`.
+      expect(state.task?.id).toBe(13);
+      expect(requestedUrls()).toEqual(["/api/projects/7/agent/tasks/13/steps?limit=200&offset=0"]);
+    });
+
+    it("opens a thread whose runs are all gone as a composer pointed at it", async () => {
+      useAgentHook.setState({ tasks: [task({ id: 14, conversation_id: 9 })] });
+
+      await useAgentHook.getState().openConversation("7", 42);
+
+      expect(useAgentHook.getState().conversationId).toBe(42);
+      expect(useAgentHook.getState().task).toBeNull();
+      expect(axiosRequest).not.toHaveBeenCalled();
+    });
+
+    it("puts the composer back in the thread of a message read back", async () => {
+      useAgentHook.setState({
+        conversationId: 42,
+        tasks: [task({ id: 13, conversation_id: 42 }), task({ id: 11, conversation_id: null })],
+      });
+      respondInOrderWithApi([noSteps()]);
+
+      await useAgentHook.getState().select("7", 11);
+
+      // A one-off run belongs to no thread, so opening it has to leave the
+      // composer threadless rather than quietly aiming the next message at a
+      // conversation that run was never part of.
+      expect(useAgentHook.getState().conversationId).toBeNull();
+    });
+
+    it("clears the run and the thread for a new chat without asking the server", () => {
+      useAgentHook.setState({
+        conversationId: 42,
+        task: task({ status: "completed" }),
+        steps: [step()],
+        details: { 1: { state: "loading" } },
+        files: [file()],
+        prompt: "half a thought",
+        conversations: [conversation({ id: 42 })],
+      });
+
+      useAgentHook.getState().newChat();
+
+      const state = useAgentHook.getState();
+      expect(state.conversationId).toBeNull();
+      expect(state.task).toBeNull();
+      expect(state.steps).toEqual([]);
+      expect(state.details).toEqual({});
+      expect(state.files).toEqual([]);
+      expect(state.prompt).toBe("");
+      // Recents survives: it is how you get back to what you just left.
+      expect(state.conversations).toHaveLength(1);
+      expect(axiosRequest).not.toHaveBeenCalled();
+    });
+
+    it("knows which statuses still hold the project's one slot", () => {
+      // What New chat and the recents list are disabled by: moving off an
+      // unsettled run hides a diff the user still has to decide on.
+      expect(holdsActiveSlot("queued")).toBe(true);
+      expect(holdsActiveSlot("running")).toBe(true);
+      expect(holdsActiveSlot("awaiting_review")).toBe(true);
+      expect(holdsActiveSlot("completed")).toBe(false);
+      expect(holdsActiveSlot("rejected")).toBe(false);
     });
   });
 

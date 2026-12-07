@@ -40,11 +40,43 @@ export function isInFlight(status: AgentTaskStatus) {
   return IN_FLIGHT.includes(status);
 }
 
+/**
+ * Whether this run still holds the project's one active slot.
+ *
+ * The panel needs it to keep New chat and the recents list from moving off a
+ * run the user has to settle first -- a message sent while one is unsettled is
+ * the server's 409, and the point of threading is more turns, not more
+ * concurrency.
+ */
+export function holdsActiveSlot(status: AgentTaskStatus) {
+  return ACTIVE.includes(status);
+}
+
+/**
+ * One thread, as the recents list renders it.
+ *
+ * `updated_at` is what the list is ordered by, server side: the thread a user
+ * wants to carry on from is the one they last sent a message to, not the newest
+ * one they started.
+ */
+export type AgentConversation = {
+  id: number;
+  title: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+/** The column's width, so an over-long first prompt is a title and not a 422. */
+const CONVERSATION_TITLE_MAX = 200;
+
 export type AgentTask = {
   id: number;
   status: AgentTaskStatus;
   mode: AgentMode;
   prompt: string;
+  // The thread this run is a message in, or null for a one-off seeded from its
+  // prompt alone. The panel groups a conversation's transcript by it.
+  conversation_id: number | null;
   iterations_used: number;
   max_iterations: number;
   compiles_used: number;
@@ -233,9 +265,15 @@ type AgentState = {
   prompt: string;
   mode: AgentMode;
   task: AgentTask | null;
-  // This project's runs, newest first: the picker reads previous transcripts
-  // back instead of the panel only ever showing the latest run.
+  // This project's runs, newest first. Every message of every thread: the open
+  // conversation's transcript is these filtered by `conversationId`, which is
+  // why reopening a thread costs no request of its own.
   tasks: AgentTask[];
+  // This project's threads, most recently used first -- the recents list.
+  conversations: AgentConversation[];
+  // The thread the composer sends into. Null is a fresh chat: the next message
+  // starts a conversation rather than continuing one.
+  conversationId: number | null;
   steps: AgentStep[];
   // Expanded tool calls, keyed by step seq. Absent means nobody has asked yet,
   // which is what makes the fetch safe to drive from "this row is open and has
@@ -251,6 +289,9 @@ type AgentState = {
   submit: (projectId: string) => Promise<void>;
   resume: (projectId: string, taskId: number) => Promise<void>;
   loadLatest: (projectId: string) => Promise<void>;
+  loadConversations: (projectId: string) => Promise<void>;
+  newChat: () => void;
+  openConversation: (projectId: string, conversationId: number) => Promise<void>;
   select: (projectId: string, taskId: number) => Promise<void>;
   loadStepDetail: (projectId: string, seq: number) => Promise<void>;
   loadDiff: (projectId: string) => Promise<void>;
@@ -268,6 +309,8 @@ const INITIAL = {
   mode: "review" as AgentMode,
   task: null,
   tasks: [],
+  conversations: [],
+  conversationId: null,
   steps: [],
   details: {},
   files: [],
@@ -277,6 +320,10 @@ const INITIAL = {
 
 function tasksPath(projectId: string) {
   return `/api/projects/${projectId}/agent/tasks`;
+}
+
+function conversationsPath(projectId: string) {
+  return `/api/projects/${projectId}/agent/conversations`;
 }
 
 export const useAgentHook = create<AgentState>()((set, get) => ({
@@ -299,11 +346,21 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
       return;
     }
 
+    // The run-scoped state goes, not the thread's: `steps`, `details` and
+    // `files` all belong to one message, and the earlier messages render from
+    // `tasks`, which this leaves alone.
     set({ busy: true, message: null, steps: [], details: {}, files: [], task: null });
+
+    const conversationId = await ensureConversation(projectId, prompt, set, get);
+    if (conversationId === null) {
+      return;
+    }
 
     const { payload } = await requestApi<AgentTask>(tasksPath(projectId), {
       method: "POST",
-      body: { prompt, mode: get().mode },
+      // Continuing a thread is this field and not a route of its own, so the
+      // active-run 409 and the budget 429 keep being enforced in one place.
+      body: { prompt, mode: get().mode, conversation_id: conversationId },
     });
 
     if (!payload.success || !payload.data) {
@@ -407,13 +464,71 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
       return;
     }
 
-    // The whole list, not just the newest: the picker needs it to reach the
-    // runs before this one.
+    // The whole list, not just the newest: every thread's messages come from
+    // here, so this is what makes reopening a conversation free.
     set({ tasks });
-    await openTask(projectId, task, set, get);
+
+    // Only a run that still holds the active slot is opened for you. Arriving
+    // at a project is otherwise a fresh composer and the recents list, because
+    // the last thing you asked for is rarely the next thing you want to see --
+    // but a run still going, and above all one sitting in review, has to be
+    // visible or its diff stays hidden until the sweeper auto-rejects it.
+    if (holdsActiveSlot(task.status)) {
+      await openTask(projectId, task, set, get);
+    }
   },
 
-  /** Read an earlier run's transcript back, from the picker. */
+  /** This project's threads, for the recents list. */
+  loadConversations: async (projectId) => {
+    const { payload } = await requestApi<AgentConversation[]>(conversationsPath(projectId));
+    if (payload.success && payload.data) {
+      set({ conversations: payload.data });
+    }
+  },
+
+  /**
+   * Back to an empty composer, with no thread to continue.
+   *
+   * Local only: the conversation itself is created by the first message, so a
+   * New chat nobody sends to leaves nothing behind.
+   */
+  newChat: () =>
+    set({
+      conversationId: null,
+      task: null,
+      steps: [],
+      details: {},
+      files: [],
+      prompt: "",
+      message: null,
+    }),
+
+  /**
+   * Reopen a thread and carry on from it.
+   *
+   * Its messages are already held -- `tasks` is every run of the project -- so
+   * this costs one request for the newest message's transcript and none for
+   * the thread itself. An empty thread is a valid state: a conversation whose
+   * only run was pruned still opens, as a composer pointed at it.
+   */
+  openConversation: async (projectId, conversationId) => {
+    const latest = get().tasks.find((row) => row.conversation_id === conversationId);
+
+    set({
+      conversationId,
+      task: null,
+      steps: [],
+      details: {},
+      files: [],
+      message: null,
+    });
+
+    if (latest) {
+      await openTask(projectId, latest, set, get);
+    }
+  },
+
+  /** Read an earlier message's transcript back, in the open thread. */
   select: async (projectId, taskId) => {
     const task = get().tasks.find((row) => row.id === taskId);
     if (!task || task.id === get().task?.id) {
@@ -511,6 +626,47 @@ type SetState = (partial: Partial<AgentState>) => void;
 type GetState = () => AgentState;
 
 /**
+ * The thread this message goes into, starting one if the composer is fresh.
+ *
+ * Created on the first message rather than when New chat is pressed, for two
+ * reasons: a button that POSTs would leave an untitled empty thread in recents
+ * every time somebody opened a composer and thought better of it, and the first
+ * prompt is the only thing there is to name the thread after.
+ *
+ * Returns null when the thread could not be started, having already written the
+ * reason to `message` -- a submit cannot continue without one.
+ */
+async function ensureConversation(
+  projectId: string,
+  prompt: string,
+  set: SetState,
+  get: GetState
+): Promise<number | null> {
+  const open = get().conversationId;
+  if (open !== null) {
+    return open;
+  }
+
+  const { payload } = await requestApi<AgentConversation>(conversationsPath(projectId), {
+    method: "POST",
+    body: { title: prompt.slice(0, CONVERSATION_TITLE_MAX) },
+  });
+
+  if (!payload.success || !payload.data) {
+    set({ busy: false, message: payload.message ?? "Could not start a new chat." });
+    return null;
+  }
+
+  // Prepended rather than re-listed: the server orders recents by last use and
+  // a brand new thread has just been used.
+  set({
+    conversationId: payload.data.id,
+    conversations: [payload.data, ...get().conversations],
+  });
+  return payload.data.id;
+}
+
+/**
  * Show a run: its transcript, its diff, and its polling if it is still going.
  *
  * Shared by `loadLatest` and `select`, so an older run read back from the
@@ -519,7 +675,18 @@ type GetState = () => AgentState;
  * show one run's payload under another's step.
  */
 async function openTask(projectId: string, task: AgentTask, set: SetState, get: GetState) {
-  set({ task, steps: [], details: {}, files: [], message: null, mode: task.mode });
+  set({
+    task,
+    // The run carries its own thread, so opening a message is also what puts
+    // the composer back in the conversation that message belongs to. A one-off
+    // run has none, and opening it correctly leaves the composer threadless.
+    conversationId: task.conversation_id,
+    steps: [],
+    details: {},
+    files: [],
+    message: null,
+    mode: task.mode,
+  });
   await fetchNewSteps(projectId, task.id, set, get);
 
   if (isInFlight(task.status)) {

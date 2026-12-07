@@ -50,6 +50,7 @@ function task(overrides: Partial<AgentTask> = {}): AgentTask {
     status: "queued",
     mode: "review",
     prompt: "Tighten chapter 2.",
+    conversation_id: 3,
     iterations_used: 0,
     max_iterations: 25,
     compiles_used: 0,
@@ -69,16 +70,33 @@ function task(overrides: Partial<AgentTask> = {}): AgentTask {
   };
 }
 
-/** The POST, then one poll that lands on a terminal status, then its steps. */
+/**
+ * The thread, the POST, one poll that lands on a terminal status, its steps.
+ *
+ * A quick send goes through `submit` like any other message, so from a fresh
+ * composer it starts a thread first -- the floating box has no thread of its
+ * own, and a passage sent from the editor belongs in the project's chat.
+ */
 function respondToOneShortRun(mode: AgentTask["mode"] = "review") {
   respondInOrderWithApi([
+    {
+      status: 201,
+      success: true,
+      data: {
+        id: 3,
+        title: "Tighten chapter 2.",
+        created_at: "2026-12-02T10:00:00Z",
+        updated_at: "2026-12-02T10:00:00Z",
+      },
+    },
     { status: 201, success: true, data: task({ mode }) },
     { status: 200, success: true, data: task({ mode, status: "completed" }) },
     { status: 200, success: true, data: { steps: [], total: 0 } },
   ]);
 }
 
-const submittedBody = () => axiosRequest.mock.calls[0]?.[0]?.data;
+/** The task POST's body, which is the call after the thread's. */
+const submittedBody = () => axiosRequest.mock.calls[1]?.[0]?.data;
 
 /** Just enough editor for `hasEditorSelection`. */
 function withSelection(isEmpty: boolean) {
@@ -112,7 +130,11 @@ describe("quickSendToAgent", () => {
     await quickSendToAgent();
 
     // The trimmed prompt, not the empty string the clear leaves behind.
-    expect(submittedBody()).toEqual({ prompt: "Tighten chapter 2.", mode: "review" });
+    expect(submittedBody()).toEqual({
+      prompt: "Tighten chapter 2.",
+      mode: "review",
+      conversation_id: 3,
+    });
     expect(agent().task?.id).toBe(11);
   });
 
@@ -147,6 +169,7 @@ describe("quickSendToAgent", () => {
     expect(submittedBody()).toEqual({
       prompt: "Fix every undefined reference.",
       mode: "auto",
+      conversation_id: 3,
     });
   });
 
@@ -173,7 +196,11 @@ describe("quickSendToAgent", () => {
     await quickSendToAgent();
 
     // An empty selection is a cursor, not a passage.
-    expect(submittedBody()).toEqual({ prompt: "Add a results table.", mode: "review" });
+    expect(submittedBody()).toEqual({
+      prompt: "Add a results table.",
+      mode: "review",
+      conversation_id: 3,
+    });
     expect(editor().activeSidebarTab).toBe("ai");
   });
 
