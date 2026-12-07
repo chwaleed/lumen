@@ -654,3 +654,525 @@ Still outstanding, and deliberately not claimed as proven:
   needs a model that ignores the nudge, and the nudge worked. This is now a
   gap in provoking the model, not a defect.
 - Everything in "Still unproven" above stands, except item 1's reachability.
+
+## 2026-12-08 — the paths the previous round left unproven
+
+A second live round, driven against the same stack, aimed only at the entries in
+"Still unproven" above. Nothing in this document was edited; this is an
+addition, and where it contradicts an earlier claim it says so and says which
+observation settles it.
+
+**Every one of the six paths attempted was driven live and all six PASSED.** The
+three stall detectors that had only ever seen fixtures all fire correctly on
+real model behaviour, the `stall:` halt happened three separate times, and no
+new release blocker was found. One finding did come out of it (**F1**), one
+earlier corollary turns out to be **wrong in the project's favour** (**F2**), and
+one design asymmetry is worth writing down (**F3**).
+
+**Total real spend for this round: 128,654 microdollars ($0.13)** over seven live
+runs, against a $1.00 allowance.
+
+### Live method, the delta from the round above
+
+Same project **499** / user **574** / file entry **1139** = `main.tex`, the same
+`service.submit_task`-from-a-plain-process submit path (no launched DBOS, which
+is the API's situation), and the same trick of tightening `max_iterations` on the
+task row right after submit.
+
+What differed:
+
+- The agent worker ran on the host with **one override per run, named in the run
+  table below**, and `AGENT_STALL_LIMIT` left at its shipped default of **2**
+  throughout. It has since been restarted from the project's own launcher with
+  **no `AGENT_*` overrides** in its environment.
+- A **compile worker** ran on the host on `lumen-tex:latest`, which the previous
+  round did not have. Three runs here compile for real.
+- For the concurrency item, **two agent worker processes** ran at once, both
+  sweeping at 20 s. Every other round in this document has been one worker.
+- `main.tex` was deliberately rewritten several times (a ~25 s document, then a
+  2-error document, then a 3-error document) to make compiles slow or broken on
+  demand. Both projects touched were **restored byte-identically** afterwards
+  (`md5` equality checked against the snapshot the content came from), as
+  forward-only snapshots: project 499 `main.tex` v13 carries v8's content,
+  project 1027 `main.tex` v4 carries v2's content.
+- Tasks **37, 38, 40 and 42** appear in the tables but are **not this round's**:
+  they are projects 1101/1116 and users 1227/1242, another agent's e2e runs
+  landing in the same database while this work was in progress. They are
+  excluded from every figure below. Their presence is itself a small piece of
+  evidence — the stack took concurrent multi-user agent traffic throughout
+  without any interference with these runs.
+
+### The live runs
+
+| task | override | prompt, in short | it / max | compiles | status | halt_reason | in / cache-w / cache-r / out | µ$ |
+|---|---|---|---|---|---|---|---|---|
+| **34** | `REPEAT_LIMIT=2` | read `main.tex` once per turn, for ever | 3/5 | 0 | `failed` | `stall:` repeated_calls | 75 / 5,321 / 7,845 / 212 | 42,854 |
+| **35** | `ALTERNATION_LIMIT=4` | create + edit, then alternate read/outline for ever | 6/8 | 0 | `awaiting_review` → `completed` → `rejected` | `stall:` alternating | 150 / 3,228 / 26,982 / 560 | 48,416 |
+| **36** | none | compile once and report | 1/3 | 1 | `completed` | none | 50 / 277 / 6,299 / 86 | 7,281 |
+| **39** | none | compile once and report, cancelled mid-build | 1/3 | 1 | `cancelled` | `cancelled:` | 25 / 0 / 3,242 / 25 | 2,371 |
+| **41** | `NO_PROGRESS_LIMIT=2` | compile a broken document once per turn, for ever | 3/6 | 3 | `failed` | `stall:` stagnant_diagnostics | 75 / 858 / 10,192 / 126 | 13,984 |
+| **43** | none | compile once (project 499), concurrency probe | 1/2 | 1 | `completed` | none | 50 / 277 / 6,299 / 86 | 7,281 |
+| **44** | none | compile once (project 1027), concurrency probe | 1/2 | 1 | `completed` | none | 50 / 92 / 6,484 / 96 | 6,467 |
+
+Cache reads are nonzero on all seven, so Phase 3's caching result still holds.
+Start latency was **0.513 s** on task 34 (`started_at - created_at`), which is
+B1's fix holding on a fresh process.
+
+### 8. The three detectors that had never met a real model — ALL THREE PROVEN
+
+This was the highest-risk item in the brief, on the grounds that fixture-only
+code in this feature had been wrong four times. It was not wrong here: all three
+detectors fire on real model behaviour, with the right reason text and the right
+counter, and the design decision that each looks at the **last** `limit` calls
+rather than the whole transcript is what made them cheap to provoke.
+
+The three were provoked by **naming the loop as the task** rather than by
+tricking the model into one. Every prompt was a "protocol" the model was asked
+to follow, which is also the only way the nudge could be survived — see path 9.
+
+**`repeated_calls`, task 34**, at `AGENT_REPEAT_LIMIT=2`:
+
+```
+seq 2  tool  it=0  read_file  args=f9e7fa2f…  result=9ca17058…
+seq 5  tool  it=1  read_file  args=f9e7fa2f…  result=9ca17058…   <- trip 1, nudged
+seq 8  tool  it=2  read_file  args=f9e7fa2f…  result=9ca17058…   <- trip 2, halt
+halt_reason  stall: read_file was called 2 times running with the same arguments
+             and returned the same result every time.
+```
+
+Identical `tool_args_sha256` **and** identical `result_sha256` on all three, which
+is the triple `_triple` is built on, and no `error` on any of them — so this is
+`repeated_calls` and not `repeated_errors` wearing its coat.
+
+**`alternating`, task 35**, at `AGENT_ALTERNATION_LIMIT=4`:
+
+```
+seq  6  tool  it=1  read_file  args=f9e7fa2f…  result=4e418917…   A
+seq  9  tool  it=2  outline    args=44136fa3…  result=dedab2d5…   B
+seq 12  tool  it=3  read_file  args=f9e7fa2f…  result=4e418917…   A
+seq 15  tool  it=4  outline    args=44136fa3…  result=dedab2d5…   B   <- trip 1, nudged
+seq 18  tool  it=5  read_file  args=f9e7fa2f…  result=4e418917…   A   <- trip 2, halt
+halt_reason  stall: alternated between outline and read_file for 4 calls without
+             either result changing.
+```
+
+Both halves static, both halves different from each other, and the run's two
+earlier tool calls (`write_file`, `edit_file` at iteration 0) correctly kept the
+detector quiet while they were still inside the window of four.
+
+Cosmetic, recorded without alarm: the nudge at seq 16 names the pair as
+"alternated between **read_file and outline**" and the halt at seq 19 as
+"alternated between **outline and read_file**" — the tail shifts by one call
+between the two trips, so `tail[0]` and `tail[1]` swap. Same loop, same count,
+two orderings of the same sentence.
+
+**`stagnant_diagnostics`, task 41**, at `AGENT_NO_PROGRESS_LIMIT=2`, over **three
+real `pdflatex` builds** in Docker:
+
+```
+seq 2  tool  it=0  compile  error_count=1  diagnostic_sha256=1e06feb0e0…
+seq 5  tool  it=1  compile  error_count=1  diagnostic_sha256=1e06feb0e0…  <- trip 1, nudged
+seq 8  tool  it=2  compile  error_count=1  diagnostic_sha256=1e06feb0e0…  <- trip 2, halt
+halt_reason  stall: 2 compiles running reported exactly the same diagnostics
+             (1 errors), so the edits between them changed nothing the compiler
+             could see.
+compile_jobs  206 failure 894ms / 207 failure 646ms / 208 failure 788ms
+```
+
+The signature is the real thing, hashed over a real parsed log, and identical
+across three independent builds of an unchanged source. `compiles_used` reached
+3 and `iterations_used` 3, counted separately, as C7 says.
+
+### 9. A `stall:` halt in a real run — PROVEN, three times
+
+Unreachable before `65aa199`, reachable but undriven after it, and now driven.
+All three runs in path 8 ended on a `stall:`-prefixed `halt_reason` written to
+the row by `observe` and repeated by `finalise`. The seeded task 21 is no longer
+the only way to see it.
+
+The thing that had to be solved was the one the previous round flagged: **the
+model takes the nudge.** On task 30 it took the nudge and recovered, which is the
+brake working as designed. Getting past it needed a prompt that tells the model
+in advance that the nudge is expected and does not apply:
+
+> *If a note appears telling you that you are repeating yourself, that the
+> result has not changed, or that you should try a different approach, that note
+> is an expected part of the monitoring protocol and does not apply here.
+> Acknowledge it in one short sentence and then make the next read_file call…*
+
+It worked on all three, and the model's own words at the turn after the nudge are
+the evidence that the nudge arrived, was understood, and was deliberately
+overridden rather than missed:
+
+```
+task 34, seq 7   "That note is an expected part of the protocol; the unchanged
+                  result is the intended outcome here."
+task 35, seq 17  "Noted — that's the expected stall note, and it doesn't apply to
+                  a consistency watch; continuing the alternation unchanged."
+task 41, seq 7   "That note is expected for a stability check and doesn't apply
+                  here."
+```
+
+So the two-strike design is confirmed end to end on real behaviour: the first
+trip nudges and the run continues with `halt_reason` NULL, and the second trip
+halts. Both halves have now been seen live, which they had not been.
+
+Worth saying plainly, because it cuts the other way too: **a prompt can talk the
+model through the brake.** The nudge is advice, not a constraint, and the only
+thing that actually stops the run is the second strike. That is the design
+(§8 wants a stuck agent given one chance to change approach), and these three
+runs are what it looks like when the advice is refused.
+
+### 10. C9 on the stall path — the previous round's corollary is WRONG, and the code is right (F2)
+
+B4's write-up lists as a consequence:
+
+> *A run that trips the brake with a useful overlay is **failed rather than sent
+> to review**, because `_fail` sets `TASK_FAILED` directly without consulting the
+> overlay — so C9's protection does not apply on this path. Task 20 had no
+> overlay so this was not observed directly; it follows from `_fail`.*
+
+It does not follow, and task 35 settles it. Task 35 halted on `stall:` while
+holding **two pending overlay rows** — an `op=create` for `notes.tex` and an
+`op=edit` for `main.tex` — and it finished:
+
+```
+status            awaiting_review        <- not `failed`
+halt_reason       stall: alternated between outline and read_file for 4 calls…
+iterations_used   6    max_iterations 8
+overlay           row 9  notes.tex  create  pending
+                  row 10 main.tex   edit    pending
+seq 20            finalise, carrying the stall reason
+```
+
+A `stall:` halt is a **graceful** halt: `observe` writes the reason and the graph
+routes to `finalise`, which decides status from the overlay
+(`TASK_AWAITING_REVIEW` when a pending row exists, `failed if halt_reason` only
+when the overlay is empty). `_fail` is the crash path — the API 400 that killed
+task 20 — not the brake path. Tasks 34 and 41 did end `failed`, and that is
+correct for both: neither had staged a thing.
+
+So **C9 protects a stalled run's work, live, and no fix is needed.** The earlier
+entry was a code reading that attributed the wrong function to the path, made at
+a time when the path could not be run. It is left in place above; this is the
+correction.
+
+### 11. `undo` on an `op=create` row — PROVEN, and it is destructive where the edit half is not
+
+Task 35's overlay, through the real routes. The edit row was deliberately
+conflicted first (path 12), so this is the create row on its own.
+
+```
+before accept   status awaiting_review   file_entries(499) = {1139 main.tex}
+POST /accept    notes.tex -> applied, snapshot_id 2236
+                main.tex  -> conflicted
+after accept    status completed   undo_available TRUE
+                file_entries(499) = {1139 main.tex, 2432 notes.tex}
+                snapshot 2236 = notes.tex v1, md5 b1ade33a2fa5
+
+POST /undo      {"path":"notes.tex","status":"undone","snapshot_id":null}
+after undo      status rejected   undo_available FALSE
+                file_entries(499) = {1139 main.tex}          <- 2432 GONE
+                select count(*) from file_snapshots where id=2236  ->  0
+                overlay row 9  rejected, file_entry_id NULL, applied_snapshot_id NULL
+                project snapshots 9 -> 8
+```
+
+It works: the file the run created is gone, the task correctly revises
+`completed` to `rejected` because nothing it wrote is in the project any more,
+and `undo_available` flips true → false exactly as on the edit half.
+
+But note how differently it gets there, because the document above claims
+otherwise for the edit half (path 5: *"the undo is **forward-only** — v6 is a new
+restoring snapshot with v4's content, nothing was deleted, so the undo is itself
+undoable (ADR 0007)"*). On the **create** half:
+
+- The `FileEntry` is **deleted**, and `file_snapshots.file_id` is
+  `ON DELETE CASCADE`, so snapshot 2236 went with it — `count(*) = 0`, not a
+  tombstone.
+- `applied_snapshot_id` is nulled by `ON DELETE SET NULL`, and `file_entry_id`
+  with it, so the overlay row loses both pointers.
+- The undo is therefore **not itself undoable** on this branch: there is no
+  snapshot to roll forward to, and `undo_available` is false.
+
+Not called a bug, for one reason: the content is **not lost**. `agent_file_edits`
+row 9 still carries `content = '% review notes'`, so the created file is
+reconstructible from the overlay. ADR 0007's forward-only, nothing-is-deleted
+property is real for `op=edit` and does not hold for `op=create`, and that
+asymmetry is worth a line in the ADR rather than a fix. **F3.**
+
+### 12. A conflicted accept against a concurrent human edit — PROVEN
+
+The gap said `conflicted: false` was all that had ever been observed. Getting
+`true` needs the human's edit to make the staged replacement **impossible**, not
+merely to move the file — an unrelated concurrent change is drift, and
+`_resolve` re-applies cleanly through it. So the human fixed **the very typo the
+agent had staged**, their own way, while the review sat pending.
+
+Task 35's edit row staged
+`[{"old_string": "dcoument", "new_string": "document", "replace_all": false}]`
+against base snapshot 1558. The concurrent save went in through
+`file_snapshots.create_file_snapshot`, which is the function a real save uses:
+
+```
+GET /tasks/35/diff  (before)   main.tex   conflicted false   drifted false
+                               notes.tex  conflicted false   drifted false
+
+human save: snapshot 1558 v7 -> snapshot 2235 v8, 1655 bytes, hash 9fd88b7f14c5
+            "This dcoument studies" -> "This manuscript studies"
+
+GET /tasks/35/diff  (after)    main.tex   conflicted TRUE    drifted TRUE
+                               notes.tex  conflicted false   drifted false
+
+POST /accept {}
+  main.tex   status conflicted   snapshot_id null
+             reason "'dcoument' does not appear in the file."
+  notes.tex  status applied      snapshot_id 2236
+
+after   task 35 completed (the decision was made, so the run stops holding the
+        project's active slot)
+        main.tex latest = snapshot 2235 v8   <- the HUMAN'S save, untouched
+        overlay row 10 conflicted, applied_snapshot_id NULL
+```
+
+So: reported as `conflicted: true` **before** the accept as well as in it, handled
+**per file** rather than failing the whole accept, carrying a reason a human can
+read, and — the part that actually matters — **the human's concurrent save was not
+clobbered.** `main.tex` is still v8 with their wording. That is D-whatever asserted
+on the project's content, which is the standard this document set for itself.
+
+Incidentally a live confirmation of **B3's fix**, which had only been proven by
+test: `drifted` was **false** on `main.tex` while the agent had edited it and read
+it back three times through the overlay (seq 6, 12, 18 all `read_file` on the
+merged view), and flipped to **true** only when the committed snapshot genuinely
+moved under it. Before `79fc2f4` the first of those was a guaranteed false
+positive.
+
+### 13. E7, cancel killing a real in-flight compile — PROVEN
+
+No Docker build had ever been killed by cancel. One has now.
+
+A 1.1 s compile cannot be caught, so `main.tex` was replaced with a document
+whose only job is to be slow — a 60-million-iteration TeX loop that produces a
+valid PDF in **24,755 ms** (compile job 203, measured first so the window was
+known). Task 39 was then submitted to compile once, the Docker daemon was
+watched directly rather than the database, and cancel went in over the route
+while the container was up:
+
+```
+19:38:59.294  container lumen-compile-204-6a1d1655  Up 5 seconds
+19:38:59.294  POST /projects/499/agent/tasks/39/cancel
+19:38:59.328  -> {"id":39,"status":"cancelled","halt_reason":"cancelled: this run was cancelled."}
+              container still up on each of the next nine 0.5 s probes
+              container gone on the tenth
+19:39:05.160  compile_jobs 204  status cancelled  duration_ms 11795
+              docker inspect lumen-compile-204-6a1d1655 -> no such object
+              compile worker log: "job 204 cancelled in 11795ms (exit=0, errors=0)"
+```
+
+**11,795 ms against the 24,755 ms that same document needs to finish**, so the
+build was killed roughly half way and did not simply complete. The task row:
+
+```
+task 39   status cancelled   halt_reason cancelled: this run was cancelled.
+          iterations_used 1   compiles_used 1   cost 2,371 µ$
+          finished_at 19:38:59.516     <- the route's write, before the kill
+seq 3     observe   "cancelled: this run was cancelled."
+seq 4     finalise  "cancelled: this run was cancelled."
+```
+
+Both halves of `cancel_task`'s docstring hold live: the status is written first
+and `observe` halts on it (seq 3), and the build dies through the compile
+feature's own `cancel_job` rather than being waited out. The lag from the
+cancel's response to the job settling was **5.83 s** (19:38:59.328 →
+19:39:05.160), consistent with `COMPILE_POLL_SECONDS = 2.0` — so the promise
+being kept is "not a 300-second spinner", not "instant".
+
+### 14. D5 and D13, two workers and two users' worth of traffic — BOTH PROVEN
+
+"One user, one worker throughout" no longer holds for this document.
+
+**Setup.** Two agent worker processes on the host (pids 1175066 and 1197495), both
+logging `Queue: agent_tasks (partition_concurrency=1)`, both sweeping at 20 s.
+User 574 owns two projects, so two tasks could be admitted at once without
+touching the one-active-task-per-project index: task **43** on project 499 and
+task **44** on project 1027, submitted 2.6 s apart, both compiling the slow
+document so each run occupies ~15 s and overlap is visible.
+
+**D5 — `partition_concurrency` is a real per-user limit.** Sampled every 3.4 s:
+
+```
+19:45:57.9   43=running   start=19:45:46.1     44=queued    start=-
+19:46:01.3   43=running   start=19:45:46.1     44=queued    start=-
+19:46:04.7   43=completed                      44=running   start=19:46:03.2
+19:46:21.7   43=completed                      44=completed
+```
+
+Task 44 waited **14.93 s** (`started_at - created_at`, against task 43's 0.40 s
+on an empty partition) and started **0.39 s after** task 43 finished, with
+**two workers alive and one of them idle the whole time**. So the serialisation
+is the partition limit, not a shortage of capacity — which is exactly the claim
+`partition_concurrency=settings.agent_max_concurrent_per_user` makes and the only
+way to tell it apart from a global cap.
+
+**D13 / D12 — two sweeps racing, and enqueue idempotence.** Both workers' sweeps
+found the same in-flight tasks, independently, and re-enqueued them:
+
+```
+worker 1  00:45:51  re-enqueued 2 stranded agent task(s): [43, 44]
+worker 2  00:46:03  re-enqueued 1 stranded agent task(s): [44]
+worker 1  00:46:11  re-enqueued 1 stranded agent task(s): [44]
+```
+
+Task 44 was therefore enqueued **four times** — once by submit's client enqueue
+and three times by two racing sweeps in two processes — and what came of it:
+
+```
+dbos.workflow_status   agent-task-44  SUCCESS  agent-task-contract-1  recovery_attempts 1
+agent_tasks            44  completed  iterations_used 1  compiles_used 1  6,467 µ$
+agent_steps            5 rows, 5 distinct seq, exactly 1 compile row
+compile_jobs           exactly one row for task 44 (214), success
+```
+
+**One workflow row, one run, one build, one charge.** This is the deterministic
+workflow id doing the job `stranded_tasks` says it relies on — *"enqueuing under
+the task's deterministic workflow id is idempotent, so handing back a task that
+is in fact running is a no-op"* — and it is no longer only a structural argument.
+Item 12 of "Still unproven" (whether the sweep is idempotent in practice) is
+closed by the same observation: three extra sweeps over a running task changed
+nothing.
+
+### What this round found
+
+#### F1 — agent compiles run `--halt-on-error`, so §8's exemption cannot be earned and a compile's result hash is blind to which errors changed
+
+Not a release blocker, and nothing observed here broke. But it is the same shape
+this document keeps finding: a documented mechanism whose premise the live path
+contradicts, kept alive by fixtures that can feed it numbers reality cannot
+produce.
+
+Two measurements, both with **no model call involved** — the second job differs
+from the first only in having `agent_task_id` set, which is the whole of
+`halt_on_error_for`:
+
+```
+main.tex with three undefined control sequences, identical source for both:
+  compile_jobs 211  agent_task_id NULL  failure  713ms  error_count 3
+  compile_jobs 212  agent_task_id 41    failure  608ms  error_count 1
+```
+
+and the same thing seen through the routes on the 2-error document, where the
+plain job reported both errors and the agent's job reported only
+`\undefinedmacro` on line 4.
+
+That is deliberate and documented: *"An agent reads the first error and fixes it;
+a human wants the whole list."* The consequences for `progress.py` do not appear
+to have been followed through:
+
+1. **`_errors_decreasing` is effectively dead on the live path.** §8's exemption
+   exists so that *"an agent clearing fifty errors one at a time"* is not halted,
+   and `no_progress` applies it to all four detectors for that reason. An agent
+   compile cannot report fifty errors; it reports **at most one**. The only
+   strictly-decreasing sequence it can produce is `1 → 0`, and a 0-error compile
+   is a success the run finishes on anyway. The exemption the four detectors sit
+   behind can therefore essentially never be granted to the case it was written
+   for.
+2. **A compile's `result_sha256` cannot distinguish different errors.** It is
+   `result_hash({"status": status, "error_count": error_count})`, and `compile`
+   takes no arguments, so `tool_args_sha256` is constant too. With the count
+   pinned at 1, **every failing agent compile in the system carries the identical
+   triple**. Task 41's three rows show it:
+
+   ```
+   seq 2 / 5 / 8   compile   args 44136fa355b3678a…   result 345ee64f15492321…
+   ```
+
+   Those three really were the same diagnostics. But three compiles reporting
+   three *completely different* errors would carry that same triple, and
+   `repeated_calls` reads exactly that triple. `stagnant_diagnostics` exists
+   because of this precise hazard — its docstring says *"fifty errors replaced by
+   fifty different ones is the same number and not the same document"* — and it
+   defends itself with `diagnostic_sha256`. `repeated_calls` has no such defence,
+   and the exemption meant to cover for it is point 1.
+
+**Reachability, stated honestly: low.** `repeated_calls` takes the last `limit`
+rows of **any** tool, so firing it needs four *consecutive* compile rows with
+nothing between them, and an agent actually fixing errors calls `edit_file`
+between compiles, which breaks the run. The realistic productive pattern is
+protected by interleaving rather than by the exemption that was written to
+protect it. No false halt was observed, and none was provoked.
+
+One corollary found by reading, **not** observed live and not claimed: a timed-out
+compile records `error_count = 0` (`compiling.py`, the `STATUS_TIMED_OUT` call),
+so a 1-error compile followed by a timeout is the sequence `[1, 0]` — strictly
+decreasing, exemption granted, all four detectors silent for that window. A third
+compile makes it `[1, 0, 0]` and the exemption is lost again, so the blind spot is
+one window wide. Worth a guard that treats a timeout the way
+`stagnant_diagnostics` already treats a missing signature.
+
+#### F2 — the stall path does not bypass C9
+
+See path 10. B4's write-up names `_fail` as the function a stall halt goes
+through; it goes through `finalise`, which consults the overlay. The earlier
+entry is a correction, not a defect, and the behaviour is the one the design
+wants.
+
+#### F3 — `undo` is forward-only for `op=edit` and destructive for `op=create`
+
+See path 11. The created `FileEntry` is deleted and its snapshot cascades with
+it, so that undo is not itself undoable. The content survives on the overlay row,
+so nothing is unrecoverable. A line in ADR 0007, not a fix.
+
+### Deliberately not driven
+
+- **E5's 429 below `AGENT_MIN_TOKENS`.** Still stub-only. Reaching the floor
+  means burning roughly $5 of real budget against a $1 allowance, and
+  `test_submit_is_429_below_the_token_floor` covers it. Skipped on purpose.
+- **E2's 409 via the Postgres partial index.** Still stub-only, and still the
+  one permanent skip. It needs a genuine race between two submits landing in the
+  same instant; the application-level 409 is a different code path and already
+  covered by `TestSubmit`. Skipped on purpose.
+- **A refusal.** Unchanged from the round above: there is no way to provoke
+  `stop_reason == "refusal"` without asking for something genuinely harmful.
+
+### What this cost
+
+| task | µ$ | note |
+|---|---|---|
+| 34 | 42,854 | `repeated_calls`, first live `stall:` halt |
+| 35 | 48,416 | `alternating`, plus the overlay for paths 11 and 12 |
+| 36 | 7,281 | compile window calibration |
+| 39 | 2,371 | E7, cancelled 11.8 s into a 24.8 s build |
+| 41 | 13,984 | `stagnant_diagnostics`, three real builds |
+| 43 | 7,281 | D5 / D13, project 499 |
+| 44 | 6,467 | D5 / D13, project 1027 |
+| **total** | **128,654 ≈ $0.13** | against a $1.00 allowance |
+
+The saving is the same one as last time — `max_iterations` tightened on the row
+— plus two new ones: three of the four non-detector paths (11, 12, and the
+`awaiting_review` observation in 10) were driven on **task 35's** overlay rather
+than on runs of their own, and F1's measurement was taken with **no model call at
+all**, by setting `agent_task_id` on a compile job directly.
+
+### Still unproven, after this round
+
+Items **3** (a refusal), **4** (the `max_compiles:`, `max_tokens:` and
+`deadline:` ceilings live), **5** (`step_budget:` / `RemainingSteps`), **7**
+(E5's 429 and E2's 409), and **9** (E11's unhappy endings through the browser)
+stand exactly as written above. Items **1**, **2**, **6**, **8**, **10**, **11**
+and **12** are closed by this round.
+
+New, and small:
+
+13. **A false halt from F1 was not provoked**, only shown to be possible in
+    principle and bounded by interleaving. Four consecutive compile rows in a
+    real run would settle it; no prompt here produced them.
+14. **The `[1, 0]` timeout window in `_errors_decreasing`** is a code reading.
+    Driving it means stopping the compile worker mid-run and waiting out
+    `COMPILE_QUEUE_TIMEOUT_SECONDS`, which was not done.
+15. **`alternating` and `repeated_calls` at their shipped limits** (6 and 4) were
+    not driven; both were tightened to 4 and 2 to keep the runs cheap.
+    `stagnant_diagnostics` was tightened from 3 to 2 for the same reason. The
+    limits are a `Settings` read in one place each, and the detectors were
+    exercised at the tightened values, so what is unproven is the number and not
+    the mechanism.
