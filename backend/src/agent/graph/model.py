@@ -22,6 +22,17 @@ from src.core.config import Settings
 COMPACTION_BETA = "compact-2026-01-12"
 CONTEXT_MANAGEMENT = {"edits": [{"type": "compact_20260112"}]}
 
+# The task budget is advisory and travels BESIDE compaction, never instead of
+# it: the two betas are independent, and sending only this one would turn
+# server-side compaction off while every test that checks a budget kept
+# passing.
+TASK_BUDGET_BETA = "task-budgets-2026-03-13"
+
+# The API's floor. Below it the request is a 400, so it is also the default
+# here: a caller that does not derive a budget still sends a legal one rather
+# than silently sending none.
+TASK_BUDGET_MINIMUM = 20_000
+
 # Opus 5 allows at most FOUR cache_control breakpoints per request, and each one
 # looks back at most TWENTY content blocks for a previous entry. Marking every
 # ~15 blocks leaves slack for a turn that appends a tool_use/tool_result pair
@@ -124,6 +135,7 @@ def call_model(
     tools: list,
     settings: Settings,
     system: str | None = None,
+    task_budget: int | None = None,
 ) -> ModelResult:
     """One Messages call, read into a ModelResult.
 
@@ -131,6 +143,20 @@ def call_model(
     request says what it means; `budget_tokens`, `temperature`, `top_p` and
     `top_k` are absent because each is a 400 on Opus 5. Depth is
     `output_config.effort`.
+
+    `task_budget` is the token countdown the model is told about and paces
+    itself against -- advisory, unlike `max_tokens`, which is the enforced cap
+    the model cannot see and therefore gets cut off by. It is ALWAYS sent, and
+    defaults to the API minimum rather than to nothing: a caller that forgets
+    to derive one should get a smaller budget, not a run that silently has no
+    countdown at all.
+
+    `remaining` is deliberately absent. It exists for callers who rewrite
+    history between requests and so have to tell the server what has been
+    spent; this code resends the full conversation under server-side
+    compaction, where the server tracks the countdown itself, and a
+    client-computed `remaining` on top of full history under-reports the budget
+    and makes the model wrap up early.
 
     `system` carries its OWN cache breakpoint, and that is the most valuable
     one in the request: `tools` and `system` render ahead of every message, so
@@ -148,8 +174,14 @@ def call_model(
         model=settings.agent_model,
         max_tokens=settings.agent_max_tokens_per_call,
         thinking={"type": "adaptive"},
-        output_config={"effort": settings.agent_effort},
-        betas=[COMPACTION_BETA],
+        output_config={
+            "effort": settings.agent_effort,
+            "task_budget": {
+                "type": "tokens",
+                "total": TASK_BUDGET_MINIMUM if task_budget is None else task_budget,
+            },
+        },
+        betas=[COMPACTION_BETA, TASK_BUDGET_BETA],
         context_management=CONTEXT_MANAGEMENT,
         messages=with_cache_breakpoints(messages, settings),
         tools=tools,

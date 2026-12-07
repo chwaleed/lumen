@@ -78,6 +78,7 @@ def plan(state: AgentState, ctx: ToolContext, client=None,
         TOOL_SPECS if tools is None else tools,
         ctx.settings,
         system=SYSTEM_PROMPT,
+        task_budget=_task_budget(state, ctx),
     )
     duration_ms = int((time.monotonic() - started) * 1000)
 
@@ -103,6 +104,31 @@ def plan(state: AgentState, ctx: ToolContext, client=None,
         # already wrote; `finalise` reads it at the end (design.md:539).
         out["summary"] = result.text
     return out
+
+
+def _task_budget(state: AgentState, ctx: ToolContext) -> int:
+    """The token countdown for this run, derived rather than configured.
+
+    `max(agent_min_tokens, task.max_tokens)`. `max_tokens` is the ceiling
+    §6.1's clamp snapshotted at submit, so the budget the model paces against
+    is the budget the user can actually afford -- no second setting to keep in
+    step with the cap. `agent_min_tokens` is already 20,000, which is exactly
+    the API's minimum, so the floor we refuse below is the smallest budget
+    expressible and no new setting is needed.
+
+    Read from the SNAPSHOT on every call, and that is what makes it stable:
+    the column cannot move while the run is in flight, so every request in a
+    turn carries the same total. It must. The value is part of the rendered
+    prompt, so decrementing it per request would change the bytes the cached
+    prefix sits behind and cost a cache hit on every turn after the first --
+    silently, the same hazard as interpolating the clock into a frozen system
+    prompt. The server tracks the countdown; we state the total and leave it.
+    """
+    with ctx.session() as session:
+        task = session.get(AgentTask, state["task_id"])
+        if task is None:
+            raise ToolError("This agent task no longer exists.")
+        return max(ctx.settings.agent_min_tokens, task.max_tokens)
 
 
 def _flush(state: AgentState) -> list[dict]:

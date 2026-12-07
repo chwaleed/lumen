@@ -128,8 +128,13 @@ class TestCallModel:
         # thinking plus text together, and because this phase skips streaming
         # the SDK raises on a non-streaming request it estimates will exceed
         # ~10 minutes. That belongs in the settings comment, not here.
-        # Compaction is the reason this goes through the beta namespace at all.
-        assert sent["betas"] == ["compact-2026-01-12"]
+        # Compaction is the reason this goes through the beta namespace at all;
+        # the task budget rides alongside it. BOTH, as a set: they are
+        # independent flags and dropping either is silent -- without the
+        # compaction flag the server ignores `context_management`, and without
+        # the budget flag it ignores `output_config.task_budget`.
+        assert set(sent["betas"]) == {
+            "compact-2026-01-12", "task-budgets-2026-03-13"}
         assert sent["context_management"] == {
             "edits": [{"type": "compact_20260112"}]
         }
