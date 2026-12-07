@@ -286,41 +286,133 @@ test.describe("agent panel @backend", () => {
     await expect(review).toBeVisible();
     await expect(panel.getByText("Awaiting review")).toBeVisible();
 
-    // Accept-all is the default action, with per-file accept and reject beside
-    // every row for the runs that are not accepted whole.
+    // Accept-all is still the default action. Every changed file is listed, but
+    // only one is open at a time: the first still awaiting approval.
     await expect(review.getByRole("button", { name: "Accept all" })).toBeVisible();
     const rows = review.locator("[data-agent-file]");
     await expect(rows).toHaveCount(3);
-    await expect(rows.nth(0).getByRole("button", { name: "Accept" })).toBeEnabled();
-    await expect(rows.nth(0).getByRole("button", { name: "Reject" })).toBeEnabled();
+    await expect(review).toContainText("3 files left to review");
 
-    // Drift is a warning, not a blocker: the row says so and Accept still works.
-    await expect(rows.nth(1)).toContainText("a file the agent read has changed");
-    await expect(rows.nth(1).getByRole("button", { name: "Accept" })).toBeEnabled();
+    const open = review.locator("[data-agent-file-focused]");
+    await expect(open).toHaveAttribute("data-agent-file", "chapters/intro.tex");
+    await expect(open.getByRole("button", { name: "Accept" })).toBeEnabled();
+    await expect(open.getByRole("button", { name: "Reject" })).toBeEnabled();
 
-    // A conflicted file is called out rather than hidden, and its own Accept is
-    // disabled because the server would refuse it.
-    await expect(rows.nth(2)).toContainText("Conflicted");
-    await expect(rows.nth(2).getByRole("button", { name: "Accept" })).toBeDisabled();
+    // The queue carries exactly one set of file actions, so there is nothing to
+    // hunt through and nothing to mis-click.
+    await expect(review.getByRole("button", { name: "Accept", exact: true })).toHaveCount(1);
+    // A conflict is badged even while collapsed: it is the one flag that
+    // changes what the user can do with the file.
+    await expect(rows.nth(2)).toContainText("conflict");
 
     // The expiry is surfaced so the sweeper's auto-reject is not a surprise.
     await expect(review).toContainText("rejected automatically after");
-    await proof("per-file diff awaiting review");
+    await proof("first file open, the rest queued");
 
-    // Per-file accept leaves the others pending.
-    await rows.nth(0).getByRole("button", { name: "Accept" }).click();
+    // Accepting hands the review straight to the next pending file rather than
+    // re-rendering the same list.
+    await open.getByRole("button", { name: "Accept" }).click();
     await expect(rows.nth(0)).toContainText("applied");
-    await expect(rows.nth(1).getByRole("button", { name: "Accept" })).toBeVisible();
+    await expect(open).toHaveAttribute("data-agent-file", "chapters/method.tex");
+    await expect(review).toContainText("2 files left to review");
+
+    // Drift is a warning, not a blocker: now that this file is the open one it
+    // says so, and its Accept still works.
+    await expect(open).toContainText("a file the agent read has changed");
+    await expect(open.getByRole("button", { name: "Accept" })).toBeEnabled();
 
     // After accept, undo is offered while it is still valid.
     const undo = review.getByRole("button", { name: "Undo these changes" });
     await expect(undo).toBeVisible();
-    await proof("one file accepted, undo offered");
+    await proof("one file accepted, review moved on");
 
     await undo.click();
     await expect(review.getByRole("button", { name: "Undo these changes" })).toHaveCount(0);
-    await expect(rows.nth(0).getByRole("button", { name: "Accept" })).toBeVisible();
+    // Everything is pending again, and the user keeps their place in the queue.
+    await expect(rows.nth(0)).not.toContainText("applied");
+    await expect(review).toContainText("3 files left to review");
     await proof("undone, back to pending");
+  });
+
+  /**
+   * The flow the per-file queue exists for: three files, three decisions, no
+   * hunting in between, and a closed-out review at the end rather than a list
+   * with nothing left to do in it.
+   */
+  test("walks the pending files one decision at a time", async ({ page, proof }) => {
+    const world: AgentWorld = {
+      task: task({
+        status: "awaiting_review",
+        iterations_used: 3,
+        summary: "Rewrote the introduction.",
+      }),
+      steps: [step()],
+      files: [
+        file(),
+        file({ path: "chapters/method.tex" }),
+        file({ path: "chapters/results.tex", conflicted: true }),
+      ],
+    };
+    await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+    const review = panel.getByRole("region", { name: "Agent review" });
+    const open = review.locator("[data-agent-file-focused]");
+
+    await expect(open).toHaveAttribute("data-agent-file", "chapters/intro.tex");
+    await open.getByRole("button", { name: "Accept" }).click();
+
+    await expect(open).toHaveAttribute("data-agent-file", "chapters/method.tex");
+    await open.getByRole("button", { name: "Accept" }).click();
+
+    // The conflicted file is last in the queue and cannot be accepted, so the
+    // only way to finish the review is to reject it. Skip is gone with nothing
+    // left to skip to.
+    await expect(open).toHaveAttribute("data-agent-file", "chapters/results.tex");
+    await expect(open.getByRole("button", { name: "Accept" })).toBeDisabled();
+    await expect(open).toContainText("Conflicted");
+    await expect(review.getByRole("button", { name: "Skip" })).toHaveCount(0);
+    await proof("conflicted file last in the queue");
+
+    await open.getByRole("button", { name: "Reject" }).click();
+
+    // Nothing pending means the review is over: the outcome, not an expanded
+    // row with disabled buttons on it.
+    await expect(review).toContainText("Review complete: 2 applied, 1 rejected");
+    await expect(review.locator("[data-agent-file-focused]")).toHaveCount(0);
+    await expect(review.getByRole("button", { name: "Accept all" })).toHaveCount(0);
+    await proof("review closed out");
+  });
+
+  /**
+   * A conflicted file sitting in the middle of a run must not dead-end the
+   * queue: Skip moves past it without rejecting work the user may still want.
+   */
+  test("skips past a conflicted file without deciding it", async ({ page, proof }) => {
+    const world: AgentWorld = {
+      task: task({ status: "awaiting_review", iterations_used: 2 }),
+      steps: [step()],
+      files: [
+        file({ path: "chapters/intro.tex", conflicted: true }),
+        file({ path: "chapters/method.tex" }),
+      ],
+    };
+    await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+    const review = panel.getByRole("region", { name: "Agent review" });
+    const open = review.locator("[data-agent-file-focused]");
+
+    await expect(open).toHaveAttribute("data-agent-file", "chapters/intro.tex");
+    await expect(open.getByRole("button", { name: "Accept" })).toBeDisabled();
+
+    await open.getByRole("button", { name: "Skip" }).click();
+
+    // Past it, with the conflicted file still pending rather than rejected.
+    await expect(open).toHaveAttribute("data-agent-file", "chapters/method.tex");
+    await expect(review.locator("[data-agent-file]").nth(0)).not.toContainText("rejected");
+    await expect(review).toContainText("2 files left to review");
+    await proof("skipped past the conflict");
   });
 
   test("accepts the whole diff in one click", async ({ page, proof }) => {
