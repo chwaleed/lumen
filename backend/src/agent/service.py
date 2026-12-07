@@ -39,6 +39,7 @@ from src.agent.models import (
     TASK_ACTIVE_STATUSES,
     TASK_CANCELLED,
     TASK_TERMINAL_STATUSES,
+    AgentConversation,
     AgentFileEdit,
     AgentQuickEdit,
     AgentStep,
@@ -48,7 +49,13 @@ from src.agent.overlay import overlay_rows
 from src.agent.quick_edit import SelectionTooLarge, max_tokens_for
 from src.agent.quick_edit import quick_edit as run_quick_edit
 from src.agent.replacements import ReplacementError
-from src.agent.schemas import AppliedFile, FileDiff, QuickEditRequest, TaskCreate
+from src.agent.schemas import (
+    AppliedFile,
+    ConversationCreate,
+    FileDiff,
+    QuickEditRequest,
+    TaskCreate,
+)
 from src.auth.models import User
 from src.compiles.models import TERMINAL_STATUSES as COMPILE_TERMINAL
 from src.compiles.models import CompileJob
@@ -108,6 +115,60 @@ def _enqueue(task: AgentTask) -> None:
         logger.exception("could not enqueue agent task %s; left for the sweep", task.id)
 
 
+def create_conversation(
+    session: Session, project: Project, user: User, payload: ConversationCreate
+) -> AgentConversation:
+    """Start a thread. The panel's New chat button, server side.
+
+    Nothing else happens here: a conversation with no messages is exactly what
+    an empty composer is, and the first submit against it is what gives it a
+    first turn. Creating it eagerly rather than on first submit is what lets
+    the panel show the thread before the user has committed to a prompt.
+    """
+    conversation = AgentConversation(
+        project_id=project.id, user_id=user.id, title=payload.title)
+    session.add(conversation)
+    session.commit()
+    session.refresh(conversation)
+    return conversation
+
+
+def list_conversations(
+    session: Session, project: Project
+) -> list[AgentConversation]:
+    """This project's threads, most recently used first.
+
+    By `updated_at` and not `created_at`: this is a recents list, and the
+    thread a user wants to carry on from is the one they last sent a message
+    to, which need not be the newest one they started.
+    """
+    return list(
+        session.exec(
+            select(AgentConversation)
+            .where(AgentConversation.project_id == project.id)
+            .order_by(AgentConversation.updated_at.desc(), AgentConversation.id.desc())
+        ).all()
+    )
+
+
+def get_conversation(
+    session: Session, project: Project, conversation_id: int
+) -> AgentConversation:
+    """One thread of THIS project. 404 for anything else, per ADR 0003.
+
+    Both sides of the check, like `get_task`: existing but belonging to another
+    project is a 404 too. Without that, a submit could attach a run to a thread
+    about a different document and the agent would be replayed a conversation
+    it has no business seeing.
+    """
+    conversation = session.get(AgentConversation, conversation_id)
+    if conversation is None or conversation.project_id != project.id:
+        raise projects_exception(
+            "Agent conversation not found.", http_status.HTTP_404_NOT_FOUND
+        )
+    return conversation
+
+
 def submit_task(
     session: Session,
     project: Project,
@@ -123,7 +184,20 @@ def submit_task(
     budget is a 429: a quota, not a validation error, and answered here rather
     than at claim so that a rejected run says so immediately instead of sitting
     queued looking broken.
+
+    The 409 covers a threaded submit too, deliberately. Review is per message
+    and accepted as you go, so the next message in a thread waits for this one
+    to be settled -- threading adds turns to a conversation, it does not add
+    concurrency to a project.
+
+    `conversation_id` is resolved BEFORE the active check so a request naming
+    someone else's thread is a 404 rather than a 409 about an unrelated run.
     """
+    conversation = (
+        None if payload.conversation_id is None
+        else get_conversation(session, project, payload.conversation_id)
+    )
+
     active = session.exec(
         select(AgentTask).where(
             AgentTask.project_id == project.id,
@@ -152,6 +226,7 @@ def submit_task(
         user_id=user.id,
         prompt=payload.prompt,
         mode=payload.mode,
+        conversation_id=None if conversation is None else conversation.id,
         # Snapshotted, so the limits a run started under cannot move under it.
         # `max_tokens` is the CLAMPED one -- the per-run ceiling is only an
         # upper bound, and the daily cap is what binds (§6.1).
@@ -172,6 +247,14 @@ def submit_task(
             http_status.HTTP_409_CONFLICT,
         ) from None
     session.refresh(task)
+
+    if conversation is not None:
+        # Touched so the recents list orders by USE. Written after the task
+        # commits, so a submit refused by the active check or the unique index
+        # does not move a thread the user never got to send to.
+        conversation.updated_at = utc_now()
+        session.add(conversation)
+        session.commit()
 
     _enqueue(task)
     return task

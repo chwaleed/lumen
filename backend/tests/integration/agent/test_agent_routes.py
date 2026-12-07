@@ -1301,3 +1301,164 @@ class TestQuickEdit:
             if "/agent/quick-edit" in getattr(route, "path", "")
         }
         assert mounted == {("POST", "/projects/{project_id}/agent/quick-edit")}
+
+
+# ---------------------------------------------------------------------------
+# Conversations: create one, list them, continue one.
+# ---------------------------------------------------------------------------
+
+CONVERSATION_ROUTES = [
+    ("POST", {"title": "chapter one"}),
+    ("GET", None),
+]
+
+
+def conversations(client: TestClient, headers: dict[str, str], project_id: int):
+    return client.get(
+        f"/projects/{project_id}/agent/conversations", headers=headers)
+
+
+def new_conversation(
+    client: TestClient, headers: dict[str, str], project_id: int, title="thread"
+):
+    return client.post(
+        f"/projects/{project_id}/agent/conversations",
+        json={"title": title}, headers=headers,
+    )
+
+
+class TestConversations:
+    def test_create_returns_the_conversation(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "threads@example.com")
+        project_id = new_project(client, headers)
+
+        response = new_conversation(client, headers, project_id, "chapter one")
+
+        assert response.status_code == 201, response.text
+        data = response.json()["data"]
+        assert data["title"] == "chapter one"
+        assert data["id"] is not None
+
+    def test_the_list_is_scoped_to_the_project(self, api) -> None:
+        """A thread belongs to one project, like every other agent row.
+
+        The panel asks per project, so a list that leaked another project's
+        threads would offer the user a conversation about a different document.
+        """
+        client, _ = api
+        headers = auth(client, "scoped@example.com")
+        mine = new_project(client, headers, "mine")
+        other = new_project(client, headers, "other")
+        new_conversation(client, headers, mine, "about mine")
+        new_conversation(client, headers, other, "about other")
+
+        titles = [row["title"] for row in conversations(client, headers, mine).json()["data"]]
+
+        assert titles == ["about mine"]
+
+    def test_the_list_is_most_recently_used_first(self, api) -> None:
+        """Recents, not creations: the panel reopens where work left off."""
+        client, _ = api
+        headers = auth(client, "recents@example.com")
+        project_id = new_project(client, headers)
+        first = new_conversation(client, headers, project_id, "first").json()["data"]["id"]
+        new_conversation(client, headers, project_id, "second")
+
+        # Continuing the OLDER thread has to move it to the top.
+        submit(client, headers, project_id, conversation_id=first)
+
+        titles = [row["title"]
+                  for row in conversations(client, headers, project_id).json()["data"]]
+        assert titles == ["first", "second"]
+
+    def test_a_submit_can_continue_a_conversation(self, api) -> None:
+        client, _ = api
+        headers = auth(client, "continue@example.com")
+        project_id = new_project(client, headers)
+        conversation_id = new_conversation(client, headers, project_id).json()["data"]["id"]
+
+        response = submit(client, headers, project_id, conversation_id=conversation_id)
+
+        assert response.status_code == 201, response.text
+        assert response.json()["data"]["conversation_id"] == conversation_id
+        with db() as session:
+            task = session.get(AgentTask, response.json()["data"]["id"])
+            assert task.conversation_id == conversation_id
+
+    def test_a_submit_without_a_conversation_still_works(self, api) -> None:
+        """The unthreaded path stays exactly as it was."""
+        client, _ = api
+        headers = auth(client, "plain@example.com")
+        project_id = new_project(client, headers)
+
+        response = submit(client, headers, project_id)
+
+        assert response.status_code == 201, response.text
+        assert response.json()["data"]["conversation_id"] is None
+
+    def test_another_projects_conversation_is_404(self, api) -> None:
+        """The same two-sided check every task route makes -- ADR 0003.
+
+        Without it, a submit could attach this project's run to a thread about
+        another document and the agent would read a conversation it has no
+        business seeing.
+        """
+        client, _ = api
+        headers = auth(client, "crossthread@example.com")
+        first = new_project(client, headers, "first")
+        second = new_project(client, headers, "second")
+        conversation_id = new_conversation(client, headers, first).json()["data"]["id"]
+
+        response = submit(client, headers, second, conversation_id=conversation_id)
+
+        assert response.status_code == 404, response.text
+
+    def test_continuing_a_thread_with_a_run_active_is_still_409(self, api) -> None:
+        """One active run per project, unchanged.
+
+        The review lifecycle is per message and accepted as you go, so the next
+        message waits for this one to be reviewed. Threading does not relax
+        this and must not: two overlays interleaved on one project is the state
+        the lock exists to prevent.
+        """
+        client, _ = api
+        headers = auth(client, "stilllocked@example.com")
+        project_id = new_project(client, headers)
+        conversation_id = new_conversation(client, headers, project_id).json()["data"]["id"]
+        submit(client, headers, project_id, conversation_id=conversation_id)
+
+        response = submit(client, headers, project_id, conversation_id=conversation_id)
+
+        assert response.status_code == 409, response.text
+
+
+class TestConversationOwnership:
+    def test_every_conversation_route_is_covered(self) -> None:
+        """Two routes; if the surface grows, this list has to too."""
+        from src.main import create_app
+
+        app = create_app(init_db_on_startup=False)
+        mounted = {
+            (method, route.path)
+            for route in app.routes
+            for method in getattr(route, "methods", set())
+            if "/agent/conversations" in getattr(route, "path", "")
+        }
+        assert len(mounted) == len(CONVERSATION_ROUTES) == 2
+
+    @pytest.mark.parametrize("method,body", CONVERSATION_ROUTES, ids=lambda v: str(v))
+    def test_another_users_project_is_404(self, api, method, body) -> None:
+        client, _ = api
+        owner = auth(client, "convowner@example.com")
+        project_id = new_project(client, owner, "owned")
+        new_conversation(client, owner, project_id)
+        stranger = auth(client, "convstranger@example.com")
+
+        response = client.request(
+            method, f"/projects/{project_id}/agent/conversations",
+            json=body, headers=stranger,
+        )
+
+        assert response.status_code == 404, response.text
+        assert response.json()["success"] is False

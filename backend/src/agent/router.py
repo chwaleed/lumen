@@ -1,6 +1,11 @@
-"""The agent routes: ten for a run, and one for a one-shot edit. Thin by
-construction: every one of them resolves the project, calls `service.py`, and
-serialises what comes back.
+"""The agent routes: ten for a run, two for a conversation, and one for a
+one-shot edit. Thin by construction: every one of them resolves the project,
+calls `service.py`, and serialises what comes back.
+
+Continuing a thread is NOT a route of its own -- it is `conversation_id` on
+submit. A second submit endpoint would be a second place for the active-run
+409 and the budget 429 to be enforced, and the one that got forgotten would be
+the way around both.
 
 Every route 404s for another user's project, and the 404 comes from the same
 `get_project_for_user` the rest of the API uses -- ADR 0003, and the reason the
@@ -16,6 +21,8 @@ from src.agent.apply import undo_available
 from src.agent.budget import is_costly
 from src.agent.models import AgentStep, AgentTask
 from src.agent.schemas import (
+    ConversationCreate,
+    ConversationResponse,
     DiffResponse,
     PathSelection,
     QuickEditRequest,
@@ -53,6 +60,7 @@ def _task(session: Session, task: AgentTask, settings: Settings) -> dict:
         status=task.status,
         mode=task.mode,
         prompt=task.prompt,
+        conversation_id=task.conversation_id,
         iterations_used=task.iterations_used,
         max_iterations=task.max_iterations,
         compiles_used=task.compiles_used,
@@ -93,6 +101,47 @@ def _step(step: AgentStep) -> StepResponse:
         duration_ms=step.duration_ms,
         cost_microdollars=step.cost_microdollars,
         created_at=step.created_at,
+    )
+
+
+def _conversation(conversation) -> dict:
+    return ConversationResponse(
+        id=conversation.id,
+        title=conversation.title,
+        created_at=conversation.created_at,
+        updated_at=conversation.updated_at,
+    ).model_dump()
+
+
+@router.post(
+    "/{project_id}/agent/conversations",
+    response_model=ApiResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def post_conversation(
+    project_id: int,
+    payload: ConversationCreate,
+    current_user: CurrentUser,
+    session: DbSession,
+) -> ApiResponse:
+    """Start a thread. The panel's New chat button."""
+    project = get_project_for_user(session, current_user, project_id)
+    conversation = service.create_conversation(
+        session, project, current_user, payload)
+    return ApiResponseBuilder.success(
+        data=_conversation(conversation), message="Agent conversation started."
+    )
+
+
+@router.get("/{project_id}/agent/conversations", response_model=ApiResponse)
+def get_conversations(
+    project_id: int, current_user: CurrentUser, session: DbSession
+) -> ApiResponse:
+    """This project's threads, most recently used first -- the recents list."""
+    project = get_project_for_user(session, current_user, project_id)
+    return ApiResponseBuilder.success(
+        data=[_conversation(row) for row in service.list_conversations(session, project)],
+        message="Agent conversations.",
     )
 
 

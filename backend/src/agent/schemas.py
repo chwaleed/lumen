@@ -24,6 +24,34 @@ class AppliedFile(BaseModel):
     reason: str | None = None
 
 
+class ConversationCreate(BaseModel):
+    """What starting a thread takes: a title, or nothing.
+
+    Optional because the panel's New chat button opens an empty composer before
+    there is anything to name the thread after.
+    """
+
+    # Bounded at the trust boundary and to the column's own width, so an
+    # oversized title is a 422 the user can read rather than a database error.
+    title: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
+    ] | None = None
+
+
+class ConversationResponse(BaseModel):
+    """One thread, as the recents list renders it.
+
+    `updated_at` and not only `created_at`: the list is ordered by when a
+    thread was last used, which is what makes "carry on from it" land on the
+    conversation the user was actually in.
+    """
+
+    id: int
+    title: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
 class TaskCreate(BaseModel):
     """What submit takes. `mode` defaults to review -- an agent that silently
     rewrites a thesis is not a good first impression (§12)."""
@@ -35,6 +63,10 @@ class TaskCreate(BaseModel):
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10_000)
     ]
     mode: Literal["auto", "review"] = MODE_REVIEW
+    # The thread this message continues. Absent means a one-off run that seeds
+    # from its prompt alone -- the behaviour every run had before threading, and
+    # still the behaviour when the panel has no conversation open.
+    conversation_id: int | None = None
 
 
 class QuickEditRequest(BaseModel):
@@ -87,6 +119,9 @@ class TaskResponse(BaseModel):
     status: str
     mode: str
     prompt: str
+    # Which thread this run belongs to, or None for a one-off. The panel needs
+    # it to put the run's messages under the right conversation.
+    conversation_id: int | None
     iterations_used: int
     max_iterations: int
     compiles_used: int
