@@ -246,7 +246,11 @@ class TestSubmit:
         assert data["max_compiles"] == 20
         assert data["max_tokens"] == 200_000
         assert data["tokens_used"] == 0
-        assert data["cost_microdollars"] == 0
+        # Absent, not zero. A user never sees what a run cost, and hiding the
+        # panel's tile while still shipping the figure would leave it one
+        # devtools tab away. `costly` is the whole of what the client is told.
+        assert "cost_microdollars" not in data
+        assert data["costly"] is False
         assert data["undo_available"] is False
         assert enqueued == [(data["id"], user_id("submit@example.com"))]
 
@@ -542,7 +546,9 @@ class TestReads:
         assert step["node"] == "act"
         assert step["tool_name"] == "read_file"
         assert step["duration_ms"] == 2140
-        assert step["cost_microdollars"] == 4200
+        # The price stays server-side -- see the task response above. It is
+        # still recorded on the row and still summed for the daily cap.
+        assert "cost_microdollars" not in step
 
     def test_a_tool_row_carries_a_summary_instead_of_its_payload(self, api) -> None:
         """The blank-row fix: a tool row has a name and now a readable line.
@@ -659,7 +665,9 @@ class TestStepDetail:
         assert step["cache_creation_tokens"] == 10
         assert step["cache_read_tokens"] == 4000
         assert step["output_tokens"] == 120
-        assert step["cost_microdollars"] == 4200
+        # The price stays server-side -- see the task response above. It is
+        # still recorded on the row and still summed for the daily cap.
+        assert "cost_microdollars" not in step
         assert step["payload_pruned"] is False
         assert step["created_at"]
 
@@ -738,7 +746,9 @@ class TestStepDetail:
         # The row and its counters survive the redaction, which is the point of
         # keeping it: the audit trail outlives the file bodies.
         assert step["tool_name"] == "read_file"
-        assert step["cost_microdollars"] == 4200
+        # The price stays server-side -- see the task response above. It is
+        # still recorded on the row and still summed for the daily cap.
+        assert "cost_microdollars" not in step
 
     def test_a_terminal_task_inside_retention_is_not_pruned(self, api) -> None:
         """The flag tracks the sweep's window, not merely "finished"."""

@@ -83,7 +83,6 @@ export type AgentTask = {
   max_compiles: number;
   tokens_used: number;
   max_tokens: number;
-  cost_microdollars: number;
   // The server's judgement that this run has spent a large share of its own
   // budget. A bool and not the share: the API deliberately never sends a
   // figure a user could read as a price.
@@ -115,7 +114,6 @@ export type AgentStep = {
   message: string | null;
   error: string | null;
   duration_ms: number | null;
-  cost_microdollars: number | null;
   created_at: string;
 };
 
@@ -242,16 +240,6 @@ const MAX_CONSECUTIVE_POLL_FAILURES = 4;
 // One page is plenty: a run is capped at 25 iterations of a handful of steps.
 const STEP_PAGE_SIZE = 200;
 
-/** Microdollars as currency, which is the only unit a user can read. */
-export function formatCost(microdollars: number) {
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: 2,
-    // A whole run costs cents, so two decimals would round most steps to $0.00.
-    maximumFractionDigits: microdollars < 1_000_000 ? 4 : 2,
-  }).format(microdollars / 1_000_000);
-}
 
 /** A step duration, short enough to sit at the end of a one-line summary. */
 export function formatDuration(milliseconds: number | null) {

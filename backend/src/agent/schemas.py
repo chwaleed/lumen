@@ -131,7 +131,12 @@ class TaskResponse(BaseModel):
     # four differently is `cost_microdollars`'s job.
     tokens_used: int
     max_tokens: int
-    cost_microdollars: int
+    # No `cost_microdollars`, and none of the three response shapes carries one.
+    # The product decision is that a user never sees what a run cost, and
+    # hiding the tile while still shipping the figure would leave it a devtools
+    # tab away. `costly` is the whole of what the panel is told.
+    # Cost is still recorded per step and per task, and `budget.py` still sums
+    # it for the daily cap -- it just never leaves the server.
     # Whether this run has spent enough of its own ceiling to be worth telling
     # the user about while they can still stop it. A bool and not the share,
     # because a percentage is a price in disguise -- anyone could multiply it
@@ -169,7 +174,6 @@ class StepResponse(BaseModel):
     message: str | None
     error: str | None
     duration_ms: int | None
-    cost_microdollars: int | None
     created_at: datetime
 
 
@@ -199,7 +203,6 @@ class StepDetail(BaseModel):
     cache_creation_tokens: int | None
     cache_read_tokens: int | None
     output_tokens: int | None
-    cost_microdollars: int | None
     payload_pruned: bool
     created_at: datetime
 

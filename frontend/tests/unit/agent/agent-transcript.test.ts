@@ -11,7 +11,6 @@ function step(overrides: Partial<AgentStep> = {}): AgentStep {
     message: null,
     error: null,
     duration_ms: 120,
-    cost_microdollars: 0,
     created_at: "2026-12-02T10:00:00Z",
     ...overrides,
   };

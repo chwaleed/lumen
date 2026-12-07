@@ -7,7 +7,6 @@ import {
   respondWithApi,
 } from "../support/axios-mock";
 import {
-  formatCost,
   formatDuration,
   holdsActiveSlot,
   isInFlight,
@@ -39,7 +38,6 @@ function task(overrides: Partial<AgentTask> = {}): AgentTask {
     max_compiles: 20,
     tokens_used: 0,
     max_tokens: 2_000_000,
-    cost_microdollars: 0,
     costly: false,
     halt_reason: null,
     summary: null,
@@ -62,7 +60,6 @@ function step(overrides: Partial<AgentStep> = {}): AgentStep {
     message: "Reading the file first.",
     error: null,
     duration_ms: 2140,
-    cost_microdollars: 4200,
     created_at: "2026-12-02T10:00:01Z",
     ...overrides,
   };
@@ -136,7 +133,6 @@ describe("useAgentHook", () => {
           status: "awaiting_review",
           iterations_used: 3,
           compiles_used: 1,
-          cost_microdollars: 18811,
           review_expires_at: "2026-12-04T17:38:16Z",
         }),
       },
@@ -166,7 +162,7 @@ describe("useAgentHook", () => {
           status: "completed",
           iterations_used: 4,
           compiles_used: 2,
-          cost_microdollars: 18811,
+          tokens_used: 9400,
         }),
       },
       noSteps(),
@@ -178,7 +174,10 @@ describe("useAgentHook", () => {
     const task_ = useAgentHook.getState().task;
     expect(task_?.iterations_used).toBe(4);
     expect(task_?.compiles_used).toBe(2);
-    expect(formatCost(task_!.cost_microdollars)).toBe("$0.0188");
+    // Was a cost assertion until cost left the wire entirely. `tokens_used`
+    // keeps the test covering a third counter rather than only the two the
+    // panel happens to render side by side.
+    expect(task_?.tokens_used).toBe(9400);
   });
 
   it("stops polling once the run is no longer in flight", async () => {
@@ -926,13 +925,6 @@ describe("useAgentHook", () => {
   });
 
   describe("formatting", () => {
-    it("shows microdollars as currency", () => {
-      // The contract sends `cost_microdollars`; nobody reads microdollars.
-      expect(formatCost(18811)).toBe("$0.0188");
-      expect(formatCost(0)).toBe("$0.00");
-      expect(formatCost(5_000_000)).toBe("$5.00");
-    });
-
     it("shows a step duration at a readable scale", () => {
       expect(formatDuration(740)).toBe("740ms");
       expect(formatDuration(2140)).toBe("2.1s");

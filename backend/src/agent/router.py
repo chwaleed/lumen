@@ -74,7 +74,6 @@ def _task(session: Session, task: AgentTask, settings: Settings) -> dict:
             + task.output_tokens
         ),
         max_tokens=task.max_tokens,
-        cost_microdollars=task.cost_microdollars,
         costly=is_costly(task, settings),
         halt_reason=task.halt_reason,
         summary=task.summary,
@@ -99,7 +98,6 @@ def _step(step: AgentStep) -> StepResponse:
         message=step.message,
         error=step.error,
         duration_ms=step.duration_ms,
-        cost_microdollars=step.cost_microdollars,
         created_at=step.created_at,
     )
 
@@ -265,7 +263,6 @@ def get_task_step(
             cache_creation_tokens=step.cache_creation_tokens,
             cache_read_tokens=step.cache_read_tokens,
             output_tokens=step.output_tokens,
-            cost_microdollars=step.cost_microdollars,
             payload_pruned=service.payloads_pruned(task, settings),
             created_at=step.created_at,
         ).model_dump(),
