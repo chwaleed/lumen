@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import shutil
+
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlmodel import Session, func, select
 
@@ -30,6 +32,10 @@ from src.shared.project_files import (
 )
 
 MANIFEST_NAME = ".lumen-manifest"
+# A work directory is named after what owns it, and the prefix is what tells the
+# two apart: `agent-<task_id>` against a bare `<project_id>`. Written by
+# `work_dir_for_job` and read back by `purge_stale_work_dirs`.
+AGENT_WORK_PREFIX = "agent-"
 # How many queued jobs to consider before giving up on finding one whose owner is
 # under their concurrency limit.
 _CLAIM_CANDIDATES = 50
@@ -171,14 +177,91 @@ def work_dir_for_job(settings: Settings, job: CompileJob) -> Path:
     .aux rather than fighting another run's. One of the four isolation mechanisms
     in docs/features/agent/design.md, none of which is "the code is careful".
 
-    # ponytail: never removed, so a project accumulates one directory per run.
-    # The design says to drop it at terminal status, which is the agent task
-    # lifecycle's job (accept/reject/abort) and not the compile worker's -- the
-    # worker sees jobs and never learns that a task has ended.
+    Which is also why the agent's is the one that grows without bound -- a
+    project reuses its directory for ever, a task gets a new one and never comes
+    back. `purge_stale_work_dirs` is what reaps them.
     """
     if job.agent_task_id is not None:
-        return Path(settings.compile_work_dir) / f"agent-{job.agent_task_id}"
+        return Path(settings.compile_work_dir) / f"{AGENT_WORK_PREFIX}{job.agent_task_id}"
     return Path(settings.compile_work_dir) / str(job.project_id)
+
+
+def purge_stale_work_dirs(
+    session: Session, settings: Settings, now: datetime | None = None
+) -> int:
+    """Delete every work directory whose owner is gone or long finished.
+
+    `work_dir_for_job` creates these and, until this existed, nothing removed
+    one. The growth is not symmetric: a project reuses `<project_id>` on every
+    compile, so those are bounded by the number of projects, while an agent task
+    gets a fresh `agent-<task_id>` and the count rises with every run for ever.
+    Both leak at the far end anyway -- deleting a project or a task orphans its
+    directory with nobody left who could ask for it.
+
+    So the rule is ownership, not age alone. A directory survives while the row
+    that owns it does and is still worth reading from:
+
+    - `<project_id>`: while the project exists. It IS the latexmk cache that
+      makes a rebuild ~7s instead of ~36s (ADR 0010), so an existing project's
+      is never a candidate however old.
+    - `agent-<task_id>`: while the task is non-terminal, or terminal and
+      finished within `agent_step_payload_retention_days`.
+
+    Terminal alone would be too eager. The log endpoint resolves a diagnostic's
+    relative paths against this directory (`compiles/router.py`), so a review the
+    user is still reading needs it -- and the PDF, the log and the synctex were
+    copied into `compile_output_dir` by `_collect_outputs` before the job
+    finished, which is what makes the directory droppable at all.
+
+    The window is the sweeper's own `agent_step_payload_retention_days` rather
+    than a knob of its own: it already means "how long a terminal task's bulk is
+    kept", and a work directory is that task's bulk on disk. One window to tune,
+    and a sweep that nulls the step payloads of a task whose directory it left
+    behind would be the confusing combination.
+
+    Ids are read in one SELECT each and the decision is made in Python, which is
+    safe here for the reason `sweeper.py`'s is not: the thing being changed is
+    the filesystem, not a row, so there is no read-modify-write to race. Two
+    workers purging at once both call `rmtree` on the same doomed directory and
+    `ignore_errors` absorbs the loser.
+
+    Returns the number of directories removed.
+    """
+    root = Path(settings.compile_work_dir)
+    if not root.is_dir():
+        return 0
+
+    from src.agent.models import TASK_TERMINAL_STATUSES, AgentTask
+
+    cutoff = (now or utc_now()) - timedelta(
+        days=settings.agent_step_payload_retention_days
+    )
+    # Let the database do the comparison. On SQLite a `DateTime(timezone=True)`
+    # column comes back naive and comparing it to an aware `now` in Python
+    # raises -- the same trap sweeper.py's module docstring records.
+    live_tasks = set(session.exec(
+        select(AgentTask.id).where(
+            AgentTask.finished_at.is_(None)
+            | (AgentTask.finished_at >= cutoff)
+        )
+    ).all())
+    live_projects = set(session.exec(select(Project.id)).all())
+
+    removed = 0
+    for path in root.iterdir():
+        if not path.is_dir():
+            continue
+        name = path.name
+        if name.startswith(AGENT_WORK_PREFIX):
+            owner, live = name[len(AGENT_WORK_PREFIX):], live_tasks
+        else:
+            owner, live = name, live_projects
+        # Anything this module did not name is somebody else's: leave it.
+        if not owner.isdigit() or int(owner) in live:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        removed += 1
+    return removed
 
 
 def halt_on_error_for(job: CompileJob) -> bool:

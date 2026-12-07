@@ -47,6 +47,75 @@ OP_EDIT = "edit"
 OP_CREATE = "create"
 
 
+class AgentConversation(SQLModel, table=True):
+    """One thread of the MODEL's conversation, continuing across runs.
+
+    A run is a single submit; a conversation is every submit the user made
+    against the same thread. `agent_messages` holds the turns, this row holds
+    the identity the panel's recents list reads and the FK a task points at.
+
+    It is NOT the human transcript. `agent_steps` is that, it belongs to one
+    task, and the two have different lifetimes: steps are kept for the audit
+    trail and redacted after retention, while messages before a stored
+    compaction block are DELETED because the API has already stopped reading
+    them.
+    """
+
+    __tablename__ = "agent_conversations"
+    __table_args__ = (
+        # The recents list's exact shape: this project, newest first.
+        Index("idx_agent_conversations_project_created", "project_id", "created_at"),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(Integer, primary_key=True))
+    project_id: int = Field(sa_column=Column(
+        Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False))
+    user_id: int = Field(sa_column=Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False))
+
+    title: str | None = Field(default=None, sa_column=Column(String(200), nullable=True))
+
+    created_at: datetime = Field(default_factory=utc_now, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()))
+    updated_at: datetime = Field(default_factory=utc_now, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()))
+
+
+class AgentMessage(SQLModel, table=True):
+    """One turn of the model's conversation, stored EXACTLY as the API saw it.
+
+    `content` is the block list dumped verbatim. Never rebuild a message from
+    the blocks this code recognises: compaction state arrives as a block type
+    the SDK may not know, and a reconstruction that keeps only text and
+    tool_use drops it silently -- C5, in a new place. The round trip is pinned
+    by a test for exactly that reason.
+
+    Rows here are deleted once a later message carries a compaction block,
+    because the API ignores everything before one. That is what bounds storage:
+    the compaction trigger, not the length of the conversation.
+    """
+
+    __tablename__ = "agent_messages"
+    __table_args__ = (
+        # One row per position. The conversation is replayed in `seq` order, so
+        # two rows at position N would make what the API sees depend on how the
+        # rows happened to sort.
+        Index("uq_agent_messages_conversation_seq", "conversation_id", "seq",
+              unique=True),
+    )
+
+    id: int | None = Field(default=None, sa_column=Column(Integer, primary_key=True))
+    conversation_id: int = Field(sa_column=Column(
+        Integer, ForeignKey("agent_conversations.id", ondelete="CASCADE"),
+        nullable=False))
+    seq: int = Field(sa_column=Column(Integer, nullable=False))
+    role: str = Field(sa_column=Column(String(20), nullable=False))
+    content: list = Field(sa_column=Column(JSON, nullable=False))
+
+    created_at: datetime = Field(default_factory=utc_now, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()))
+
+
 class AgentTask(SQLModel, table=True):
     """One run. Holds the request, the mode, the ceilings and the totals."""
 
@@ -66,6 +135,17 @@ class AgentTask(SQLModel, table=True):
         Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False))
     user_id: int = Field(sa_column=Column(
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False))
+
+    # NULLABLE, which is what keeps the migration backfill-free: every run that
+    # predates threading stays NULL and seeds from `prompt` exactly as before.
+    #
+    # SET NULL rather than CASCADE on purpose. §6.1's spend cap is a SUM over
+    # `agent_tasks.cost_microdollars`, so cascading would let a user clear a
+    # day's spend by deleting conversations -- the cap walked around by a
+    # delete button. The run's cost history outlives the thread it was part of.
+    conversation_id: int | None = Field(default=None, sa_column=Column(
+        Integer, ForeignKey("agent_conversations.id", ondelete="SET NULL"),
+        nullable=True))
 
     prompt: str = Field(sa_column=Column(Text, nullable=False))
     mode: str = Field(sa_column=Column(String(20), nullable=False))

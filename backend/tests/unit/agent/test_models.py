@@ -10,7 +10,9 @@ from sqlalchemy import inspect
 from sqlmodel import Session
 
 from src.agent.models import (
+    AgentConversation,
     AgentFileEdit,
+    AgentMessage,
     AgentStep,
     AgentTask,
     EDIT_PENDING,
@@ -92,6 +94,63 @@ def test_one_overlay_row_per_task_and_path(agent_settings: Settings) -> None:
             task_id=task.id, path="main.tex", op=OP_EDIT,
             edits=[], preview_content="y", status=EDIT_PENDING,
         ))
+        with pytest.raises(Exception):
+            session.commit()
+
+
+def test_migration_creates_the_conversation_tables(agent_settings: Settings) -> None:
+    names = set(inspect(get_engine(agent_settings)).get_table_names())
+    assert {"agent_conversations", "agent_messages"} <= names
+
+
+def test_a_task_carries_a_nullable_conversation(agent_settings: Settings) -> None:
+    """The FK is NULLABLE, which is what makes the migration backfill-free.
+
+    Every `agent_tasks` row that existed before threading stays NULL and keeps
+    today's behaviour -- `run_task` seeds from the prompt. A NOT NULL column
+    here would mean inventing a conversation for every historical run.
+    """
+    engine = get_engine(agent_settings)
+    with Session(engine) as session:
+        user_id, project_id = _seed_owner(session)
+        task = _task(session, project_id, user_id)
+        assert task.conversation_id is None
+
+        conversation = AgentConversation(project_id=project_id, user_id=user_id)
+        session.add(conversation)
+        session.commit()
+        session.refresh(conversation)
+        task.conversation_id = conversation.id
+        session.add(task)
+        session.commit()
+        session.refresh(task)
+
+        assert task.conversation_id == conversation.id
+
+
+def test_messages_are_unique_on_conversation_and_seq(agent_settings: Settings) -> None:
+    """One row per position in the model's conversation.
+
+    `seq` is the send order, and the whole conversation is replayed from it. Two
+    rows claiming position N would make the replay order undefined, and the
+    message the API sees would depend on how the rows happened to sort.
+    """
+    engine = get_engine(agent_settings)
+    with Session(engine) as session:
+        user_id, project_id = _seed_owner(session)
+        conversation = AgentConversation(project_id=project_id, user_id=user_id)
+        session.add(conversation)
+        session.commit()
+        session.refresh(conversation)
+
+        session.add(AgentMessage(
+            conversation_id=conversation.id, seq=0, role="user",
+            content=[{"type": "text", "text": "hi"}]))
+        session.commit()
+
+        session.add(AgentMessage(
+            conversation_id=conversation.id, seq=0, role="assistant",
+            content=[{"type": "text", "text": "there"}]))
         with pytest.raises(Exception):
             session.commit()
 

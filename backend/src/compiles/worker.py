@@ -25,6 +25,7 @@ from src.compiles.service import (
     materialise_for_job,
     work_dir_for_job,
     project_source_paths,
+    purge_stale_work_dirs,
     reap_stale_jobs,
     resolve_root_tex,
 )
@@ -261,6 +262,14 @@ def main() -> None:  # pragma: no cover - process entrypoint
                 if reaped:
                     logger.warning("reaped %s stale job(s)", reaped)
             job = run_once(settings)
+            if job is not None:
+                # Only after a job: a work directory can appear only because one
+                # ran, so this is rate-matched to the growth and an idle worker
+                # pays nothing for it.
+                with Session(get_engine(settings)) as session:
+                    purged = purge_stale_work_dirs(session, settings)
+                if purged:
+                    logger.info("purged %s stale work dir(s)", purged)
         except Exception:
             logger.exception("compile worker iteration failed")
             job = None
