@@ -27,6 +27,10 @@ function task(id: number, overrides: Record<string, unknown> = {}) {
     status: "completed",
     mode: "review",
     prompt: `run ${id}`,
+    // Both runs are messages in one thread, which is what puts them in the
+    // same transcript and makes switching between them a click on the earlier
+    // message rather than a trip through a separate list.
+    conversation_id: 3,
     iterations_used: 1,
     max_iterations: 25,
     compiles_used: 0,
@@ -174,10 +178,9 @@ async function openPanel(page: Page) {
   return page.getByRole("complementary", { name: "Agent" });
 }
 
-/** Reads an earlier run back through the picker. */
-async function pickRun(panel: ReturnType<Page["getByRole"]>, page: Page, id: number) {
-  await panel.getByRole("button").filter({ hasText: /\d:\d\d/ }).first().click();
-  await page.locator(`[data-agent-run='${id}']`).click();
+/** Opens an earlier message of the thread, which loads its transcript. */
+async function pickRun(panel: ReturnType<Page["getByRole"]>, id: number) {
+  await panel.locator(`[data-agent-message='${id}']`).getByRole("button").click();
 }
 
 async function openToolRow(panel: ReturnType<Page["getByRole"]>) {
@@ -204,7 +207,7 @@ test.describe("agent step detail @backend", () => {
     // Switch only once that poll is genuinely on the wire; otherwise the
     // store's own pre-request guard stops it and there is no race to test.
     await pollSeen;
-    await pickRun(panel, page, PICKED_ID);
+    await pickRun(panel, PICKED_ID);
     const row = await openToolRow(panel);
 
     // The run the user picked, not the one that was polling, and not a

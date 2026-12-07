@@ -22,9 +22,15 @@ const TASK_ID = 11;
 /** The mutable world the stub serves. Tests advance it between polls. */
 type AgentWorld = {
   task: Record<string, unknown> | null;
+  /** The messages before the open one, newest first -- the rest of the thread. */
+  past?: Record<string, unknown>[];
+  /** This project's threads, most recently used first. */
+  conversations?: Record<string, unknown>[];
   steps: Record<string, unknown>[];
   files: Record<string, unknown>[];
 };
+
+const CONVERSATION_ID = 3;
 
 function envelope(data: unknown, message = "ok") {
   return JSON.stringify({ success: true, message, data });
@@ -36,6 +42,7 @@ function task(overrides: Record<string, unknown> = {}) {
     status: "queued",
     mode: "review",
     prompt: "Tighten the introduction.",
+    conversation_id: CONVERSATION_ID,
     iterations_used: 0,
     max_iterations: 25,
     compiles_used: 0,
@@ -70,6 +77,16 @@ function step(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function conversation(overrides: Record<string, unknown> = {}) {
+  return {
+    id: CONVERSATION_ID,
+    title: "Tighten the introduction.",
+    created_at: "2026-12-02T10:00:00Z",
+    updated_at: "2026-12-02T10:05:00Z",
+    ...overrides,
+  };
+}
+
 function file(overrides: Record<string, unknown> = {}) {
   return {
     path: "chapters/intro.tex",
@@ -98,14 +115,33 @@ async function stubAgent(page: Page, world: AgentWorld) {
     const json = (data: unknown) =>
       route.fulfill({ status: 200, contentType: "application/json", body: envelope(data) });
 
+    // The recents list, and the thread a fresh composer starts on its first
+    // message. Checked before the task routes only for readability: the two
+    // paths do not overlap.
+    if (url.pathname.endsWith("/agent/conversations")) {
+      if (method === "POST") {
+        const body = route.request().postDataJSON() as { title?: string };
+        const started = conversation({ title: body.title ?? null });
+        world.conversations = [started, ...(world.conversations ?? [])];
+        return json(started);
+      }
+      return json(world.conversations ?? []);
+    }
+
     if (url.pathname.endsWith("/agent/tasks")) {
       if (method === "POST") {
         const body = route.request().postDataJSON() as Record<string, unknown>;
         submitted.push(body);
-        world.task = task({ status: "queued", prompt: body.prompt, mode: body.mode });
+        world.task = task({
+          status: "queued",
+          prompt: body.prompt,
+          mode: body.mode,
+          conversation_id: body.conversation_id,
+        });
         return json(world.task);
       }
-      return json(world.task ? [world.task] : []);
+      // Newest first, the open message ahead of the rest of its thread.
+      return json([...(world.task ? [world.task] : []), ...(world.past ?? [])]);
     }
 
     // The poll endpoint, and what every accept/reject/undo re-reads afterwards.
@@ -467,10 +503,105 @@ test.describe("agent panel @backend", () => {
     await panel.getByRole("button", { name: "Start agent" }).click();
 
     await expect(panel.getByText("Queued")).toBeVisible();
+    // The thread came first and the message names it: continuing a
+    // conversation is this field, never a route of its own.
     expect(submitted[0]).toEqual({
       prompt: "Fix every undefined reference.",
       mode: "auto",
+      conversation_id: CONVERSATION_ID,
     });
+  });
+
+  /**
+   * The point of threading: a second message lands in the same conversation,
+   * and the whole thread reads as one transcript when it is reopened.
+   */
+  test("carries a thread on and reopens it from recents", async ({ page, proof }) => {
+    const world: AgentWorld = {
+      task: task({
+        id: 12,
+        status: "completed",
+        prompt: "Now tighten the method.",
+        summary: "Tightened the method.",
+      }),
+      past: [
+        task({
+          id: 9,
+          status: "completed",
+          prompt: "Tighten the introduction.",
+          summary: "Rewrote the introduction.",
+        }),
+      ],
+      conversations: [conversation()],
+      steps: [step()],
+      files: [],
+    };
+    const submitted = await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+
+    // Arriving is a fresh composer even though this project has a thread: the
+    // last thing you asked for is rarely the next thing you want to look at.
+    await expect(panel.getByText("Ask the agent to change this project")).toBeVisible();
+    await proof("fresh composer with recents above it");
+
+    await panel.getByRole("button", { name: /Recent chats/ }).click();
+    await page.locator("[data-agent-conversation='3']").click();
+
+    // One continuous transcript: the earlier message and what came of it, then
+    // the newest message with its steps open.
+    const thread = panel.getByLabel("Agent conversation");
+    await expect(thread).toContainText("Tighten the introduction.");
+    await expect(thread).toContainText("Rewrote the introduction.");
+    await expect(thread).toContainText("Now tighten the method.");
+    await expect(thread).toContainText("Reading chapters/intro.tex first.");
+    // Only the open message carries its transcript; the earlier one offers it.
+    await expect(panel.locator("[data-agent-message='9']")).toBeVisible();
+    await proof("thread reopened from recents");
+
+    // Carrying on: the next message continues this thread rather than starting
+    // another, which is what keeps the agent's memory of the first one.
+    await panel.getByLabel("Agent prompt").fill("And the results chapter.");
+    await panel.getByRole("button", { name: "Start agent" }).click();
+
+    await expect(panel.getByText("Queued")).toBeVisible();
+    expect(submitted[0]).toEqual({
+      prompt: "And the results chapter.",
+      mode: "review",
+      conversation_id: CONVERSATION_ID,
+    });
+    // One active run per project still holds, so nothing may move off it until
+    // this message is settled.
+    await expect(panel.getByRole("button", { name: /New chat/ })).toBeDisabled();
+    await proof("second message in the same thread");
+  });
+
+  test("starts over on New chat without losing the thread behind it", async ({ page, proof }) => {
+    const world: AgentWorld = {
+      task: task({ id: 12, status: "completed", summary: "Rewrote the introduction." }),
+      conversations: [conversation()],
+      steps: [step()],
+      files: [],
+    };
+    await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+    await panel.getByRole("button", { name: /Recent chats/ }).click();
+    await page.locator("[data-agent-conversation='3']").click();
+    await expect(panel.getByLabel("Agent conversation")).toContainText(
+      "Tighten the introduction."
+    );
+
+    await panel.getByRole("button", { name: /New chat/ }).click();
+
+    // An empty composer, and no request made: the thread itself is created by
+    // the first message, so a New chat nobody sends to leaves nothing behind.
+    await expect(panel.getByLabel("Agent conversation")).toHaveCount(0);
+    await expect(panel.getByLabel("Agent prompt")).toHaveValue("");
+    await expect(panel.getByText("Ask the agent to change this project")).toBeVisible();
+    // Recents still has the thread that was just left.
+    await expect(panel.getByRole("button", { name: /Recent chats/ })).toBeVisible();
+    await proof("new chat with the old thread still in recents");
   });
 
   /**

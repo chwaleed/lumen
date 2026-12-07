@@ -52,9 +52,13 @@ function envelope(data: unknown) {
 async function stubFinishedRun(page: Page) {
   const task = {
     id: TASK_ID,
-    status: "completed",
+    // Awaiting review, not completed: a settled run is left for recents now,
+    // and this spec needs its message on screen without a click first.
+    status: "awaiting_review",
     mode: "review",
     prompt: "Rename the introduction.",
+    // A one-off run, so the panel shows it as a thread of one message.
+    conversation_id: null,
     iterations_used: 1,
     max_iterations: 25,
     compiles_used: 0,
@@ -76,8 +80,14 @@ async function stubFinishedRun(page: Page) {
     const json = (data: unknown) =>
       route.fulfill({ status: 200, contentType: "application/json", body: envelope(data) });
 
+    if (url.pathname.endsWith("/agent/conversations")) {
+      return json([]);
+    }
     if (url.pathname.endsWith("/agent/tasks")) {
       return json([task]);
+    }
+    if (url.pathname.endsWith("/diff")) {
+      return json({ files: [] });
     }
     if (url.pathname.endsWith("/steps")) {
       // `offset` has to be honoured, not ignored: the store appends what it
