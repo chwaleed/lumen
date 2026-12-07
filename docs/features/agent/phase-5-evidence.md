@@ -532,10 +532,13 @@ Explicitly, so nobody reads a gap as a pass.
 8. **A conflicted accept against a concurrent human edit.** `conflicted: false`
    is all that was observed; `conflicted: true` on a real moved base is untested
    live.
-9. **E11 end to end through the browser.** A finished run has still never been
-   watched through the panel. Everything in this document was driven over HTTP
-   and SQL, so the panel's rendering of a `max_iterations:` halt, of an expired
-   review, or of a recovered run is unverified.
+9. **E11 end to end through the browser.** PARTLY CLOSED -- task 30 was
+   watched through the panel after the fact (see Resolution): the run picker,
+   the totals, the folded tool groups and the markdown summary all rendered
+   from real data. What remains unverified is the panel's rendering of the
+   UNHAPPY endings specifically: a `max_iterations:` halt, an expired review,
+   and a recovered run. Everything else in this document was driven over HTTP
+   and SQL.
 10. **`undo` on an `op=create` row.** Only an `op=edit` undo was driven; the
     create branch deletes a `FileEntry` and is the riskier half.
 11. **Multi-user and multi-worker behaviour.** `partition_concurrency` (D5) and
