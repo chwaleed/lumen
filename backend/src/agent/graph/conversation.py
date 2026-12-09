@@ -132,21 +132,47 @@ def _summarised_compaction(content: list) -> bool:
 
 
 def _replayable(messages: list[dict]) -> list[dict]:
-    """`messages` with a trailing unanswered assistant turn removed.
+    """`messages` with every unanswered `tool_use` block removed.
 
-    Only the LAST turn can be unanswered: `plan` appends the flushed
-    `tool_result` turn and the assistant turn in one update, so a crash leaves
-    the assistant turn with nothing after it. Checking only the tail therefore
-    covers it, and checking more would risk dropping a turn the next message
-    does answer.
+    EVERY turn, not just the last. The earlier version checked only the tail,
+    reasoning that `plan` writes the flushed `tool_result` turn and the
+    assistant turn together so a crash can only orphan the final one. That is
+    true at the moment of the crash -- and stops being true the instant the
+    user sends another message, which appends a turn AFTER the orphan and
+    leaves it stranded mid-conversation for ever. Live conversations 13 and 14
+    each carried one (at messages 7 and 25), and every later request 400'd with
+    "`tool_use` ids were found without `tool_result` blocks immediately after".
+
+    The blocks go, not the turn: an assistant turn usually carries text beside
+    its calls, and dropping the lot would throw away what the model said. A
+    turn left with no content at all is dropped, because an empty one is not a
+    message the API will take.
     """
-    if not messages:
-        return messages
-    last = messages[-1]
-    if last["role"] != "assistant":
-        return messages
-    has_tool_use = any(
-        isinstance(block, dict) and block.get("type") == "tool_use"
-        for block in last["content"] or ()
-    )
-    return messages[:-1] if has_tool_use else messages
+    kept: list[dict] = []
+    for index, message in enumerate(messages):
+        content = message.get("content") or ()
+        if message.get("role") != "assistant" or not isinstance(content, list):
+            kept.append(message)
+            continue
+
+        following = messages[index + 1] if index + 1 < len(messages) else None
+        answered = {
+            block.get("tool_use_id")
+            for block in (following or {}).get("content") or ()
+            if isinstance(block, dict) and block.get("type") == "tool_result"
+        }
+        surviving = [
+            block
+            for block in content
+            if not (
+                isinstance(block, dict)
+                and block.get("type") == "tool_use"
+                and block.get("id") not in answered
+            )
+        ]
+        if len(surviving) == len(content):
+            kept.append(message)
+        elif surviving:
+            kept.append({**message, "content": surviving})
+        # else: nothing left to say, so the turn goes entirely.
+    return kept

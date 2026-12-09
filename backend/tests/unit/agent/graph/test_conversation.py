@@ -20,6 +20,7 @@ from anthropic.types.beta import BetaCompactionBlock
 from sqlmodel import Session, select
 
 from src.agent.graph.conversation import (
+    _replayable,
     append_messages,
     load_messages,
     prune_compacted,
@@ -442,3 +443,69 @@ def test_a_dangling_tool_use_turn_is_not_replayed(conversation) -> None:
         loaded = load_messages(session, conversation_id)
 
     assert [turn["role"] for turn in loaded] == ["user"]
+
+
+class TestAnOrphanedToolUseAnywhereIsRemoved:
+    """The 400 that killed live conversations 13 and 14.
+
+    A crashed run leaves an assistant turn whose `tool_use` was never
+    answered. That turn is LAST only until the user sends another message --
+    then it is stranded mid-conversation, and every later request fails with
+    "`tool_use` ids were found without `tool_result` blocks immediately
+    after". The real transcripts carried one at messages 7 and 25.
+    """
+
+    def _ids(self, messages):
+        return [
+            block["id"]
+            for message in messages
+            for block in (message.get("content") or ())
+            if isinstance(block, dict) and block.get("type") == "tool_use"
+        ]
+
+    def test_an_orphan_in_the_middle_goes(self) -> None:
+        messages = [
+            {"role": "user", "content": "fix it"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Looking."},
+                {"type": "tool_use", "id": "orphan", "name": "read_file", "input": {}},
+            ]},
+            # The next message is the user's FOLLOW-UP, not the results --
+            # which is exactly how the orphan stops being last.
+            {"role": "user", "content": "actually, do this instead"},
+        ]
+
+        kept = _replayable(messages)
+
+        assert "orphan" not in self._ids(kept)
+        # The prose beside the call survives: dropping the whole turn would
+        # throw away what the model actually said.
+        assert kept[1]["content"] == [{"type": "text", "text": "Looking."}]
+
+    def test_an_answered_call_is_left_alone(self) -> None:
+        # Without this, "remove every tool_use" would pass the test above.
+        messages = [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "answered", "name": "read_file", "input": {}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "answered", "content": "ok"},
+            ]},
+        ]
+
+        assert self._ids(_replayable(messages)) == ["answered"]
+
+    def test_a_turn_of_nothing_but_an_orphan_is_dropped(self) -> None:
+        # Stripping its only block would leave an empty assistant turn, which
+        # the API will not take either.
+        messages = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "orphan", "name": "read_file", "input": {}},
+            ]},
+            {"role": "user", "content": "never mind"},
+        ]
+
+        kept = _replayable(messages)
+
+        assert [m["role"] for m in kept] == ["user", "user"]
