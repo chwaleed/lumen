@@ -21,6 +21,18 @@ import { useProjectEditorHook } from "./use-project-editor-hook";
 
 export type AgentMode = "review" | "auto";
 
+/**
+ * Which model answers one message.
+ *
+ * Mirrors `ModelName` in `backend/src/agent/catalog.py`, which is the table
+ * that decides what each model costs and which optional request fields it
+ * accepts. A value not in that table is a 422 at submit, so this union is the
+ * same three strings -- spelled out rather than fetched, because the catalog
+ * has no HTTP route and a picker that cannot render until a request lands is
+ * worse than one that ships the list it was built against.
+ */
+export type AgentModel = "claude-opus-5" | "claude-sonnet-5" | "claude-haiku-4-5";
+
 export type AgentTaskStatus =
   | "queued"
   | "running"
@@ -73,6 +85,10 @@ export type AgentTask = {
   id: number;
   status: AgentTaskStatus;
   mode: AgentMode;
+  // The model this run actually used, echoed back by the server. Read off the
+  // ROW and not off the picker: the picker moves between messages, so a
+  // thread holds messages of several models at once.
+  model: AgentModel;
   prompt: string;
   // The thread this run is a message in, or null for a one-off seeded from its
   // prompt alone. The panel groups a conversation's transcript by it.
@@ -393,6 +409,10 @@ export function activityLine(
 type AgentState = {
   prompt: string;
   mode: AgentMode;
+  // Which model the NEXT message goes to. Per message, not per thread: a
+  // follow-up question is often worth a cheaper model than the work that
+  // prompted it, and the server stores the choice on each run's own row.
+  model: AgentModel;
   task: AgentTask | null;
   // This project's runs, newest first. Every message of every thread: the open
   // conversation's transcript is these filtered by `conversationId`, which is
@@ -419,6 +439,7 @@ type AgentState = {
   busy: boolean;
   setPrompt: (prompt: string) => void;
   setMode: (mode: AgentMode) => void;
+  setModel: (model: AgentModel) => void;
   submit: (projectId: string) => Promise<void>;
   resume: (projectId: string, taskId: number) => Promise<void>;
   loadLatest: (projectId: string) => Promise<void>;
@@ -439,6 +460,11 @@ const INITIAL = {
   // Review, not auto: an agent that silently rewrites a thesis is not a good
   // first impression (design.md §12).
   mode: "review" as AgentMode,
+  // The capable one by default. A picker's default is what most messages
+  // actually run on, and quietly starting people on the cheapest model would
+  // make the agent look worse than it is; trading down is the user's call.
+  // Kept in step with `DEFAULT_MODEL` in the backend catalog.
+  model: "claude-opus-5" as AgentModel,
   task: null,
   tasks: [],
   conversations: [],
@@ -463,6 +489,7 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
 
   setPrompt: (prompt) => set({ prompt }),
   setMode: (mode) => set({ mode }),
+  setModel: (model) => set({ model }),
 
   submit: async (projectId) => {
     const prompt = get().prompt.trim();
@@ -493,7 +520,12 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
       method: "POST",
       // Continuing a thread is this field and not a route of its own, so the
       // active-run 409 and the budget 429 keep being enforced in one place.
-      body: { prompt, mode: get().mode, conversation_id: conversationId },
+      body: {
+        prompt,
+        mode: get().mode,
+        model: get().model,
+        conversation_id: conversationId,
+      },
     });
 
     if (!payload.success || !payload.data) {
@@ -807,6 +839,12 @@ async function openTask(projectId: string, task: AgentTask, set: SetState, get: 
     files: [],
     message: null,
     mode: task.mode,
+    // The model follows the same rule as the mode: reopening a message puts
+    // the composer back in the state that message was sent in, so a follow-up
+    // continues on the model the thread was last using rather than silently
+    // jumping back to the default -- which, mid-thread, would also drop the
+    // prompt cache the previous turns had built up.
+    model: task.model,
   });
   await loadThreadSteps(projectId, task, set, get);
 

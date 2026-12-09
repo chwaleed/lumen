@@ -37,6 +37,7 @@ const STATUS_LABELS: Record<AgentTaskStatus, string> = {
 export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
   const prompt = useAgentHook((state) => state.prompt);
   const mode = useAgentHook((state) => state.mode);
+  const model = useAgentHook((state) => state.model);
   const task = useAgentHook((state) => state.task);
   const tasks = useAgentHook((state) => state.tasks);
   const conversations = useAgentHook((state) => state.conversations);
@@ -49,6 +50,7 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
 
   const setPrompt = useAgentHook((state) => state.setPrompt);
   const setMode = useAgentHook((state) => state.setMode);
+  const setModel = useAgentHook((state) => state.setModel);
   const submit = useAgentHook((state) => state.submit);
   const cancel = useAgentHook((state) => state.cancel);
   const accept = useAgentHook((state) => state.accept);
@@ -241,10 +243,12 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
       <AgentPromptForm
         prompt={prompt}
         mode={mode}
+        model={model}
         inFlight={inFlight}
         disabled={busy}
         onPromptChange={setPrompt}
         onModeChange={setMode}
+        onModelChange={setModel}
         onSubmit={() => void submit(projectId)}
         onCancel={() => void cancel(projectId)}
       />
