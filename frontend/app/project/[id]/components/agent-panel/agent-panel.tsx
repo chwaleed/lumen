@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { MessageSquarePlus, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -68,6 +68,42 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
     void loadConversations(projectId);
   }, [loadLatest, loadConversations, projectId]);
 
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // Whether the user is reading the newest end of the thread. Scrolling up is
+  // the one thing the panel must not fight: an auto-scroll that yanks someone
+  // out of the exchange they went back to read is worse than none at all.
+  const [atBottom, setAtBottom] = useState(true);
+
+  useEffect(() => {
+    const viewport = scrollRef.current?.querySelector<HTMLElement>(
+      "[data-slot=scroll-area-viewport]"
+    );
+    if (!viewport) {
+      return;
+    }
+    const onScroll = () => {
+      const slack = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+      setAtBottom(slack < 48);
+    };
+    viewport.addEventListener("scroll", onScroll, { passive: true });
+    return () => viewport.removeEventListener("scroll", onScroll);
+  }, []);
+
+  // Newest at the bottom as each step lands, on every render rather than on a
+  // dependency list: a step's own text arriving is a content change the store
+  // reports as the same `steps` reference.
+  useEffect(() => {
+    if (!atBottom) {
+      return;
+    }
+    const viewport = scrollRef.current?.querySelector<HTMLElement>(
+      "[data-slot=scroll-area-viewport]"
+    );
+    if (viewport) {
+      viewport.scrollTop = viewport.scrollHeight;
+    }
+  });
+
   const inFlight = Boolean(task && isInFlight(task.status));
   const showReview = Boolean(task && (files.length > 0 || task.undo_available));
 
@@ -133,7 +169,9 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
         </div>
       ) : null}
 
-      <ScrollArea className="min-h-0 flex-1">
+      {/* The thread scrolls, the composer stays pinned below it: a follow-up is
+          always one click away, however long the conversation gets. */}
+      <ScrollArea ref={scrollRef} className="min-h-0 flex-1">
         <div className="space-y-3 p-3">
           {message ? (
             <p
