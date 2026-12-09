@@ -14,6 +14,8 @@ import type { FileNode, PendingCreateEntry } from "./types";
 
 type SidebarFilesTabProps = {
   files: FileNode[];
+  /** The open file, so the tree can mark it. */
+  activeFileId: string | null;
   projectName: string;
   editingNodeId: string | null;
   editName: string;
@@ -46,6 +48,7 @@ type SidebarFilesTabProps = {
 
 export function SidebarFilesTab({
   files,
+  activeFileId,
   projectName,
   editingNodeId,
   editName,
@@ -218,6 +221,7 @@ export function SidebarFilesTab({
           {pendingCreateEntry?.parentId === "root" && pendingCreateEntry.type === "folder" ? renderCreateInput(0) : null}
           {rootFolders.map((node) => (
             <SidebarTreeNode
+              activeFileId={activeFileId}
               key={node.id}
               node={node}
               level={0}
@@ -245,6 +249,7 @@ export function SidebarFilesTab({
           {pendingCreateEntry?.parentId === "root" && pendingCreateEntry.type === "file" ? renderCreateInput(0) : null}
           {rootFiles.map((node) => (
             <SidebarTreeNode
+              activeFileId={activeFileId}
               key={node.id}
               node={node}
               level={0}

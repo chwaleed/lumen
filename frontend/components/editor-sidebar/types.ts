@@ -11,6 +11,13 @@ export type SidebarProps = {
   projectName: string;
   files: FileNode[];
   /**
+   * The file the editor is showing, so the tree can mark it.
+   *
+   * Passed in rather than read from the store: nothing under `components/` is
+   * allowed to import the project route's hook, and this sidebar is shared.
+   */
+  activeFileId: string | null;
+  /**
    * The "ai" tab's body. Passed in because the agent panel is page-specific
    * (it sits on the project route's store) and this sidebar is shared.
    */

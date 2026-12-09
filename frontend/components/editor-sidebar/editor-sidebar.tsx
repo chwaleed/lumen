@@ -13,6 +13,7 @@ export function EditorSidebar({
   sidebarOpen,
   layout = "overlay",
   projectName,
+  activeFileId,
   files: incomingFiles,
   aiTab,
   setSidebarOpen,
@@ -205,6 +206,7 @@ export function EditorSidebar({
       {activeSidebarTab === "files" ? (
         <SidebarFilesTab
           files={files}
+          activeFileId={activeFileId}
           projectName={resolvedProjectName}
           editingNodeId={editingNodeId}
           editName={editName}

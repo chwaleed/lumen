@@ -12,6 +12,8 @@ import {
 import { FileNode, PendingCreateEntry } from "./types";
 
 type SidebarTreeNodeProps = {
+  /** The file the editor is showing, or null. Marks one row in the tree. */
+  activeFileId: string | null;
   node: FileNode;
   level: number;
   editingNodeId: string | null;
@@ -46,6 +48,7 @@ function renderFileIcon(name: string) {
 }
 
 export function SidebarTreeNode({
+  activeFileId,
   node,
   level,
   editingNodeId,
@@ -73,11 +76,16 @@ export function SidebarTreeNode({
   const isFolderDropTarget = node.type === "folder" && dropTargetId === node.id && draggedNodeId !== node.id;
   const childFolders = (node.children ?? []).filter((childNode) => childNode.type === "folder");
   const childFiles = (node.children ?? []).filter((childNode) => childNode.type === "file");
+  // Only a file can be the open one. A folder sharing an id with the active
+  // file is impossible today, but testing the type keeps it that way.
+  const isOpenFile = node.type === "file" && node.id === activeFileId;
 
   return (
     <div>
       <div
-        className={`flex items-center justify-between rounded-md py-1.5 text-sm hover:bg-muted group ${
+        className={`flex items-center justify-between rounded-md py-1.5 text-sm hover:bg-muted/60 group ${
+          isOpenFile ? "bg-muted font-medium text-foreground" : ""
+        } ${
           isDragging ? "opacity-50" : ""
         } ${isFolderDropTarget ? "bg-primary/10 ring-1 ring-primary/40" : ""}`}
         style={{ paddingLeft: `${paddingLeft}px`, paddingRight: "8px" }}
@@ -230,6 +238,7 @@ export function SidebarTreeNode({
             : null}
           {childFolders.map((childNode) => (
             <SidebarTreeNode
+              activeFileId={activeFileId}
               key={childNode.id}
               node={childNode}
               level={level + 1}
@@ -259,6 +268,7 @@ export function SidebarTreeNode({
             : null}
           {childFiles.map((childNode) => (
             <SidebarTreeNode
+              activeFileId={activeFileId}
               key={childNode.id}
               node={childNode}
               level={level + 1}

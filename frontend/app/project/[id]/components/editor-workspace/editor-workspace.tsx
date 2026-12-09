@@ -88,6 +88,7 @@ export function EditorWorkspace({ projectId }: EditorWorkspaceProps) {
   // small screens where there is no room to take width from anything.
   const sidebar = (
     <EditorSidebar
+      activeFileId={activeFileId}
       layout={isMobile ? "overlay" : "docked"}
         activeSidebarTab={activeSidebarTab}
         sidebarOpen={sidebarOpen}
