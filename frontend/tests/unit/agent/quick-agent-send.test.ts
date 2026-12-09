@@ -49,6 +49,7 @@ function task(overrides: Partial<AgentTask> = {}): AgentTask {
     id: 11,
     status: "queued",
     mode: "review",
+    model: "claude-opus-5",
     prompt: "Tighten chapter 2.",
     conversation_id: 3,
     iterations_used: 0,
@@ -132,6 +133,7 @@ describe("quickSendToAgent", () => {
     expect(submittedBody()).toEqual({
       prompt: "Tighten chapter 2.",
       mode: "review",
+      model: "claude-opus-5",
       conversation_id: 3,
     });
     expect(agent().task?.id).toBe(11);
@@ -168,6 +170,7 @@ describe("quickSendToAgent", () => {
     expect(submittedBody()).toEqual({
       prompt: "Fix every undefined reference.",
       mode: "auto",
+      model: "claude-opus-5",
       conversation_id: 3,
     });
   });
@@ -198,6 +201,7 @@ describe("quickSendToAgent", () => {
     expect(submittedBody()).toEqual({
       prompt: "Add a results table.",
       mode: "review",
+      model: "claude-opus-5",
       conversation_id: 3,
     });
     expect(editor().activeSidebarTab).toBe("ai");

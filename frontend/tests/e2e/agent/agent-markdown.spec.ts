@@ -56,6 +56,7 @@ async function stubFinishedRun(page: Page) {
     // and this spec needs its message on screen without a click first.
     status: "awaiting_review",
     mode: "review",
+    model: "claude-opus-5",
     prompt: "Rename the introduction.",
     // A one-off run, so the panel shows it as a thread of one message.
     conversation_id: null,

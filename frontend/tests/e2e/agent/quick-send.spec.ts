@@ -22,6 +22,7 @@ function task(overrides: Record<string, unknown> = {}) {
     id: 11,
     status: "running",
     mode: "review",
+    model: "claude-opus-5",
     prompt: "Tighten the introduction.",
     conversation_id: CONVERSATION_ID,
     iterations_used: 1,
@@ -146,6 +147,7 @@ test.describe("floating ai chat @backend", () => {
     expect(submitted[0]).toEqual({
       prompt: "Tighten the introduction.",
       mode: "review",
+      model: "claude-opus-5",
       conversation_id: CONVERSATION_ID,
     });
 

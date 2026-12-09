@@ -25,6 +25,7 @@ function task(id: number, overrides: Record<string, unknown> = {}) {
     id,
     status: "completed",
     mode: "review",
+    model: "claude-opus-5",
     prompt: `run ${id}`,
     // Both runs are messages in one thread, which is what puts them in the
     // same transcript and makes switching between them a click on the earlier

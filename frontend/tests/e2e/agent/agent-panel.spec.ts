@@ -46,6 +46,7 @@ function task(overrides: Record<string, unknown> = {}) {
     id: TASK_ID,
     status: "queued",
     mode: "review",
+    model: "claude-opus-5",
     prompt: "Tighten the introduction.",
     conversation_id: CONVERSATION_ID,
     iterations_used: 0,
@@ -149,6 +150,7 @@ async function stubAgent(page: Page, world: AgentWorld) {
           status: "queued",
           prompt: body.prompt,
           mode: body.mode,
+          model: body.model,
           conversation_id: body.conversation_id,
         });
         nextTaskId += 1;
@@ -261,13 +263,12 @@ test.describe("agent panel @backend", () => {
 
     const panel = await openPanel(page, projectId);
     await expect(panel.getByLabel("Agent prompt")).toBeVisible();
-    // Review is the default: an agent that silently rewrites a thesis is not a
-    // good first impression.
-    await expect(panel.getByRole("button", { name: "Review" })).toHaveAttribute(
-      "aria-pressed",
-      "true"
-    );
-    await proof("empty agent panel in review mode");
+    // The two inline pickers show the defaults as plain text. "Manual" is the
+    // label; `review` is still the value on the wire. An agent that silently
+    // rewrites a thesis is not a good first impression.
+    await expect(panel.getByLabel("Agent model")).toHaveText(/Opus 5/);
+    await expect(panel.getByLabel("Agent edit mode")).toHaveText(/Manual/);
+    await proof("empty agent panel with model and mode pickers");
 
     await panel.getByLabel("Agent prompt").fill("Tighten the introduction.");
 
@@ -514,7 +515,11 @@ test.describe("agent panel @backend", () => {
     const submitted = await stubAgent(page, world);
 
     const panel = await openPanel(page, projectId);
-    await panel.getByRole("button", { name: "Auto" }).click();
+    // The menu is PORTALED -- it renders outside the 260px sidebar so it
+    // cannot be clipped, which is why the item is found on `page`, not `panel`.
+    await panel.getByLabel("Agent edit mode").click();
+    await page.getByRole("menuitemradio", { name: /Auto/ }).click();
+    await expect(panel.getByLabel("Agent edit mode")).toHaveText(/Auto/);
     await panel.getByLabel("Agent prompt").fill("Fix every undefined reference.");
     await panel.getByRole("button", { name: "Start agent" }).click();
 
@@ -524,8 +529,38 @@ test.describe("agent panel @backend", () => {
     expect(submitted[0]).toEqual({
       prompt: "Fix every undefined reference.",
       mode: "auto",
+      model: "claude-opus-5",
       conversation_id: CONVERSATION_ID,
     });
+  });
+
+  test("sends the chosen model with the prompt", async ({ page, proof }) => {
+    // The whole point of the picker. A model that is shown but not sent looks
+    // identical in the panel, so this asserts the request body.
+    const world: AgentWorld = { task: null, steps: [], files: [] };
+    const submitted = await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+    await panel.getByLabel("Agent model").click();
+    // Portaled, so the menu is not clipped by the sidebar -- which can be
+    // dragged down to 200px, narrower than the menu itself.
+    await expect(page.getByRole("menuitemradio", { name: /Opus 5/ })).toBeVisible();
+    await proof("model picker open");
+
+    await page.getByRole("menuitemradio", { name: /Haiku 4\.5/ }).click();
+    await expect(panel.getByLabel("Agent model")).toHaveText(/Haiku 4\.5/);
+
+    await panel.getByLabel("Agent prompt").fill("Spell-check the abstract.");
+    await panel.getByRole("button", { name: "Start agent" }).click();
+
+    await expect(panel.getByText("Queued")).toBeVisible();
+    expect(submitted[0]).toEqual({
+      prompt: "Spell-check the abstract.",
+      mode: "review",
+      model: "claude-haiku-4-5",
+      conversation_id: CONVERSATION_ID,
+    });
+    await proof("run started on the picked model");
   });
 
   /**
@@ -584,6 +619,7 @@ test.describe("agent panel @backend", () => {
     expect(submitted[0]).toEqual({
       prompt: "And the results chapter.",
       mode: "review",
+      model: "claude-opus-5",
       conversation_id: CONVERSATION_ID,
     });
     // One active run per project still holds, so nothing may move off it until

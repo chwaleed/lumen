@@ -32,6 +32,7 @@ function task(overrides: Partial<AgentTask> = {}): AgentTask {
     id: 11,
     status: "queued",
     mode: "review",
+    model: "claude-opus-5",
     prompt: "Tighten chapter 2.",
     conversation_id: 3,
     iterations_used: 0,
@@ -128,6 +129,49 @@ describe("useAgentHook", () => {
   it("defaults to review mode", () => {
     // An agent that silently rewrites a thesis is not a good first impression.
     expect(useAgentHook.getState().mode).toBe("review");
+  });
+
+  it("defaults to the capable model", () => {
+    // Quietly starting people on the cheapest model would make the agent look
+    // worse than it is. Kept in step with DEFAULT_MODEL in the backend catalog.
+    expect(useAgentHook.getState().model).toBe("claude-opus-5");
+  });
+
+  it("sends the picked model with the message, not the default", async () => {
+    // The whole point of the picker: a value that is stored and then never
+    // sent looks identical in the store and is a silent no-op on the wire.
+    respondInOrderWithApi([
+      startsThread(),
+      { status: 201, success: true, data: task({ model: "claude-haiku-4-5" }) },
+    ]);
+    useAgentHook.setState({ prompt: "Shorten the abstract." });
+
+    useAgentHook.getState().setModel("claude-haiku-4-5");
+    await useAgentHook.getState().submit("7");
+
+    // The message POST, not the thread POST before it or the polls after it.
+    const sent = axiosRequest.mock.calls
+      .map((call) => call?.[0]?.data as Record<string, unknown> | undefined)
+      .find((body) => body?.prompt !== undefined);
+    expect(sent?.model).toBe("claude-haiku-4-5");
+  });
+
+  it("puts the composer back on the model a reopened message used", async () => {
+    // Mid-thread, jumping back to the default would also drop the prompt cache
+    // the previous turns built up -- the switch is not free.
+    respondInOrderWithApi([
+      { status: 200, success: true, data: { steps: [], total: 0 } },
+      { status: 200, success: true, data: { files: [] } },
+    ]);
+    // Reopening goes through the cached task list, so no request is needed to
+    // find the message -- only to fetch the transcript it did not have.
+    useAgentHook.setState({
+      tasks: [task({ status: "completed", conversation_id: 42, model: "claude-sonnet-5" })],
+    });
+
+    await useAgentHook.getState().openConversation("7", 42);
+
+    expect(useAgentHook.getState().model).toBe("claude-sonnet-5");
   });
 
   it("polls a submitted run through to awaiting_review and loads the diff", async () => {
@@ -845,6 +889,7 @@ describe("useAgentHook", () => {
       expect(axiosRequest.mock.calls[0]?.[0]?.data).toEqual({
         prompt: "Now shorten the abstract.",
         mode: "review",
+        model: "claude-opus-5",
         conversation_id: 42,
       });
     });
