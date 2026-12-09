@@ -27,3 +27,6 @@ backend/.m2check.db
 # Playwright's default output when a run starts from the repo root rather than
 # frontend/, where tests/artifacts/ already covers it.
 /test-results/
+
+# Local dev test account for signing into the running stack. Never committed.
+.dev-credentials
