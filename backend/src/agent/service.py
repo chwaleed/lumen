@@ -232,6 +232,20 @@ def submit_task(
         # Snapshotted like the ceilings, and for the same reason: the panel's
         # picker moves between messages, so the row has to remember which
         # model this one ran on. Everything that prices the run reads it here.
+        #
+        # SWITCHING MODEL MID-CONVERSATION IS NOT FREE, and the cost is not
+        # obvious from this line. Prompt caches are per-model, and a change of
+        # model (like any change of thinking or top-level effort) invalidates
+        # the whole cached prefix behind it -- not just the tail. Cache reads
+        # cost a tenth of the input rate and carry 60-98% of our tokens, so
+        # the first message after a switch re-pays FULL input price for the
+        # entire conversation history, not for the new message. On a long
+        # thread that one turn can cost more than every turn before it.
+        #
+        # Per-message switching is still what we want -- a cheap model for a
+        # follow-up question is worth more than the cache it drops, and the
+        # user is the one who knows which. This comment is here so the next
+        # person reads it as a deliberate trade and not as free flexibility.
         model=payload.model,
         conversation_id=None if conversation is None else conversation.id,
         # Snapshotted, so the limits a run started under cannot move under it.
