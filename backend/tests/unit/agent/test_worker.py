@@ -60,10 +60,10 @@ def _seed_owner(session: Session, email: str = "worker@example.com") -> tuple[in
 
 
 def _task(session: Session, project_id: int, user_id: int,
-          status: str = TASK_QUEUED) -> AgentTask:
+          status: str = TASK_QUEUED, model: str = "claude-opus-5") -> AgentTask:
     task = AgentTask(
         project_id=project_id, user_id=user_id, prompt="fix it",
-        mode="review", status=status,
+        mode="review", status=status, model=model,
         max_iterations=25, max_compiles=20, max_tokens=2_000_000,
     )
     session.add(task)
@@ -326,6 +326,37 @@ def test_the_workflow_records_the_version_it_ran_under(
         task = session.get(AgentTask, task_id)
         assert task.workflow_version == worker.APPLICATION_VERSION
         assert task.workflow_id == "agent-task-1"
+
+
+def test_the_workflow_runs_on_the_model_the_row_recorded(
+        worker_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The row's model reaches the Settings the run is handed. §12.
+
+    Without this the picked model was stored and then ignored: the run still
+    went to `AGENT_MODEL`, and the panel showed a choice that changed nothing.
+    Asserted on the ToolContext the graph is actually given, because that is
+    the object the request builder reads -- and the PRICES are asserted with
+    it, since a run billed at the wrong model's rate is the other half of the
+    same mistake.
+    """
+    seen: list = []
+    with Session(get_engine(worker_settings)) as session:
+        user_id, project_id = _seed_owner(session)
+        task_id = _task(session, project_id, user_id, TASK_QUEUED,
+                        model="claude-haiku-4-5").id
+
+    monkeypatch.setattr(worker, "get_settings", lambda: worker_settings)
+    monkeypatch.setattr(worker, "DBOS", SimpleNamespace(workflow_id="agent-task-1"))
+    monkeypatch.setattr(worker, "build_client", lambda settings: "client")
+    monkeypatch.setattr(worker, "run_task",
+                        lambda task, client, ctx: seen.append(ctx))
+
+    worker.run_agent_task.__wrapped__(task_id)
+
+    assert len(seen) == 1
+    assert seen[0].settings.agent_model == "claude-haiku-4-5"
+    assert seen[0].settings.agent_input_cost_per_mtok == 1.00
+    assert seen[0].settings.agent_output_cost_per_mtok == 5.00
 
 
 def test_the_workflow_skips_a_task_that_is_already_terminal(
