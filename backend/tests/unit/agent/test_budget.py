@@ -53,9 +53,10 @@ def fx(tmp_path: Path):
     engine.dispose()
 
 
-def spend(session: Session, user_id: int, project_id: int, cost: int, *, age=None) -> AgentTask:
+def spend(session: Session, user_id: int, project_id: int, cost: int, *, age=None,
+          model: str = "claude-opus-5") -> AgentTask:
     task = AgentTask(
-        project_id=project_id, user_id=user_id, prompt="p", mode="review",
+        project_id=project_id, user_id=user_id, prompt="p", mode="review", model=model,
         status=TASK_COMPLETED, max_iterations=25, max_compiles=20,
         max_tokens=2_000_000, cost_microdollars=cost,
         **({"created_at": utc_now() - age} if age else {}),
@@ -120,9 +121,50 @@ class TestClamp:
 
         assert clamp(0, settings).max_tokens == settings.agent_max_tokens
 
+    def test_the_rate_is_the_submitted_model_s_own(self) -> None:
+        """Without this the cap bills every model at Opus rates.
+
+        $5 buys 200k Opus tokens and a million Haiku ones, so pricing a Haiku
+        submit at $25/Mtok cuts the run to a fifth of what the user actually
+        paid for -- the clamp binding five times harder than the cap says.
+        """
+        settings = Settings(database_url="sqlite://")
+
+        assert clamp(0, settings, "claude-opus-5").max_tokens == 200_000
+        assert clamp(0, settings, "claude-sonnet-5").max_tokens == 333_333
+        assert clamp(0, settings, "claude-haiku-4-5").max_tokens == 1_000_000
+
+    def test_the_per_run_ceiling_still_caps_a_cheap_model(self) -> None:
+        """A cheap model does not buy its way past `agent_max_tokens`."""
+        settings = Settings(database_url="sqlite://", AGENT_MAX_TOKENS=300_000)
+
+        assert clamp(0, settings, "claude-haiku-4-5").max_tokens == 300_000
+
+    def test_no_model_keeps_the_configured_rate(self) -> None:
+        """A caller with no model in hand is priced exactly as before."""
+        settings = Settings(database_url="sqlite://", AGENT_OUTPUT_COST_PER_MTOK=50.0)
+
+        assert clamp(0, settings, None).max_tokens == 100_000
+
 
 class TestWindow:
     """E6. Rolling 24h, per user, summed across their projects."""
+
+    def test_a_thread_of_mixed_models_sums_to_what_it_cost(self, fx) -> None:
+        """The daily total is costs ALREADY PRICED per run, so mixing models
+        inside a window is just addition -- no rate is applied twice, and the
+        cheap runs do not get re-priced at the expensive model's rate."""
+        settings, engine, uid, _other, first, _second, _theirs = fx
+        with Session(engine) as s:
+            spend(s, uid, first, 2_000_000, model="claude-opus-5")
+            spend(s, uid, first, 400_000, model="claude-haiku-4-5")
+            spend(s, uid, first, 600_000, model="claude-sonnet-5")
+
+            assert spent_microdollars(s, uid) == 3_000_000
+            # $2 left, and what that buys now depends on the NEXT model.
+            assert user_budget(s, uid, settings, "claude-opus-5").max_tokens == 80_000
+            assert user_budget(
+                s, uid, settings, "claude-haiku-4-5").max_tokens == 400_000
 
     def test_a_task_from_25_hours_ago_does_not_count(self, fx) -> None:
         settings, engine, uid, _other, first, _second, _theirs = fx
@@ -171,12 +213,39 @@ class TestIsCostly:
     produces a smaller ceiling and trips this sooner.
     """
 
-    def _task(self, cost: int, max_tokens: int = 200_000) -> AgentTask:
+    def _task(self, cost: int, max_tokens: int = 200_000,
+              model: str = "claude-opus-5") -> AgentTask:
         return AgentTask(
-            project_id=1, user_id=1, prompt="p", mode="review",
+            project_id=1, user_id=1, prompt="p", mode="review", model=model,
             status=TASK_COMPLETED, max_iterations=25, max_compiles=20,
             max_tokens=max_tokens, cost_microdollars=cost,
         )
+
+    def test_the_ceiling_follows_the_model_the_run_used(self) -> None:
+        """Read off the ROW, not the settings.
+
+        A run is reviewed and polled long after it started, and a thread mixes
+        models, so the only honest source for "the most this run could cost"
+        is the model stored on the run itself.
+        """
+        settings = Settings()
+
+        opus = run_ceiling_microdollars(self._task(0), settings)
+        haiku = run_ceiling_microdollars(
+            self._task(0, model="claude-haiku-4-5"), settings)
+
+        assert opus == 5_000_000
+        assert haiku == 1_000_000
+
+    def test_a_cheap_run_is_flagged_against_its_own_cheaper_ceiling(self) -> None:
+        """The same spend is a bigger share of a Haiku run's ceiling, which is
+        exactly the user who needs telling -- priced at Opus rates it would
+        stay silent until it had spent five times as much."""
+        settings = Settings(AGENT_COSTLY_BUDGET_SHARE=0.05)
+        spend = 100_000
+
+        assert is_costly(self._task(spend), settings) is False
+        assert is_costly(self._task(spend, model="claude-haiku-4-5"), settings) is True
 
     def test_the_ceiling_is_the_most_the_run_could_cost(self) -> None:
         # Priced at the OUTPUT rate like the rest of this module, so it is a

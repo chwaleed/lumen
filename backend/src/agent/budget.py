@@ -15,7 +15,13 @@ token ceiling and can spend roughly $18 getting there -- so the cap would be
 advisory. §3.1 already snapshots the ceilings at submit, so clamping costs
 nothing extra.
 
-Priced at the OUTPUT rate throughout. That is the conservative direction:
+Priced at the OUTPUT rate OF THE MODEL IN QUESTION throughout -- the one being
+submitted for the clamp, the one on the row for a finished run. A single
+hardcoded rate would make the cap untrue the moment a user picked a cheaper
+model: the spend is real either way, but the clamp derived from it would cut
+the run to a fraction of the tokens that spend actually buys.
+
+The output rate, not the input one. That is the conservative direction:
 output is the dearer rate, so a run billed partly at input and cache-read rates
 can only under-spend its clamped ceiling, never over-spend it.
 
@@ -35,6 +41,7 @@ from datetime import timedelta
 from sqlalchemy import func
 from sqlmodel import Session, select
 
+from src.agent.catalog import spec_for
 from src.agent.models import AgentQuickEdit, AgentTask
 from src.core.config import Settings
 from src.core.security import utc_now
@@ -86,18 +93,25 @@ def spent_microdollars(session: Session, user_id: int) -> int:
     return tasks + quick_edits
 
 
-def clamp(spent: int, settings: Settings) -> Budget:
+def clamp(spent: int, settings: Settings, model: str | None = None) -> Budget:
     """§6.1's arithmetic, verbatim, with no database in it.
 
     At $25 per million output tokens one output token costs 25 microdollars, so
     dividing what is left by that price is the number of tokens this user can
     still afford.
+
+    `model` is the model being SUBMITTED, and its rate is the one that matters:
+    $5 buys 200,000 Opus tokens and a million Haiku ones. Priced at Opus rates
+    a Haiku run would be clamped to a fifth of what the user had actually paid
+    for -- the cap still holding, but binding five times harder than it says.
+    `None` keeps the configured rate, so a caller with no model in hand behaves
+    exactly as it did before there was a picker.
     """
     remaining = max(0, settings.agent_user_cost_cap_microdollars - spent)
     # µ$ per token. Rounded because the cap is an integer count of
     # microdollars and a fractional price would make `affordable` claim
     # precision the counters do not have.
-    per_token = round(settings.agent_output_cost_per_mtok)
+    per_token = round(spec_for(model, settings).output_cost_per_mtok)
     if per_token <= 0:
         # A free model priced at zero: there is no spend to cap, and dividing
         # by it would be a 500 on a submit that should have worked.
@@ -108,9 +122,15 @@ def clamp(spent: int, settings: Settings) -> Budget:
                   max_tokens=min(settings.agent_max_tokens, affordable))
 
 
-def user_budget(session: Session, user_id: int, settings: Settings) -> Budget:
-    """The clamp applied to what this user has actually spent."""
-    return clamp(spent_microdollars(session, user_id), settings)
+def user_budget(session: Session, user_id: int, settings: Settings,
+                model: str | None = None) -> Budget:
+    """The clamp applied to what this user has actually spent.
+
+    The spend summed here is already priced per run, so a window holding runs
+    of three different models is plain addition. Only the CEILING depends on
+    `model`, because that is a question about the run being started now.
+    """
+    return clamp(spent_microdollars(session, user_id), settings, model)
 
 
 def run_ceiling_microdollars(task: AgentTask, settings: Settings) -> int:
@@ -122,8 +142,12 @@ def run_ceiling_microdollars(task: AgentTask, settings: Settings) -> int:
     only come in under this. No second query, and no inverting the clamp --
     which would be wrong whenever `agent_max_tokens` was the binding half of
     its `min()` rather than what the user could afford.
+
+    The rate comes from the model ON THE ROW, not from settings: a run is
+    polled and reviewed long after it started, the picker has moved on by
+    then, and a thread holds messages of several models at once.
     """
-    return task.max_tokens * round(settings.agent_output_cost_per_mtok)
+    return task.max_tokens * round(spec_for(task.model, settings).output_cost_per_mtok)
 
 
 def is_costly(task: AgentTask, settings: Settings) -> bool:

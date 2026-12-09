@@ -210,7 +210,10 @@ def submit_task(
             http_status.HTTP_409_CONFLICT,
         )
 
-    budget = user_budget(session, user.id, settings)
+    # Priced at the SUBMITTED model's rate: what is left buys five times as
+    # many Haiku tokens as Opus ones, and clamping a Haiku run at Opus rates
+    # would cut it to a fifth of what the user had already paid for.
+    budget = user_budget(session, user.id, settings, payload.model)
     if budget.max_tokens < settings.agent_min_tokens:
         raise projects_exception(
             OVER_BUDGET.format(
