@@ -113,18 +113,19 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
   // is unsettled is the server's 409 anyway.
   const unsettled = Boolean(task && holdsActiveSlot(task.status));
 
-  // The open run's own row carries the live status; the list was fetched once.
-  const live = task ? tasks.map((row) => (row.id === task.id ? task : row)) : tasks;
-
   // The thread, oldest message first. A one-off run belongs to no conversation
   // and is its own single-message thread, so the panel has one transcript
   // surface rather than a threaded one and an unthreaded one beside it.
+  //
+  // Straight off `tasks`, which every poll writes through: mapping the open
+  // run over a list fetched once only kept THAT row current, and the message
+  // above it then showed its creation-time self for ever.
   const messages =
     conversationId === null
       ? task
         ? [task]
         : []
-      : live.filter((row) => row.conversation_id === conversationId).reverse();
+      : tasks.filter((row) => row.conversation_id === conversationId).reverse();
 
   // What the run is doing right now, derived from what the poll already
   // brought back. Null the moment nothing is in flight.

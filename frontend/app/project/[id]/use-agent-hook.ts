@@ -509,7 +509,7 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
         return;
       }
 
-      set({ task });
+      writeTask(task, set, get);
       await fetchNewSteps(projectId, taskId, set, get);
 
       if (!isInFlight(task.status)) {
@@ -660,10 +660,10 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
       { method: "POST" }
     );
 
-    set({
-      task: payload.data ?? get().task,
-      message: payload.success ? null : payload.message,
-    });
+    set({ message: payload.success ? null : payload.message });
+    if (payload.data) {
+      writeTask(payload.data, set, get);
+    }
   },
 
   accept: (projectId, paths) => applyReview(projectId, "accept", paths, set, get),
@@ -675,6 +675,21 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
 
 type SetState = (partial: Partial<AgentState>) => void;
 type GetState = () => AgentState;
+
+/**
+ * Write a run back, in the open slot AND in the list the thread renders from.
+ *
+ * Both, because a poll that only updated `task` left every other message of
+ * the conversation showing the row as it was when it was created: no summary,
+ * no halt reason, and a status stuck on whatever it had at the time. That was
+ * invisible while only the newest message rendered in full.
+ */
+function writeTask(task: AgentTask, set: SetState, get: GetState) {
+  set({
+    task,
+    tasks: get().tasks.map((row) => (row.id === task.id ? task : row)),
+  });
+}
 
 /**
  * The thread this message goes into, starting one if the composer is fresh.
@@ -858,6 +873,9 @@ async function applyReview(
   // No success message: the per-file statuses in the refreshed diff already
   // say what happened, and `message` is rendered as something that went wrong.
   const refreshed = await requestApi<AgentTask>(`${tasksPath(projectId)}/${task.id}`);
-  set({ busy: false, task: refreshed.payload.data ?? get().task });
+  set({ busy: false });
+  if (refreshed.payload.data) {
+    writeTask(refreshed.payload.data, set, get);
+  }
   await get().loadDiff(projectId);
 }
