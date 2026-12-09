@@ -139,7 +139,6 @@ test.describe("floating ai chat @backend", () => {
     await expect(panel).toBeVisible();
     await expect(panel.getByText("Tighten the introduction.")).toBeVisible();
     await expect(panel.getByText("Running")).toBeVisible();
-    await expect(panel.getByLabel("Run totals")).toContainText("1/25");
 
     // The run is real, the mode came from the panel's own toggle, and the
     // message went into a thread. Asserted after the panel reports the run,

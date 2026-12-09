@@ -286,10 +286,9 @@ test.describe("agent panel @backend", () => {
 
     await expect(panel.getByText("Running")).toBeVisible();
     await expect(panel.getByText("Reading chapters/intro.tex first.")).toBeVisible();
-    await expect(panel.getByLabel("Run totals")).toContainText("1/25");
     await proof("live transcript while the run goes");
 
-    // The transcript grows and the totals move as the run progresses. A tool
+    // The transcript grows as the run progresses. A tool
     // call joins its turn's collapsed group rather than becoming a row of its
     // own, so the prompt plus one turn is still two items.
     world.steps = [
@@ -314,11 +313,9 @@ test.describe("agent panel @backend", () => {
     await panel.locator("[data-agent-step='2']").getByText("edit_file").click();
     await expect(panel.locator("[data-agent-step='2']")).toContainText("chapters/intro.tex");
 
-    await expect(panel.getByLabel("Run totals")).toContainText("2/25");
-    await expect(panel.getByLabel("Run totals")).toContainText("1/20");
-    // No cost: the panel never prices a run back to the user, so the totals
-    // carry the two ceilings and nothing resembling a dollar figure.
-    await expect(panel.getByLabel("Run totals")).not.toContainText("$");
+    // No cost, anywhere: the panel never prices a run back to the user, and
+    // since the counters went the figure has nowhere left to surface.
+    await expect(panel).not.toContainText("$");
 
     // Review: one clean file, one drifted, one conflicted.
     world.files = [
@@ -816,7 +813,6 @@ test.describe("agent panel @backend", () => {
     // The submit route created a row with this project's ceilings snapshotted
     // onto it, and the panel is now watching it.
     await expect(panel.getByText("Add a short conclusion section.")).toBeVisible();
-    await expect(panel.getByLabel("Run totals")).toContainText("/25");
     await expect(panel.getByRole("button", { name: "Cancel run" })).toBeVisible();
     await proof("real run accepted by the backend");
 
