@@ -14,6 +14,8 @@ type AgentThreadProps = {
   /** Every loaded transcript, keyed by the message it belongs to. */
   steps: Record<number, AgentStep[] | undefined>;
   details: Record<string, AgentStepDetailState | undefined>;
+  /** What the run is doing right now, or null when nothing is in flight. */
+  activity: string | null;
   onExpand: (taskId: number, seq: number) => void;
 };
 
@@ -33,6 +35,7 @@ export function AgentThread({
   messages,
   steps,
   details,
+  activity,
   onExpand,
 }: AgentThreadProps) {
   return (
@@ -59,6 +62,15 @@ export function AgentThread({
           ) : null}
         </div>
       ))}
+
+      {/* Where the next answer will appear, the way a typing indicator sits at
+          the foot of a chat. One quiet line, and gone the moment the run is no
+          longer in flight -- a stuck "Thinking..." is worse than none. */}
+      {activity ? (
+        <p role="status" data-agent-activity className="text-xs text-muted-foreground">
+          {activity}
+        </p>
+      ) : null}
     </div>
   );
 }

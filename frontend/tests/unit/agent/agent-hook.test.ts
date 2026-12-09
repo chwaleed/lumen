@@ -7,6 +7,7 @@ import {
   respondWithApi,
 } from "../support/axios-mock";
 import {
+  activityLine,
   formatDuration,
   holdsActiveSlot,
   isInFlight,
@@ -992,6 +993,83 @@ describe("useAgentHook", () => {
       expect(formatDuration(740)).toBe("740ms");
       expect(formatDuration(2140)).toBe("2.1s");
       expect(formatDuration(null)).toBe("");
+    });
+  });
+
+  /**
+   * The live line at the foot of the thread. Pure, so it is tested here rather
+   * than through the panel: every input is something the poll already carries.
+   */
+  describe("activity line", () => {
+    const started = Date.parse("2026-12-02T10:00:00Z");
+
+    it("says nothing at all once the run is no longer in flight", () => {
+      // The one hard rule: a "Thinking..." stuck on a finished run is worse
+      // than no indicator.
+      for (const status of ["completed", "awaiting_review", "failed", "cancelled"] as const) {
+        expect(activityLine(task({ status }), [step()], started)).toBeNull();
+      }
+      expect(activityLine(null, [], started)).toBeNull();
+    });
+
+    it("waits on the queue before anything has happened", () => {
+      expect(activityLine(task({ status: "queued" }), [], started + 2_000)).toBe(
+        "Waiting to start..."
+      );
+    });
+
+    it("stops blaming the queue when no worker is draining it", () => {
+      // The failure mode this exists for: the worker was not running, the task
+      // sat queued for ever, and the panel said nothing.
+      expect(activityLine(task({ status: "queued" }), [], started + 11_000)).toBe(
+        "Still waiting for a worker to pick this up."
+      );
+    });
+
+    it("follows the latest step", () => {
+      const thinking = [step({ seq: 1, node: "plan" })];
+      expect(activityLine(task({ status: "running" }), thinking, started)).toBe("Thinking...");
+
+      const reading = [
+        ...thinking,
+        step({ seq: 2, node: "tool", tool_name: "read_file", summary: "main.tex" }),
+      ];
+      expect(activityLine(task({ status: "running" }), reading, started)).toBe(
+        "Reading main.tex..."
+      );
+
+      const editing = [
+        ...reading,
+        step({
+          seq: 3,
+          node: "tool",
+          tool_name: "edit_file",
+          summary: "chapters/intro.tex · 1 replacement",
+        }),
+      ];
+      // The path, not the server's whole summary: "1 replacement" is a result,
+      // and this line is about what is happening.
+      expect(activityLine(task({ status: "running" }), editing, started)).toBe(
+        "Editing chapters/intro.tex..."
+      );
+
+      const compiling = [
+        ...editing,
+        step({ seq: 4, node: "tool", tool_name: "compile", summary: "ok · 0 errors" }),
+      ];
+      expect(activityLine(task({ status: "running" }), compiling, started)).toBe("Compiling...");
+
+      const finishing = [...compiling, step({ seq: 5, node: "finalise" })];
+      expect(activityLine(task({ status: "running" }), finishing, started)).toBe(
+        "Finishing up..."
+      );
+    });
+
+    it("names a tool it has no wording for rather than going blank", () => {
+      const steps = [step({ seq: 1, node: "tool", tool_name: "sort_bibliography" })];
+      expect(activityLine(task({ status: "running" }), steps, started)).toBe(
+        "Running sort_bibliography..."
+      );
     });
   });
 });

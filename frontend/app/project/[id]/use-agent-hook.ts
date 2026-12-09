@@ -261,6 +261,78 @@ export function formatDuration(milliseconds: number | null) {
   return milliseconds < 1000 ? `${milliseconds}ms` : `${(milliseconds / 1000).toFixed(1)}s`;
 }
 
+/**
+ * How long a run may sit `queued` before the panel stops blaming the queue.
+ *
+ * Submit enqueues in well under a second, so a task still queued after this
+ * almost always means no agent worker is running -- which, left to a spinner,
+ * looks exactly like a model thinking hard. Exported so tests can shorten it.
+ */
+export const QUEUE_STALL_MS = { value: 10_000 };
+
+/**
+ * What the last tool call reads as while the next step is still coming.
+ *
+ * `{}` takes the first segment of the server's own step summary, which for the
+ * file tools is the path ("main.tex · 1 replacement"). A tool with no summary
+ * loses the placeholder rather than printing one.
+ */
+const TOOL_ACTIVITY: Record<string, string> = {
+  read_file: "Reading {}",
+  edit_file: "Editing {}",
+  write_file: "Writing {}",
+  list_files: "Listing the project files",
+  outline: "Reading the outline",
+  search: "Searching the project",
+  locate: "Finding where to edit",
+  compile: "Compiling",
+  read_log: "Reading the compile log",
+};
+
+/**
+ * The one quiet line at the foot of a live thread, or null.
+ *
+ * Null for anything not in flight, which is the whole contract: a "Thinking..."
+ * left over on a finished run is worse than no indicator at all. Everything it
+ * says is already polled -- the status, and the last step's node, tool and
+ * summary -- so it needs no clock of its own beyond `now`, and no figure a user
+ * could read as a price.
+ */
+export function activityLine(
+  task: AgentTask | null,
+  steps: AgentStep[],
+  now = Date.now()
+): string | null {
+  if (!task || !isInFlight(task.status)) {
+    return null;
+  }
+
+  const last = steps.at(-1);
+
+  if (!last) {
+    // Nothing has happened yet. Past the stall window that means the queue has
+    // nobody draining it, and saying so beats a spinner that never resolves.
+    return now - Date.parse(task.created_at) > QUEUE_STALL_MS.value
+      ? "Still waiting for a worker to pick this up."
+      : "Waiting to start...";
+  }
+
+  if (last.node === "finalise") {
+    return "Finishing up...";
+  }
+
+  if (last.node !== "tool") {
+    // `plan` and `observe` both mean the model has the floor.
+    return "Thinking...";
+  }
+
+  const template =
+    TOOL_ACTIVITY[last.tool_name ?? ""] ??
+    (last.tool_name ? `Running ${last.tool_name}` : "Working");
+  const what = last.summary?.split(" · ")[0];
+  return `${template.replace(" {}", what ? ` ${what}` : "")}...`;
+}
+
 type AgentState = {
   prompt: string;
   mode: AgentMode;

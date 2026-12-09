@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SidebarHeader } from "@/components/editor-sidebar/sidebar-header";
 import {
+  activityLine,
   holdsActiveSlot,
   isInFlight,
   useAgentHook,
@@ -125,6 +126,10 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
         : []
       : live.filter((row) => row.conversation_id === conversationId).reverse();
 
+  // What the run is doing right now, derived from what the poll already
+  // brought back. Null the moment nothing is in flight.
+  const activity = activityLine(task, (task && steps[task.id]) || []);
+
   return (
     <aside aria-label="Agent" className="flex h-full min-w-0 flex-col">
       {/* The sidebar owns the chrome, so this reuses its header rather than
@@ -194,6 +199,7 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
               messages={messages}
               steps={steps}
               details={details}
+              activity={activity}
               onExpand={(taskId, seq) => void loadStepDetail(projectId, taskId, seq)}
             />
           ) : null}
