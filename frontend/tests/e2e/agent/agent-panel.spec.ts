@@ -27,6 +27,11 @@ type AgentWorld = {
   /** This project's threads, most recently used first. */
   conversations?: Record<string, unknown>[];
   steps: Record<string, unknown>[];
+  /**
+   * Per-message transcripts, for a thread with more than one message in it.
+   * Falls back to `steps` for the tests that only ever have one.
+   */
+  stepsByTask?: Record<number, Record<string, unknown>[]>;
   files: Record<string, unknown>[];
 };
 
@@ -108,6 +113,7 @@ function file(overrides: Record<string, unknown> = {}) {
  */
 async function stubAgent(page: Page, world: AgentWorld) {
   const submitted: Record<string, unknown>[] = [];
+  let nextTaskId = TASK_ID;
 
   await page.route("**/api/projects/*/agent/**", async (route) => {
     const url = new URL(route.request().url());
@@ -132,12 +138,20 @@ async function stubAgent(page: Page, world: AgentWorld) {
       if (method === "POST") {
         const body = route.request().postDataJSON() as Record<string, unknown>;
         submitted.push(body);
+        // A follow-up is a new row, and the message it follows becomes part of
+        // the thread's history -- which is what the list route would then
+        // return it as.
+        if (world.task) {
+          world.past = [world.task, ...(world.past ?? [])];
+        }
         world.task = task({
+          id: nextTaskId,
           status: "queued",
           prompt: body.prompt,
           mode: body.mode,
           conversation_id: body.conversation_id,
         });
+        nextTaskId += 1;
         return json(world.task);
       }
       // Newest first, the open message ahead of the rest of its thread.
@@ -150,8 +164,10 @@ async function stubAgent(page: Page, world: AgentWorld) {
     }
 
     if (url.pathname.endsWith("/steps")) {
+      const asked = Number(url.pathname.match(/tasks\/(\d+)\/steps$/)?.[1]);
+      const all = world.stepsByTask?.[asked] ?? world.steps;
       const offset = Number(url.searchParams.get("offset") ?? 0);
-      return json({ steps: world.steps.slice(offset), total: world.steps.length });
+      return json({ steps: all.slice(offset), total: all.length });
     }
 
     // One step's payload, fetched only when its tool row is expanded.
@@ -574,6 +590,148 @@ test.describe("agent panel @backend", () => {
     // this message is settled.
     await expect(panel.getByRole("button", { name: /New chat/ })).toBeDisabled();
     await proof("second message in the same thread");
+  });
+
+  /**
+   * The regression test this panel did not have.
+   *
+   * Two messages sent one after the other, the way a user actually works: ask,
+   * read the answer, ask a follow-up. The follow-up used to wipe the live
+   * transcript and collapse the first exchange to a one-line button, and every
+   * test here passed while it shipped -- because each one only ever sent one
+   * message.
+   */
+  test("keeps the first answer on screen after a follow-up", async ({ page, proof }) => {
+    const world: AgentWorld = {
+      task: null,
+      conversations: [],
+      steps: [],
+      stepsByTask: {
+        11: [
+          step({ message: "The opening paragraph repeated the abstract." }),
+          step({
+            seq: 2,
+            node: "tool",
+            tool_name: "edit_file",
+            summary: "chapters/intro.tex · 1 replacement",
+            message: null,
+          }),
+        ],
+        12: [step({ message: "The method section now leads with the design." })],
+      },
+      files: [],
+    };
+    await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+    const thread = panel.getByLabel("Agent conversation");
+
+    const first = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/agent/tasks") && response.request().method() === "POST"
+    );
+    await panel.getByLabel("Agent prompt").fill("Tighten the introduction.");
+    await panel.getByRole("button", { name: "Start agent" }).click();
+    await first;
+    world.task = task({
+      id: 11,
+      status: "completed",
+      prompt: "Tighten the introduction.",
+      summary: "Rewrote the introduction.",
+    });
+
+    await expect(thread).toContainText("The opening paragraph repeated the abstract.");
+    await expect(thread).toContainText("Rewrote the introduction.");
+    await proof("first exchange answered");
+
+    // The follow-up, in the same chat. Nobody pressed New chat, so this must
+    // land under what is already there.
+    const second = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/agent/tasks") && response.request().method() === "POST"
+    );
+    await panel.getByLabel("Agent prompt").fill("Now the method chapter.");
+    await panel.getByRole("button", { name: "Start agent" }).click();
+    await second;
+    world.task = task({
+      id: 12,
+      status: "completed",
+      prompt: "Now the method chapter.",
+      summary: "Tightened the method.",
+    });
+
+    await expect(thread).toContainText("The method section now leads with the design.");
+
+    // THE ASSERTION. The first message is still a full transcript of its own --
+    // the prompt, the model's text, its summary and its collapsed tool group --
+    // and not a one-line stub standing in for it.
+    const earlier = panel.locator("[data-agent-message='11']");
+    await expect(earlier.getByLabel("Agent transcript")).toContainText(
+      "Tighten the introduction."
+    );
+    await expect(earlier.getByLabel("Agent transcript")).toContainText(
+      "The opening paragraph repeated the abstract."
+    );
+    await expect(earlier).toContainText("Rewrote the introduction.");
+    await expect(earlier.locator("[data-agent-tool-group]")).toContainText("1 tool call");
+
+    // Two exchanges, two transcripts, oldest at the top. Nothing collapsed and
+    // nothing removed.
+    await expect(panel.getByLabel("Agent transcript")).toHaveCount(2);
+    await expect(panel.locator("[data-agent-message]").first()).toHaveAttribute(
+      "data-agent-message",
+      "11"
+    );
+    await proof("both exchanges in one thread");
+
+    // And the earlier message's tool payloads still belong to it: seq restarts
+    // at 1 in every run, so this is what a cache keyed by seq alone got wrong.
+    await earlier.locator("[data-agent-tool-group]").getByText("1 tool call").click();
+    await earlier.locator("[data-agent-step='2']").getByText("edit_file").click();
+    await expect(earlier.locator("[data-agent-step='2']")).toContainText("chapters/intro.tex");
+    await proof("the first message's tool payload, still its own");
+  });
+
+  /**
+   * The live line, which is the only thing between "Running" and silence while
+   * a run takes minutes.
+   */
+  test("says what the run is doing, and stops when it is done", async ({ page, proof }) => {
+    const world: AgentWorld = {
+      task: task({ status: "running", iterations_used: 1 }),
+      steps: [step()],
+      files: [],
+    };
+    await stubAgent(page, world);
+
+    const panel = await openPanel(page, projectId);
+    const activity = panel.locator("[data-agent-activity]");
+
+    // A plan step means the model has the floor.
+    await expect(activity).toHaveText("Thinking...");
+    await proof("thinking");
+
+    // It follows the latest step, and names what that step touched.
+    world.steps = [
+      ...world.steps,
+      step({
+        seq: 2,
+        node: "tool",
+        tool_name: "read_file",
+        summary: "chapters/intro.tex",
+        message: null,
+      }),
+    ];
+    await expect(activity).toHaveText("Reading chapters/intro.tex...");
+    await proof("reading a file");
+
+    world.task = task({ status: "completed", iterations_used: 2, summary: "Done." });
+
+    // Gone, not stuck: a "Thinking..." left on a finished run is worse than no
+    // indicator at all.
+    await expect(activity).toHaveCount(0);
+    await expect(panel.getByText("Completed")).toBeVisible();
+    await proof("finished, line gone");
   });
 
   test("starts over on New chat without losing the thread behind it", async ({ page, proof }) => {

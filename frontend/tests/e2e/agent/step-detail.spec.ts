@@ -3,15 +3,14 @@ import { signInAsNewUser } from "../support/auth";
 import { expect, test } from "../support/test-base";
 
 /**
- * A row's payload survives the things that used to strand it on "Loading...".
+ * A row's payload belongs to its own message, and survives a bad request.
  *
- * Both tests are about one bug: `details` used to hold `null` for "fetch in
- * flight" and use that same value as the dedupe guard, so any fetch the store
- * abandoned left a row spinning with nothing on the wire and no way to ask
- * again. The trigger in the wild was a late poll for the run the picker had
- * just moved off, which wrote that run back over the chosen one -- the
- * ordering this spec pins down by hand, because wall-clock delays made it a
- * coin flip.
+ * Two messages of one thread, both rendered in full, both with a `list_files`
+ * call at seq 2 -- because seq restarts at 1 in every run. A payload cache
+ * keyed by seq alone would hand one message's payload to the other's row,
+ * which is the single real reason the panel used to collapse every message but
+ * the newest. One of the two runs is still polling throughout, since a request
+ * in flight is what used to decide which run a payload was filed under.
  */
 
 const RUNNING_ID = 21;
@@ -178,14 +177,11 @@ async function openPanel(page: Page) {
   return page.getByRole("complementary", { name: "Agent" });
 }
 
-/** Opens an earlier message of the thread, which loads its transcript. */
-async function pickRun(panel: ReturnType<Page["getByRole"]>, id: number) {
-  await panel.locator(`[data-agent-message='${id}']`).getByRole("button").click();
-}
-
-async function openToolRow(panel: ReturnType<Page["getByRole"]>) {
-  await panel.locator("[data-agent-tool-group]").getByText("1 tool call").click();
-  const row = panel.locator("[data-agent-step='2']");
+/** Expands the tool row of one named message, which fetches its payload. */
+async function openToolRow(panel: ReturnType<Page["getByRole"]>, id: number) {
+  const message = panel.locator(`[data-agent-message='${id}']`);
+  await message.locator("[data-agent-tool-group]").getByText("1 tool call").click();
+  const row = message.locator("[data-agent-step='2']");
   await row.getByText("list_files").click();
   return row;
 }
@@ -195,36 +191,38 @@ test.describe("agent step detail @backend", () => {
     await signInAsNewUser(page, "agent-detail");
   });
 
-  test("shows a payload fetched while an older poll is still in flight", async ({
-    page,
-    proof,
-  }) => {
+  test("keeps each message's payload to its own row", async ({ page, proof }) => {
     const { pollSeen } = await stubAgent(page, { pollBeforeDetail: true });
 
     const panel = await openPanel(page);
-    await expect(panel.getByText("Looking around first.")).toBeVisible();
-
-    // Switch only once that poll is genuinely on the wire; otherwise the
-    // store's own pre-request guard stops it and there is no race to test.
-    await pollSeen;
-    await pickRun(panel, PICKED_ID);
-    const row = await openToolRow(panel);
-
-    // The run the user picked, not the one that was polling, and not a
-    // spinner that outlived its request.
-    await expect(row).toContainText(`from-run-${PICKED_ID}.tex`);
-    await expect(row).not.toContainText("Loading...");
+    // Both messages of the thread, in full, with no click to reveal either.
+    await expect(panel.getByLabel("Agent transcript")).toHaveCount(2);
     await expect(panel.getByText(`run ${PICKED_ID}`)).toBeVisible();
-    await proof("payload of the picked run after a late poll");
+
+    // Only once the running message's poll is genuinely on the wire: a request
+    // in flight is what used to decide which run a payload was filed under.
+    await pollSeen;
+
+    const earlier = await openToolRow(panel, PICKED_ID);
+    await expect(earlier).toContainText(`from-run-${PICKED_ID}.tex`);
+    await expect(earlier).not.toContainText("Loading...");
+
+    const newest = await openToolRow(panel, RUNNING_ID);
+    await expect(newest).toContainText(`from-run-${RUNNING_ID}.tex`);
+
+    // The same seq in both messages, two different payloads, neither row
+    // wearing the other's.
+    await expect(earlier).not.toContainText(`from-run-${RUNNING_ID}.tex`);
+    await proof("both messages' payloads, each its own");
   });
 
   test("offers a retry when a payload fetch fails", async ({ page, proof }) => {
     await stubAgent(page, { failDetails: 1 });
 
     const panel = await openPanel(page);
-    await expect(panel.getByText("Looking around first.")).toBeVisible();
+    await expect(panel.getByLabel("Agent transcript")).toHaveCount(2);
 
-    const row = await openToolRow(panel);
+    const row = await openToolRow(panel, RUNNING_ID);
 
     // A blip says so and leaves a way out, rather than claiming the step had
     // no payload or spinning for ever.
