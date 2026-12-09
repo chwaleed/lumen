@@ -317,3 +317,36 @@ class TestABreakpointNeverLandsOnThinking:
         turns = with_cache_breakpoints(messages, settings)
 
         assert self._marked(turns) == []
+
+
+class TestCompactionIsGatedLikeEverythingElse:
+    """Haiku 4.5 answers compaction with a 400:
+
+        'claude-haiku-4-5-20251001' does not support the 'compact_20260112'
+        context management strategy.
+
+    Compaction had been unconditional since Phase 3, which is why it was the
+    capability nobody thought to gate when the model picker landed -- the
+    other three were added to the catalog and this one was already there,
+    always on, looking like part of the furniture.
+    """
+
+    def _request(self, model: str) -> dict:
+        settings = keyless_settings(AGENT_MODEL=model)
+        stub = StubModel([stub_response(text="done")])
+        call_model(stub, [{"role": "user", "content": "hi"}], [], settings)
+        return stub.calls[-1]
+
+    def test_a_model_without_compaction_sends_neither_half(self) -> None:
+        sent = self._request("claude-haiku-4-5")
+        assert "context_management" not in sent
+        assert "compact-2026-01-12" not in sent.get("betas", [])
+
+    def test_a_model_with_compaction_still_sends_both(self) -> None:
+        # The gate must not simply switch compaction off for everyone: that
+        # would pass the test above while silently ending compaction.
+        sent = self._request("claude-opus-5")
+        assert sent["context_management"] == {
+            "edits": [{"type": "compact_20260112"}]
+        }
+        assert "compact-2026-01-12" in sent["betas"]

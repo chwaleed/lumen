@@ -217,16 +217,19 @@ def call_model(
     # enables. The two travel together in both directions -- the field without
     # the header is silently ignored, the header without the field is a 400 on
     # a model that has neither.
-    betas = [COMPACTION_BETA]
+    betas = []
+    if spec.supports_compaction:
+        betas.append(COMPACTION_BETA)
     if spec.supports_task_budget:
         betas.append(TASK_BUDGET_BETA)
     response = client.beta.messages.create(
         model=settings.agent_model,
         max_tokens=settings.agent_max_tokens_per_call,
         betas=betas,
-        context_management=CONTEXT_MANAGEMENT,
         messages=with_cache_breakpoints(messages, settings),
         tools=tools,
+        **({"context_management": CONTEXT_MANAGEMENT}
+           if spec.supports_compaction else {}),
         **request_options(
             spec,
             effort=settings.agent_effort,

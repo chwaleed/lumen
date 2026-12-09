@@ -54,6 +54,14 @@ class ModelSpec:
     # False means `output_config.effort` must be left off. The depth then falls
     # back to the model's own default, which is the only thing on offer.
     supports_effort: bool
+    # False means the compaction beta AND `context_management` must both be
+    # left off. Compaction had been unconditional since Phase 3, which is
+    # exactly why it was the capability nobody thought to gate: Haiku 4.5
+    # answers it with "'claude-haiku-4-5-20251001' does not support the
+    # 'compact_20260112' context management strategy." The run then has no
+    # compaction at all, so a long thread on this model grows until it hits
+    # the context window rather than being summarised.
+    supports_compaction: bool
     # The literal value for the request's `thinking` field, or None meaning
     # SEND NO SUCH FIELD. `None` is not "thinking off" expressed as a value --
     # there is no value that expresses it on Haiku 4.5, where `adaptive` is a
@@ -64,13 +72,13 @@ class ModelSpec:
 MODELS: dict[str, ModelSpec] = {
     "claude-opus-5": ModelSpec(
         5.00, 25.00, supports_task_budget=True, supports_effort=True,
-        thinking={"type": "adaptive"}),
+        supports_compaction=True, thinking={"type": "adaptive"}),
     "claude-sonnet-5": ModelSpec(
         3.00, 15.00, supports_task_budget=False, supports_effort=True,
-        thinking={"type": "adaptive"}),
+        supports_compaction=True, thinking={"type": "adaptive"}),
     "claude-haiku-4-5": ModelSpec(
         1.00, 5.00, supports_task_budget=False, supports_effort=False,
-        thinking=None),
+        supports_compaction=False, thinking=None),
 }
 
 # What the panel sends when it sends nothing, and what the column backfills to.
@@ -96,6 +104,7 @@ def spec_for(model: str | None, settings: Settings) -> ModelSpec:
         output_cost_per_mtok=settings.agent_output_cost_per_mtok,
         supports_task_budget=False,
         supports_effort=False,
+        supports_compaction=False,
         thinking=None,
     )
 
