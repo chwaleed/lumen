@@ -11,63 +11,54 @@ import { AgentTranscript } from "./agent-transcript";
 type AgentThreadProps = {
   /** The conversation's messages, oldest first. */
   messages: AgentTask[];
-  /** The message whose transcript is loaded; the rest show what they did. */
-  openId: number | undefined;
-  steps: AgentStep[];
-  details: Record<number, AgentStepDetailState | undefined>;
-  onOpen: (taskId: number) => void;
-  onExpand: (seq: number) => void;
+  /** Every loaded transcript, keyed by the message it belongs to. */
+  steps: Record<number, AgentStep[] | undefined>;
+  details: Record<string, AgentStepDetailState | undefined>;
+  onExpand: (taskId: number, seq: number) => void;
 };
 
 /**
- * One conversation, read top to bottom.
+ * One conversation, read top to bottom, nothing collapsed.
  *
- * An earlier message renders as what was asked and what came of it, and its
- * steps are one click away rather than all on screen at once -- a thread of ten
- * messages would otherwise be a hundred tool rows to scroll past to reach the
- * composer. Only the open message carries its full transcript, which is also
- * what keeps `details` safe: it is keyed by step seq, and seq restarts at 1 in
- * every run.
+ * Every message renders in full -- the prompt, the model's text, its tool
+ * groups and its summary -- because that is what a chat is: a follow-up adds
+ * to the column, it does not replace what is above it. The tool groups are
+ * themselves collapsed, so ten messages is ten answers and ten one-line tool
+ * summaries rather than a hundred rows.
  *
  * `messages` is the open task alone for a one-off run, so this is the only
  * transcript surface the panel has rather than a second one beside it.
  */
 export function AgentThread({
   messages,
-  openId,
   steps,
   details,
-  onOpen,
   onExpand,
 }: AgentThreadProps) {
   return (
-    <div aria-label="Agent conversation" className="space-y-2.5">
-      {messages.map((message) =>
-        message.id === openId ? (
+    <div aria-label="Agent conversation" className="space-y-3">
+      {messages.map((message) => (
+        <div key={message.id} data-agent-message={message.id} className="space-y-1.5">
           <AgentTranscript
-            key={message.id}
+            taskId={message.id}
             prompt={message.prompt}
-            steps={steps}
+            steps={steps[message.id] ?? []}
             details={details}
             onExpand={onExpand}
           />
-        ) : (
-          <div key={message.id} data-agent-message={message.id} className="space-y-1">
-            <button
-              type="button"
-              title="Show this message's steps"
-              className="w-full rounded-lg bg-primary/10 px-2 py-1.5 text-left text-xs text-foreground hover:bg-primary/20"
-              onClick={() => onOpen(message.id)}
-            >
-              <span className="line-clamp-3">{message.prompt}</span>
-            </button>
 
-            {/* Markdown, like everything else the model writes: the summary is
-                the one paragraph of an earlier turn a user re-reads. */}
-            {message.summary ? <AgentMarkdown source={message.summary} /> : null}
-          </div>
-        )
-      )}
+          {/* The message's ending, under the transcript it ends. Markdown,
+              like everything else the model writes: the summary is the one
+              paragraph of a turn a user actually re-reads. */}
+          {message.summary ? <AgentMarkdown source={message.summary} /> : null}
+
+          {message.halt_reason ? (
+            <p className="text-xs text-muted-foreground">
+              Stopped early: {message.halt_reason}
+            </p>
+          ) : null}
+        </div>
+      ))}
     </div>
   );
 }

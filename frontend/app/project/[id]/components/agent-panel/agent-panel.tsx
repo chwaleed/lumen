@@ -13,7 +13,6 @@ import {
   type AgentTaskStatus,
 } from "@/app/project/[id]/use-agent-hook";
 import { AgentConversationPicker } from "./agent-conversation-picker";
-import { AgentMarkdown } from "./agent-markdown";
 import { AgentPromptForm } from "./agent-prompt-form";
 import { AgentReview } from "./agent-review";
 import { AgentThread } from "./agent-thread";
@@ -59,7 +58,6 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
   const loadConversations = useAgentHook((state) => state.loadConversations);
   const newChat = useAgentHook((state) => state.newChat);
   const openConversation = useAgentHook((state) => state.openConversation);
-  const select = useAgentHook((state) => state.select);
   const loadStepDetail = useAgentHook((state) => state.loadStepDetail);
 
   useEffect(() => {
@@ -156,26 +154,14 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
           {messages.length > 0 ? (
             <AgentThread
               messages={messages}
-              openId={task?.id}
               steps={steps}
               details={details}
-              onOpen={(taskId) => void select(projectId, taskId)}
-              onExpand={(seq) => void loadStepDetail(projectId, seq)}
+              onExpand={(taskId, seq) => void loadStepDetail(projectId, taskId, seq)}
             />
           ) : null}
 
           {task ? (
             <>
-              {/* The message's ending, under the transcript it ends. Markdown
-                  like every other thing the model writes: the summary is the
-                  one paragraph a user actually reads. */}
-              {task.summary ? <AgentMarkdown source={task.summary} /> : null}
-              {task.halt_reason ? (
-                <p className="text-xs text-muted-foreground">
-                  Stopped early: {task.halt_reason}
-                </p>
-              ) : null}
-
               {/* Only while it is still running, because the only useful
                   response is to stop it -- after the fact this would be a
                   complaint about something already paid for.

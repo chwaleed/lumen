@@ -147,6 +147,18 @@ export type AgentStepDetailState =
   | { state: "ready"; detail: AgentStepDetail };
 
 /**
+ * The cache key for one step's payload.
+ *
+ * Qualified by the message, because `seq` restarts at 1 in every run: keyed by
+ * seq alone, a thread showing two transcripts at once attaches one message's
+ * payloads to the other's rows. This is what lets every message in a
+ * conversation stay open instead of collapsing to a stub.
+ */
+export function detailKey(taskId: number, seq: number) {
+  return `${taskId}:${seq}`;
+}
+
+/**
  * One assistant turn: its text, then every tool call it made.
  *
  * Grouped by `iteration`, because a single model turn can emit several tool
@@ -262,11 +274,15 @@ type AgentState = {
   // The thread the composer sends into. Null is a fresh chat: the next message
   // starts a conversation rather than continuing one.
   conversationId: number | null;
-  steps: AgentStep[];
-  // Expanded tool calls, keyed by step seq. Absent means nobody has asked yet,
-  // which is what makes the fetch safe to drive from "this row is open and has
-  // no payload" rather than from the toggle that opened it.
-  details: Record<number, AgentStepDetailState | undefined>;
+  // Every loaded transcript, keyed by the message it belongs to. A thread shows
+  // all of its messages in full, so one flat array cannot hold them: the panel
+  // reads `steps[message.id]` per message, and a follow-up appends its own
+  // entry instead of wiping the one above it.
+  steps: Record<number, AgentStep[] | undefined>;
+  // Expanded tool calls, keyed by `detailKey(taskId, seq)`. Absent means nobody
+  // has asked yet, which is what makes the fetch safe to drive from "this row
+  // is open and has no payload" rather than from the toggle that opened it.
+  details: Record<string, AgentStepDetailState | undefined>;
   files: AgentFileDiff[];
   // Whatever the server last said went wrong: a 409 for an active run, a 429
   // over the daily cap, a refused accept.
@@ -280,8 +296,7 @@ type AgentState = {
   loadConversations: (projectId: string) => Promise<void>;
   newChat: () => void;
   openConversation: (projectId: string, conversationId: number) => Promise<void>;
-  select: (projectId: string, taskId: number) => Promise<void>;
-  loadStepDetail: (projectId: string, seq: number) => Promise<void>;
+  loadStepDetail: (projectId: string, taskId: number, seq: number) => Promise<void>;
   loadDiff: (projectId: string) => Promise<void>;
   cancel: (projectId: string) => Promise<void>;
   accept: (projectId: string, paths?: string[]) => Promise<void>;
@@ -299,7 +314,7 @@ const INITIAL = {
   tasks: [],
   conversations: [],
   conversationId: null,
-  steps: [],
+  steps: {},
   details: {},
   files: [],
   message: null,
@@ -334,10 +349,11 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
       return;
     }
 
-    // The run-scoped state goes, not the thread's: `steps`, `details` and
-    // `files` all belong to one message, and the earlier messages render from
-    // `tasks`, which this leaves alone.
-    set({ busy: true, message: null, steps: [], details: {}, files: [], task: null });
+    // A follow-up APPENDS. Only `files` goes, because the review queue belongs
+    // to the message being replaced as the open one; every transcript stays
+    // exactly where it was, keyed by the message that produced it, so the
+    // exchange above this one keeps rendering in full.
+    set({ busy: true, message: null, files: [] });
 
     const conversationId = await ensureConversation(projectId, prompt, set, get);
     if (conversationId === null) {
@@ -478,14 +494,15 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
    * Back to an empty composer, with no thread to continue.
    *
    * Local only: the conversation itself is created by the first message, so a
-   * New chat nobody sends to leaves nothing behind.
+   * New chat nobody sends to leaves nothing behind. The loaded transcripts are
+   * kept -- they are a cache keyed by message, nothing renders them while no
+   * thread is open, and keeping them makes reopening this one from recents
+   * cost no request at all.
    */
   newChat: () =>
     set({
       conversationId: null,
       task: null,
-      steps: [],
-      details: {},
       files: [],
       prompt: "",
       message: null,
@@ -495,34 +512,19 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
    * Reopen a thread and carry on from it.
    *
    * Its messages are already held -- `tasks` is every run of the project -- so
-   * this costs one request for the newest message's transcript and none for
-   * the thread itself. An empty thread is a valid state: a conversation whose
-   * only run was pruned still opens, as a composer pointed at it.
+   * this costs nothing for the thread itself and one request per message whose
+   * transcript is not already cached. An empty thread is a valid state: a
+   * conversation whose only run was pruned still opens, as a composer pointed
+   * at it.
    */
   openConversation: async (projectId, conversationId) => {
     const latest = get().tasks.find((row) => row.conversation_id === conversationId);
 
-    set({
-      conversationId,
-      task: null,
-      steps: [],
-      details: {},
-      files: [],
-      message: null,
-    });
+    set({ conversationId, task: null, files: [], message: null });
 
     if (latest) {
       await openTask(projectId, latest, set, get);
     }
-  },
-
-  /** Read an earlier message's transcript back, in the open thread. */
-  select: async (projectId, taskId) => {
-    const task = get().tasks.find((row) => row.id === taskId);
-    if (!task || task.id === get().task?.id) {
-      return;
-    }
-    await openTask(projectId, task, set, get);
   },
 
   /**
@@ -533,38 +535,27 @@ export const useAgentHook = create<AgentState>()((set, get) => ({
    * opened. A payload in flight or already held is a no-op, so the caller may
    * ask as often as it likes -- a failed one, deliberately, is not: that is
    * the retry.
+   *
+   * Takes the message rather than reading the open one, because every message
+   * in the thread renders its own tool rows and any of them may be expanded.
    */
-  loadStepDetail: async (projectId, seq) => {
-    const task = get().task;
-    const held = get().details[seq];
-    if (!task || held?.state === "loading" || held?.state === "ready") {
+  loadStepDetail: async (projectId, taskId, seq) => {
+    const key = detailKey(taskId, seq);
+    const held = get().details[key];
+    if (held?.state === "loading" || held?.state === "ready") {
       return;
     }
 
-    const loading: AgentStepDetailState = { state: "loading" };
-    set({ details: { ...get().details, [seq]: loading } });
+    set({ details: { ...get().details, [key]: { state: "loading" } } });
 
     const { payload } = await requestApi<AgentStepDetail>(
-      `${tasksPath(projectId)}/${task.id}/steps/${seq}`
+      `${tasksPath(projectId)}/${taskId}/steps/${seq}`
     );
-
-    // Still the same run? Seq repeats across runs, so writing this payload
-    // into another run's details would attach it to a different step. Its own
-    // placeholder goes with it: a "loading" nobody is fetching for is a
-    // spinner that never stops and a row that can never ask again.
-    if (get().task?.id !== task.id) {
-      if (get().details[seq] === loading) {
-        const rest = { ...get().details };
-        delete rest[seq];
-        set({ details: rest });
-      }
-      return;
-    }
 
     set({
       details: {
         ...get().details,
-        [seq]: payload.data
+        [key]: payload.data
           ? { state: "ready", detail: payload.data }
           : // A failed fetch is neither a pruned payload nor a step that never
             // had one. Both of those are facts about the run; this is a fact
@@ -655,12 +646,12 @@ async function ensureConversation(
 }
 
 /**
- * Show a run: its transcript, its diff, and its polling if it is still going.
+ * Open a message: the whole thread it sits in, its diff, and its polling.
  *
- * Shared by `loadLatest` and `select`, so an older run read back from the
- * picker lands in exactly the state a freshly loaded one does -- and both
- * clear the per-step payload cache, which is keyed by seq and would otherwise
- * show one run's payload under another's step.
+ * Shared by `loadLatest` and `openConversation`, so a thread reopened from
+ * recents lands in exactly the state a freshly loaded one does. The transcript
+ * cache is NOT cleared any more -- it is keyed by message, so the exchange
+ * above this one stays rendered rather than collapsing to a stub.
  */
 async function openTask(projectId: string, task: AgentTask, set: SetState, get: GetState) {
   set({
@@ -669,13 +660,11 @@ async function openTask(projectId: string, task: AgentTask, set: SetState, get: 
     // the composer back in the conversation that message belongs to. A one-off
     // run has none, and opening it correctly leaves the composer threadless.
     conversationId: task.conversation_id,
-    steps: [],
-    details: {},
     files: [],
     message: null,
     mode: task.mode,
   });
-  await fetchNewSteps(projectId, task.id, set, get);
+  await loadThreadSteps(projectId, task, set, get);
 
   if (isInFlight(task.status)) {
     await get().resume(projectId, task.id);
@@ -687,11 +676,41 @@ async function openTask(projectId: string, task: AgentTask, set: SetState, get: 
 }
 
 /**
- * Fetch only the steps this client has not seen.
+ * Every message of the open thread, so the default state is the full exchange.
+ *
+ * The open message first and then the rest, because that is the one the user
+ * is waiting on; the history behind it fills in after. Messages whose
+ * transcript is already held are skipped entirely -- settled ones can never
+ * grow, and the open one pages from where it left off.
+ */
+async function loadThreadSteps(
+  projectId: string,
+  task: AgentTask,
+  set: SetState,
+  get: GetState
+) {
+  const siblings =
+    task.conversation_id === null
+      ? []
+      : get().tasks.filter(
+          (row) => row.conversation_id === task.conversation_id && row.id !== task.id
+        );
+
+  await fetchNewSteps(projectId, task.id, set, get);
+  await Promise.all(
+    siblings
+      .filter((row) => get().steps[row.id] === undefined)
+      .map((row) => fetchNewSteps(projectId, row.id, set, get))
+  );
+}
+
+/**
+ * Fetch only the steps this client has not seen, for one message.
  *
  * The transcript is append-only, so paging from what is already held keeps
  * every poll after the first one small -- which matters because a long run's
- * transcript is the biggest thing on the wire.
+ * transcript is the biggest thing on the wire. Writing it under the message's
+ * own id is what makes this safe to run for several messages at once.
  */
 async function fetchNewSteps(
   projectId: string,
@@ -699,7 +718,7 @@ async function fetchNewSteps(
   set: SetState,
   get: GetState
 ) {
-  const offset = get().steps.length;
+  const offset = get().steps[taskId]?.length ?? 0;
   const { payload } = await requestApi<{ steps: AgentStep[]; total: number }>(
     `${tasksPath(projectId)}/${taskId}/steps?limit=${STEP_PAGE_SIZE}&offset=${offset}`
   );
@@ -708,21 +727,18 @@ async function fetchNewSteps(
   if (!payload.success || !incoming?.length) {
     return;
   }
-  // The run may have been superseded while this was in flight.
-  if (get().task?.id !== taskId) {
-    return;
-  }
 
   // Deduplicated by seq, not trusted to be new. `offset` is read before the
   // request and appended after it, so two overlapping fetches both page from
   // the same offset and both append the same rows -- which is every step
   // rendered twice. Strict mode's double effect does it on the first paint in
   // dev, and a poll that overruns its interval does it in production.
-  const seen = new Set(get().steps.map((step) => step.seq));
+  const held = get().steps[taskId] ?? [];
+  const seen = new Set(held.map((step) => step.seq));
   const fresh = incoming.filter((step) => !seen.has(step.seq));
 
   if (fresh.length) {
-    set({ steps: [...get().steps, ...fresh] });
+    set({ steps: { ...get().steps, [taskId]: [...held, ...fresh] } });
   }
 }
 

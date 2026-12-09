@@ -1,13 +1,19 @@
 "use client";
 
 import { ChevronRight } from "lucide-react";
-import type { AgentStep, AgentStepDetailState } from "@/app/project/[id]/use-agent-hook";
+import {
+  detailKey,
+  type AgentStep,
+  type AgentStepDetailState,
+} from "@/app/project/[id]/use-agent-hook";
 import { AgentToolCall } from "./agent-tool-call";
 
 type AgentToolGroupProps = {
+  /** The message these calls belong to: `seq` alone repeats across messages. */
+  taskId: number;
   calls: AgentStep[];
-  details: Record<number, AgentStepDetailState | undefined>;
-  onExpand: (seq: number) => void;
+  details: Record<string, AgentStepDetailState | undefined>;
+  onExpand: (taskId: number, seq: number) => void;
 };
 
 /**
@@ -17,7 +23,7 @@ type AgentToolGroupProps = {
  * two files and edits one is still one thing the model did, and the transcript
  * reads as a conversation rather than a log.
  */
-export function AgentToolGroup({ calls, details, onExpand }: AgentToolGroupProps) {
+export function AgentToolGroup({ taskId, calls, details, onExpand }: AgentToolGroupProps) {
   const failed = calls.filter((call) => call.error).length;
 
   return (
@@ -35,8 +41,8 @@ export function AgentToolGroup({ calls, details, onExpand }: AgentToolGroupProps
           <AgentToolCall
             key={call.seq}
             step={call}
-            detail={details[call.seq]}
-            onExpand={() => onExpand(call.seq)}
+            detail={details[detailKey(taskId, call.seq)]}
+            onExpand={() => onExpand(taskId, call.seq)}
           />
         ))}
       </div>

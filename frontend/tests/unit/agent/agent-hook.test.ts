@@ -81,6 +81,14 @@ function noSteps() {
   return { status: 200, success: true, data: { steps: [], total: 0 } };
 }
 
+/** One expanded tool row's payload, as the detail route ships it. */
+const DETAIL = {
+  tool_input: { path: "main.tex" },
+  tool_output: { ok: true },
+  message: "Renamed the section.",
+  payload_pruned: false,
+};
+
 function conversation(overrides: Partial<AgentConversation> = {}): AgentConversation {
   return {
     id: 3,
@@ -145,7 +153,7 @@ describe("useAgentHook", () => {
 
     const state = useAgentHook.getState();
     expect(state.task?.status).toBe("awaiting_review");
-    expect(state.steps.map((row) => row.seq)).toEqual([1, 2]);
+    expect(state.steps[11]?.map((row) => row.seq)).toEqual([1, 2]);
     expect(state.files).toHaveLength(1);
     // The prompt box is cleared on submit, not on completion.
     expect(state.prompt).toBe("");
@@ -223,7 +231,39 @@ describe("useAgentHook", () => {
     expect(stepUrls[0]).toContain("offset=0");
     // The transcript is append-only, so the second page asks for what is new.
     expect(stepUrls[1]).toContain("offset=2");
-    expect(useAgentHook.getState().steps).toHaveLength(3);
+    expect(useAgentHook.getState().steps[11]).toHaveLength(3);
+  });
+
+  /**
+   * The regression this threading work exists for: a follow-up used to wipe
+   * `steps`, so the exchange above it collapsed to a one-line stub the moment
+   * the next message was sent.
+   */
+  it("keeps the earlier message's transcript when a follow-up is sent", async () => {
+    useAgentHook.setState({
+      conversationId: 42,
+      task: task({ id: 11, conversation_id: 42, status: "completed" }),
+      tasks: [task({ id: 11, conversation_id: 42, status: "completed" })],
+      steps: { 11: [step({ seq: 1, message: "Rewrote the introduction." })] },
+      details: { "11:1": { state: "ready", detail: DETAIL } },
+    });
+    respondInOrderWithApi([
+      { status: 201, success: true, data: task({ id: 12, conversation_id: 42 }) },
+      { status: 200, success: true, data: task({ id: 12, status: "completed" }) },
+      { status: 200, success: true, data: { steps: [step({ seq: 1 })], total: 1 } },
+    ]);
+
+    useAgentHook.getState().setPrompt("Now the method chapter.");
+    await useAgentHook.getState().submit("7");
+
+    const state = useAgentHook.getState();
+    // Both transcripts held, under their own message. Seq 1 of the new run did
+    // not overwrite seq 1 of the old one, and neither did its payload cache.
+    expect(state.steps[11]?.[0]?.message).toBe("Rewrote the introduction.");
+    expect(state.steps[12]).toHaveLength(1);
+    expect(state.details["11:1"]).toEqual({ state: "ready", detail: DETAIL });
+    // And the new message appended to the thread rather than replacing it.
+    expect(state.tasks.map((row) => row.id)).toEqual([12, 11]);
   });
 
   it("refuses a second submit while a run still holds the slot", async () => {
@@ -567,7 +607,7 @@ describe("useAgentHook", () => {
         useAgentHook.getState().loadLatest("7"),
       ]);
 
-      expect(useAgentHook.getState().steps).toHaveLength(1);
+      expect(useAgentHook.getState().steps[11]).toHaveLength(1);
     });
 
     it("resumes polling a run that is still going", async () => {
@@ -590,7 +630,7 @@ describe("useAgentHook", () => {
       axiosRequest.mockImplementationOnce(async () => {
         useAgentHook.setState({
           task: task({ id: 9, status: "completed" }),
-          steps: [],
+          steps: {},
           details: {},
         });
         return {
@@ -604,7 +644,7 @@ describe("useAgentHook", () => {
       // Writing the polled run back here would swap the transcript under the
       // user and orphan every payload fetch the new run has in flight.
       expect(useAgentHook.getState().task?.id).toBe(9);
-      expect(useAgentHook.getState().steps).toEqual([]);
+      expect(useAgentHook.getState().steps).toEqual({});
     });
 
     it("does nothing when the project has never run the agent", async () => {
@@ -643,31 +683,29 @@ describe("useAgentHook", () => {
   });
 
   describe("step detail", () => {
-    const detail = {
-      tool_input: { path: "main.tex" },
-      tool_output: { ok: true },
-      message: "Renamed the section.",
-      payload_pruned: false,
-    };
+    const detail = DETAIL;
 
     beforeEach(() => {
-      useAgentHook.setState({ task: task({ status: "completed" }), steps: [step({ seq: 5 })] });
+      useAgentHook.setState({
+        task: task({ status: "completed" }),
+        steps: { 11: [step({ seq: 5 })] },
+      });
     });
 
     it("fetches a step's payload when its row is expanded", async () => {
       respondWithApi(200, { success: true, data: detail });
 
-      await useAgentHook.getState().loadStepDetail("7", 5);
+      await useAgentHook.getState().loadStepDetail("7", 11, 5);
 
       expect(requestedUrls()).toEqual(["/api/projects/7/agent/tasks/11/steps/5"]);
-      expect(useAgentHook.getState().details[5]).toEqual({ state: "ready", detail });
+      expect(useAgentHook.getState().details["11:5"]).toEqual({ state: "ready", detail });
     });
 
     it("serves a re-expanded row from the cache", async () => {
       respondWithApi(200, { success: true, data: detail });
-      await useAgentHook.getState().loadStepDetail("7", 5);
+      await useAgentHook.getState().loadStepDetail("7", 11, 5);
 
-      await useAgentHook.getState().loadStepDetail("7", 5);
+      await useAgentHook.getState().loadStepDetail("7", 11, 5);
 
       // Payloads hold truncated file bodies; asking twice for one that cannot
       // change is pure waste.
@@ -678,20 +716,23 @@ describe("useAgentHook", () => {
       const pruned = { tool_input: null, tool_output: null, message: null, payload_pruned: true };
       respondWithApi(200, { success: true, data: pruned });
 
-      await useAgentHook.getState().loadStepDetail("7", 5);
+      await useAgentHook.getState().loadStepDetail("7", 11, 5);
 
       // Without the flag the panel would render an empty box for both.
-      expect(useAgentHook.getState().details[5]).toEqual({ state: "ready", detail: pruned });
+      expect(useAgentHook.getState().details["11:5"]).toEqual({
+        state: "ready",
+        detail: pruned,
+      });
     });
 
     it("does not claim retention dropped a payload when the fetch failed", async () => {
       respondWithApi(502, { success: false, message: "Unable to reach the service." });
 
-      await useAgentHook.getState().loadStepDetail("7", 5);
+      await useAgentHook.getState().loadStepDetail("7", 11, 5);
 
       // A failed fetch is neither a pruned payload nor a step that never had
       // one: it says what went wrong, and stays retryable.
-      expect(useAgentHook.getState().details[5]).toEqual({
+      expect(useAgentHook.getState().details["11:5"]).toEqual({
         state: "failed",
         message: "Unable to reach the service.",
       });
@@ -699,59 +740,51 @@ describe("useAgentHook", () => {
 
     it("refetches a row whose payload failed", async () => {
       respondWithApi(502, { success: false, message: "Unable to reach the service." });
-      await useAgentHook.getState().loadStepDetail("7", 5);
+      await useAgentHook.getState().loadStepDetail("7", 11, 5);
 
       respondWithApi(200, { success: true, data: detail });
-      await useAgentHook.getState().loadStepDetail("7", 5);
+      await useAgentHook.getState().loadStepDetail("7", 11, 5);
 
       // The cache must not cache a failure, or one blip leaves the row dead
       // for the life of the panel.
-      expect(useAgentHook.getState().details[5]).toEqual({ state: "ready", detail });
-    });
-
-    it("leaves a row fetchable when the run changes mid-flight", async () => {
-      respondWithApi(200, { success: true, data: detail });
-
-      const inFlight = useAgentHook.getState().loadStepDetail("7", 5);
-      // A late poll for the run this one superseded lands while the payload is
-      // still on the wire -- the payload is then dropped, because seq 5 of
-      // another run is a different step.
-      useAgentHook.setState({ task: task({ id: 12, status: "running" }) });
-      await inFlight;
-
-      // Dropped, not left on "loading": a placeholder nobody is fetching for
-      // is a spinner that never stops.
-      expect(useAgentHook.getState().details[5]).toBeUndefined();
-
-      respondWithApi(200, { success: true, data: detail });
-      await useAgentHook.getState().loadStepDetail("7", 5);
-
-      expect(useAgentHook.getState().details[5]).toEqual({ state: "ready", detail });
+      expect(useAgentHook.getState().details["11:5"]).toEqual({ state: "ready", detail });
     });
 
     it("does not re-request a payload already in flight", async () => {
       respondWithApi(200, { success: true, data: detail });
 
       await Promise.all([
-        useAgentHook.getState().loadStepDetail("7", 5),
-        useAgentHook.getState().loadStepDetail("7", 5),
+        useAgentHook.getState().loadStepDetail("7", 11, 5),
+        useAgentHook.getState().loadStepDetail("7", 11, 5),
       ]);
 
       expect(axiosRequest.mock.calls.length).toBe(1);
     });
 
-    it("drops the cache when another run is opened", async () => {
-      useAgentHook.setState({
-        tasks: [task({ id: 11, status: "completed" }), task({ id: 10, status: "rejected" })],
-        details: { 5: { state: "ready", detail } },
-      });
-      respondInOrderWithApi([{ status: 200, success: true, data: { steps: [], total: 0 } }]);
+    /**
+     * The one real blocker behind the collapsed-message design: `seq` restarts
+     * at 1 in every run, so a cache keyed by seq alone attaches one message's
+     * payloads to another's rows. Keying by message is what lets a whole
+     * thread stay open.
+     */
+    it("keeps two messages' payloads for the same seq apart", async () => {
+      const other = { ...detail, message: "A different step." };
+      respondInOrderWithApi([
+        { status: 200, success: true, data: detail },
+        { status: 200, success: true, data: other },
+      ]);
 
-      await useAgentHook.getState().select("7", 10);
+      await useAgentHook.getState().loadStepDetail("7", 11, 5);
+      await useAgentHook.getState().loadStepDetail("7", 12, 5);
 
-      // `details` is keyed by seq, which repeats across runs.
-      expect(useAgentHook.getState().task?.id).toBe(10);
-      expect(useAgentHook.getState().details).toEqual({});
+      const held = useAgentHook.getState().details;
+      expect(held["11:5"]).toEqual({ state: "ready", detail });
+      expect(held["12:5"]).toEqual({ state: "ready", detail: other });
+      // Each asked its own message's route, not the open task's.
+      expect(requestedUrls()).toEqual([
+        "/api/projects/7/agent/tasks/11/steps/5",
+        "/api/projects/7/agent/tasks/12/steps/5",
+      ]);
     });
   });
 
@@ -843,7 +876,7 @@ describe("useAgentHook", () => {
       expect(useAgentHook.getState().conversations.map((row) => row.id)).toEqual([42, 7]);
     });
 
-    it("reopens a thread from the runs it already holds", async () => {
+    it("reopens a thread with every message's transcript", async () => {
       useAgentHook.setState({
         tasks: [
           task({ id: 14, conversation_id: 9, status: "completed" }),
@@ -851,15 +884,41 @@ describe("useAgentHook", () => {
           task({ id: 12, conversation_id: 42, status: "completed" }),
         ],
       });
-      respondInOrderWithApi([{ status: 200, success: true, data: { steps: [step()], total: 1 } }]);
+      respondInOrderWithApi([
+        { status: 200, success: true, data: { steps: [step()], total: 1 } },
+        { status: 200, success: true, data: { steps: [step({ seq: 1 })], total: 1 } },
+      ]);
 
       await useAgentHook.getState().openConversation("7", 42);
 
       const state = useAgentHook.getState();
       expect(state.conversationId).toBe(42);
-      // The thread's newest message, and only its transcript on the wire: the
-      // messages themselves came out of `tasks`.
       expect(state.task?.id).toBe(13);
+      // Both of this thread's messages, newest first so the exchange the user
+      // is waiting on paints before the history behind it -- and nothing for
+      // the message in the other thread.
+      expect(requestedUrls()).toEqual([
+        "/api/projects/7/agent/tasks/13/steps?limit=200&offset=0",
+        "/api/projects/7/agent/tasks/12/steps?limit=200&offset=0",
+      ]);
+      expect(Object.keys(state.steps).sort()).toEqual(["12", "13"]);
+    });
+
+    it("asks nothing again for a transcript it already holds", async () => {
+      useAgentHook.setState({
+        tasks: [
+          task({ id: 13, conversation_id: 42, status: "completed" }),
+          task({ id: 12, conversation_id: 42, status: "completed" }),
+        ],
+        steps: { 12: [step()] },
+      });
+      respondInOrderWithApi([{ status: 200, success: true, data: { steps: [step()], total: 1 } }]);
+
+      await useAgentHook.getState().openConversation("7", 42);
+
+      // A settled message's transcript can never grow, so reopening the thread
+      // costs one request for the message that was missing and none for the
+      // rest. Which is what makes New chat keeping the cache worth doing.
       expect(requestedUrls()).toEqual(["/api/projects/7/agent/tasks/13/steps?limit=200&offset=0"]);
     });
 
@@ -873,14 +932,15 @@ describe("useAgentHook", () => {
       expect(axiosRequest).not.toHaveBeenCalled();
     });
 
-    it("puts the composer back in the thread of a message read back", async () => {
-      useAgentHook.setState({
-        conversationId: 42,
-        tasks: [task({ id: 13, conversation_id: 42 }), task({ id: 11, conversation_id: null })],
-      });
-      respondInOrderWithApi([noSteps()]);
+    it("puts the composer back in the thread of the message it picks up", async () => {
+      useAgentHook.setState({ conversationId: 42 });
+      respondInOrderWithApi([
+        { status: 200, success: true, data: [task({ id: 11, conversation_id: null, status: "awaiting_review" })] },
+        noSteps(),
+        { status: 200, success: true, data: { files: [] } },
+      ]);
 
-      await useAgentHook.getState().select("7", 11);
+      await useAgentHook.getState().loadLatest("7");
 
       // A one-off run belongs to no thread, so opening it has to leave the
       // composer threadless rather than quietly aiming the next message at a
@@ -892,8 +952,8 @@ describe("useAgentHook", () => {
       useAgentHook.setState({
         conversationId: 42,
         task: task({ status: "completed" }),
-        steps: [step()],
-        details: { 1: { state: "loading" } },
+        steps: { 11: [step()] },
+        details: { "11:1": { state: "ready", detail: DETAIL } },
         files: [file()],
         prompt: "half a thought",
         conversations: [conversation({ id: 42 })],
@@ -904,10 +964,13 @@ describe("useAgentHook", () => {
       const state = useAgentHook.getState();
       expect(state.conversationId).toBeNull();
       expect(state.task).toBeNull();
-      expect(state.steps).toEqual([]);
-      expect(state.details).toEqual({});
       expect(state.files).toEqual([]);
       expect(state.prompt).toBe("");
+      // The transcripts are a cache keyed by message, and nothing renders them
+      // with no thread open -- so they stay, and going back to this thread
+      // from recents costs no request.
+      expect(state.steps[11]).toHaveLength(1);
+      expect(state.details["11:1"]).toEqual({ state: "ready", detail: DETAIL });
       // Recents survives: it is how you get back to what you just left.
       expect(state.conversations).toHaveLength(1);
       expect(axiosRequest).not.toHaveBeenCalled();
