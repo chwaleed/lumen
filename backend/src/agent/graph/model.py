@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from anthropic import Anthropic
 
+from src.agent.catalog import request_options, spec_for
 from src.core.config import Settings
 
 # Compaction is the only reason this goes through `client.beta.messages`: the
@@ -139,17 +140,24 @@ def call_model(
 ) -> ModelResult:
     """One Messages call, read into a ModelResult.
 
-    `thinking` is set explicitly even though Opus 5 thinks by default, so the
-    request says what it means; `budget_tokens`, `temperature`, `top_p` and
-    `top_k` are absent because each is a 400 on Opus 5. Depth is
-    `output_config.effort`.
+    Every optional field is gated off `catalog.spec_for(settings.agent_model)`,
+    because the three models we offer agree on NONE of them: Haiku 4.5 rejects
+    `thinking` outright, neither Haiku nor Sonnet takes `output_config.effort`,
+    and only Opus 5 takes a task budget. Sending any of them to a model that
+    does not support it is a 400 on every call of the run -- the exact class of
+    failure a stub cannot catch, because a stub accepts any shape, which is why
+    `test_per_model_request.py` asserts on the BUILT REQUEST instead.
+
+    `budget_tokens`, `temperature`, `top_p` and `top_k` are absent for every
+    model, not gated: each is a 400 across the whole current generation.
 
     `task_budget` is the token countdown the model is told about and paces
     itself against -- advisory, unlike `max_tokens`, which is the enforced cap
-    the model cannot see and therefore gets cut off by. It is ALWAYS sent, and
-    defaults to the API minimum rather than to nothing: a caller that forgets
-    to derive one should get a smaller budget, not a run that silently has no
-    countdown at all.
+    the model cannot see and therefore gets cut off by. On a model that accepts
+    it, it defaults to the API minimum rather than to nothing: a caller that
+    forgets to derive one should get a smaller budget, not a run that silently
+    has no countdown at all. On a model that does not, the field AND its beta
+    header are both left off -- half of that pair is still a rejected request.
 
     `remaining` is deliberately absent. It exists for callers who rewrite
     history between requests and so have to tell the server what has been
@@ -170,21 +178,26 @@ def call_model(
         [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
         if system else None
     )
+    spec = spec_for(settings.agent_model, settings)
+    # Compaction always; the task budget's beta ONLY alongside the field it
+    # enables. The two travel together in both directions -- the field without
+    # the header is silently ignored, the header without the field is a 400 on
+    # a model that has neither.
+    betas = [COMPACTION_BETA]
+    if spec.supports_task_budget:
+        betas.append(TASK_BUDGET_BETA)
     response = client.beta.messages.create(
         model=settings.agent_model,
         max_tokens=settings.agent_max_tokens_per_call,
-        thinking={"type": "adaptive"},
-        output_config={
-            "effort": settings.agent_effort,
-            "task_budget": {
-                "type": "tokens",
-                "total": TASK_BUDGET_MINIMUM if task_budget is None else task_budget,
-            },
-        },
-        betas=[COMPACTION_BETA, TASK_BUDGET_BETA],
+        betas=betas,
         context_management=CONTEXT_MANAGEMENT,
         messages=with_cache_breakpoints(messages, settings),
         tools=tools,
+        **request_options(
+            spec,
+            effort=settings.agent_effort,
+            task_budget=TASK_BUDGET_MINIMUM if task_budget is None else task_budget,
+        ),
         **({} if request_system is None else {"system": request_system}),
     )
     # Branch on stop_reason, never on the truthiness of stop_details: the API

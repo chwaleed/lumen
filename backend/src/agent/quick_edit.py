@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from src.agent.catalog import request_options, spec_for
 from src.agent.graph.model import _first_text, build_client, cost_microdollars
 from src.core.config import Settings
 
@@ -155,12 +156,15 @@ def quick_edit(
     response = client.messages.create(
         model=settings.agent_model,
         max_tokens=max_tokens_for(selection, settings),
-        # Set explicitly even though Opus 5 thinks by default, so the request
-        # says what it means. No `budget_tokens` and no sampling parameters:
-        # each is a 400 on this model. Depth is `output_config.effort`.
-        thinking={"type": "adaptive"},
-        output_config={"effort": EFFORT},
         system=SYSTEM_PROMPT,
+        # Gated off the catalog row like the graph's turn, even though there is
+        # no picker here. A quick edit always runs on the CONFIGURED model, and
+        # `AGENT_MODEL` is a setting a deployer can move: pointed at Haiku 4.5
+        # an unconditional `thinking` would 400 every quick edit in the
+        # deployment. No `budget_tokens` and no sampling parameters either --
+        # each is a 400 across this whole model generation. No task budget: one
+        # turn has nothing to pace.
+        **request_options(spec_for(settings.agent_model, settings), effort=EFFORT),
         messages=[{"role": "user", "content": _user_turn(selection, instruction, path)}],
     )
 

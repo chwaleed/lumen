@@ -21,6 +21,7 @@ from sqlmodel import Session
 from src.agent.budget import clamp, spent_microdollars, user_budget
 from src.agent.models import TASK_COMPLETED, AgentQuickEdit, AgentTask
 from src.agent.quick_edit import (
+    EFFORT,
     EMPTY,
     MIN_MAX_TOKENS,
     REFUSED,
@@ -125,6 +126,35 @@ class TestTheRequest:
 
         assert stub.calls[0]["max_tokens"] == MIN_MAX_TOKENS
         assert MIN_MAX_TOKENS < config.agent_max_tokens_per_call
+
+    def test_the_optional_fields_follow_the_configured_model(self) -> None:
+        """A quick edit has no picker, but `AGENT_MODEL` still moves.
+
+        The default is Opus 5, which takes both fields. Pointed at Haiku 4.5 --
+        a one-line change in a deployment's .env -- an unconditional `thinking`
+        would 400 EVERY quick edit, so the gate has to be here too and not
+        only in the graph's turn. Asserted on the built request: the stub
+        accepts any shape, so nothing but the kwargs proves the field is gone.
+        """
+        client, stub = _client(stub_response(text="x"))
+        quick_edit(SELECTION, INSTRUCTION, settings(), client=client)
+        assert stub.calls[0]["thinking"] == {"type": "adaptive"}
+        assert stub.calls[0]["output_config"] == {"effort": EFFORT}
+
+        client, stub = _client(stub_response(text="x"))
+        quick_edit(SELECTION, INSTRUCTION,
+                   settings(AGENT_MODEL="claude-haiku-4-5"), client=client)
+        assert "thinking" not in stub.calls[0]
+        assert "output_config" not in stub.calls[0]
+
+    def test_no_task_budget_is_ever_sent(self) -> None:
+        """One turn has nothing to pace, on any model."""
+        client, stub = _client(stub_response(text="x"))
+
+        quick_edit(SELECTION, INSTRUCTION, settings(), client=client)
+
+        assert "task_budget" not in stub.calls[0]["output_config"]
+        assert "betas" not in stub.calls[0]
 
     def test_a_long_selection_buys_more_but_never_past_the_ceiling(self) -> None:
         config = settings()
