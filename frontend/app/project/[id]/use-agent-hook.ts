@@ -290,6 +290,63 @@ const TOOL_ACTIVITY: Record<string, string> = {
 };
 
 /**
+ * Why a run stopped, as the thread should say it.
+ *
+ * `halt_reason` is a MACHINE string -- "max_iterations: stopped after 25
+ * iterations without finishing." The prefix exists so the panel can branch
+ * without parsing prose (design.md's own words), and printing it raw leaks an
+ * internal token into a sentence a person reads.
+ *
+ * `tone: "error"` is for a run the user did not ask to end. Cancelling is the
+ * one halt they chose, so colouring it red would be the panel telling someone
+ * off for pressing their own button.
+ */
+export type HaltNotice = {
+  label: string;
+  detail: string | null;
+  tone: "error" | "muted";
+};
+
+const HALT_LABELS: Record<string, string> = {
+  max_iterations: "Iteration limit reached",
+  max_compiles: "Compile limit reached",
+  max_tokens: "Token limit reached",
+  deadline: "Time limit reached",
+  step_budget: "Step limit reached",
+  stall: "Stopped making progress",
+  refusal: "The agent declined this request",
+  error: "Something went wrong",
+  worker: "The run could not be started",
+  cancelled: "You stopped this run",
+};
+
+export function haltNotice(haltReason: string | null): HaltNotice | null {
+  if (!haltReason) {
+    return null;
+  }
+
+  const split = haltReason.indexOf(":");
+  const prefix = split === -1 ? "" : haltReason.slice(0, split);
+  const rest = split === -1 ? haltReason : haltReason.slice(split + 1).trim();
+  const label = HALT_LABELS[prefix];
+
+  if (!label) {
+    // An unknown prefix is a halt the panel has not been taught yet. Showing
+    // the whole string is the honest fallback -- a run that ended for a reason
+    // we cannot name must not look like one that ended cleanly.
+    return { label: "Stopped early", detail: haltReason, tone: "error" };
+  }
+
+  return {
+    label,
+    // The prose after the prefix carries the figure ("after 25 iterations"),
+    // which is the part worth keeping once the label says what happened.
+    detail: rest || null,
+    tone: prefix === "cancelled" ? "muted" : "error",
+  };
+}
+
+/**
  * The one quiet line at the foot of a live thread, or null.
  *
  * Null for anything not in flight, which is the whole contract: a "Thinking..."

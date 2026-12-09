@@ -17,7 +17,6 @@ import { AgentConversationPicker } from "./agent-conversation-picker";
 import { AgentPromptForm } from "./agent-prompt-form";
 import { AgentReview } from "./agent-review";
 import { AgentThread } from "./agent-thread";
-import { AgentTotals } from "./agent-totals";
 
 type AgentPanelProps = {
   projectId: string;
@@ -223,7 +222,6 @@ export function AgentPanel({ projectId, onClose }: AgentPanelProps) {
 
               {/* Under the turn it belongs to, because that turn is now the
                   last of a thread rather than the only thing on screen. */}
-              <AgentTotals task={task} />
             </>
           ) : null}
 

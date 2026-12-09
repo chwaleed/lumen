@@ -8,6 +8,7 @@ import {
 } from "../support/axios-mock";
 import {
   activityLine,
+  haltNotice,
   formatDuration,
   holdsActiveSlot,
   isInFlight,
@@ -985,6 +986,41 @@ describe("useAgentHook", () => {
       expect(holdsActiveSlot("awaiting_review")).toBe(true);
       expect(holdsActiveSlot("completed")).toBe(false);
       expect(holdsActiveSlot("rejected")).toBe(false);
+    });
+  });
+
+  describe("haltNotice", () => {
+    it("says a limit in words, not as a machine prefix", () => {
+      // `halt_reason` is "max_iterations: stopped after 25 iterations without
+      // finishing." The prefix is for branching; printing it raw leaks an
+      // internal token into a sentence a person reads.
+      const halt = haltNotice(
+        "max_iterations: stopped after 25 iterations without finishing."
+      );
+      expect(halt?.label).toBe("Iteration limit reached");
+      expect(halt?.detail).toBe("stopped after 25 iterations without finishing.");
+      expect(halt?.tone).toBe("error");
+      // The figure survives: the label says what happened, the detail says how far.
+      expect(halt?.detail).toContain("25");
+    });
+
+    it("does not colour a run the user stopped themselves", () => {
+      // Cancelling is the one halt they chose. Red here would be the panel
+      // telling someone off for pressing their own button.
+      expect(haltNotice("cancelled: this run was cancelled.")?.tone).toBe("muted");
+      expect(haltNotice("max_compiles: stopped after 20 compiles.")?.tone).toBe("error");
+    });
+
+    it("still speaks up for a halt it has no label for", () => {
+      // An unknown prefix must not render as a clean ending. The whole string
+      // is the honest fallback.
+      const halt = haltNotice("something_new: the floor gave way.");
+      expect(halt?.tone).toBe("error");
+      expect(halt?.detail).toBe("something_new: the floor gave way.");
+    });
+
+    it("is nothing at all for a run that ended cleanly", () => {
+      expect(haltNotice(null)).toBeNull();
     });
   });
 

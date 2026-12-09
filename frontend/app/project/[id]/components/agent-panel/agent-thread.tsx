@@ -1,5 +1,6 @@
 "use client";
 
+import { haltNotice } from "@/app/project/[id]/use-agent-hook";
 import type {
   AgentStep,
   AgentStepDetailState,
@@ -55,11 +56,31 @@ export function AgentThread({
               paragraph of a turn a user actually re-reads. */}
           {message.summary ? <AgentMarkdown source={message.summary} /> : null}
 
-          {message.halt_reason ? (
-            <p className="text-xs text-muted-foreground">
-              Stopped early: {message.halt_reason}
-            </p>
-          ) : null}
+          {(() => {
+            // Why the run ended, where the next answer would have been. This
+            // replaced a pair of Iterations/Compiles tiles that sat above every
+            // message spending two rows of a 260px panel to say 0/25 -- the
+            // ceilings only ever matter at the moment one is hit, and then they
+            // matter as a sentence rather than a counter.
+            const halt = haltNotice(message.halt_reason);
+            if (!halt) {
+              return null;
+            }
+            return (
+              <p
+                role={halt.tone === "error" ? "alert" : undefined}
+                data-agent-halt={halt.tone}
+                className={
+                  halt.tone === "error"
+                    ? "rounded-lg border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-xs text-destructive"
+                    : "text-xs text-muted-foreground"
+                }
+              >
+                <span className="font-medium">{halt.label}</span>
+                {halt.detail ? <span className="opacity-90"> — {halt.detail}</span> : null}
+              </p>
+            );
+          })()}
         </div>
       ))}
 
