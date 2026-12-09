@@ -36,6 +36,7 @@ from sqlmodel import Session
 # on the status tuple, which is the one subtlety here (`awaiting_review` is
 # finished but ACTIVE, so a status check would overwrite a finished review with
 # `failed`). Two copies of that guard would be one copy too many.
+from src.agent.catalog import settings_for_model
 from src.agent.graph import _fail, run_task
 from src.agent.graph.model import build_client
 from src.agent.models import TASK_TERMINAL_STATUSES, AgentTask
@@ -162,6 +163,13 @@ def run_agent_task(task_id: int) -> None:
         task.workflow_version = APPLICATION_VERSION
         session.add(task)
         session.commit()
+
+        # The model is read off the ROW, not off settings, and it is read HERE
+        # -- this is the one place the user's choice becomes the model the run
+        # actually talks to. `settings_for_model` moves the name and both
+        # prices together, so nothing downstream can send one model's request
+        # while billing at another's rate.
+        settings = settings_for_model(settings, task.model)
 
         ctx = ToolContext(
             task_id=task_id,
