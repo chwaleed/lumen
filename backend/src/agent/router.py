@@ -59,6 +59,7 @@ def _task(session: Session, task: AgentTask, settings: Settings) -> dict:
         id=task.id,
         status=task.status,
         mode=task.mode,
+        model=task.model,
         prompt=task.prompt,
         conversation_id=task.conversation_id,
         iterations_used=task.iterations_used,

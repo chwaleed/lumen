@@ -226,6 +226,10 @@ def submit_task(
         user_id=user.id,
         prompt=payload.prompt,
         mode=payload.mode,
+        # Snapshotted like the ceilings, and for the same reason: the panel's
+        # picker moves between messages, so the row has to remember which
+        # model this one ran on. Everything that prices the run reads it here.
+        model=payload.model,
         conversation_id=None if conversation is None else conversation.id,
         # Snapshotted, so the limits a run started under cannot move under it.
         # `max_tokens` is the CLAMPED one -- the per-run ceiling is only an

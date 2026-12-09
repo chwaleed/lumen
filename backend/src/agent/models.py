@@ -16,6 +16,7 @@ from sqlalchemy import (
 )
 from sqlmodel import Field, SQLModel
 
+from src.agent.catalog import DEFAULT_MODEL
 from src.core.security import utc_now
 
 TASK_QUEUED = "queued"
@@ -149,6 +150,16 @@ class AgentTask(SQLModel, table=True):
 
     prompt: str = Field(sa_column=Column(Text, nullable=False))
     mode: str = Field(sa_column=Column(String(20), nullable=False))
+
+    # Which model ran this message. PER MESSAGE and not per thread, so a
+    # conversation can answer the hard turn on Opus and the follow-up on Haiku.
+    # `budget.py` prices the run's ceiling from this column, which is what
+    # keeps a thread of mixed models correctly priced row by row.
+    #
+    # The server_default is the migration's backfill AND a live default: a row
+    # inserted without a model is the Opus run every row used to be.
+    model: str = Field(default=DEFAULT_MODEL, sa_column=Column(
+        String(40), nullable=False, server_default=DEFAULT_MODEL))
     status: str = Field(default=TASK_QUEUED, sa_column=Column(
         String(20), nullable=False, server_default=TASK_QUEUED))
 

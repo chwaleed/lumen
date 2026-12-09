@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 
+from src.agent.catalog import DEFAULT_MODEL, ModelName
 from src.agent.models import MODE_REVIEW
 
 
@@ -63,6 +64,12 @@ class TaskCreate(BaseModel):
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10_000)
     ]
     mode: Literal["auto", "review"] = MODE_REVIEW
+    # Which model answers THIS message. Per message and not per thread: the
+    # panel's picker sits next to the composer, so a conversation can change
+    # model between turns. Validated against the table rather than taken as a
+    # free string -- an unknown model would be priced at the fallback rate and
+    # might 400 on its first call.
+    model: ModelName = DEFAULT_MODEL
     # The thread this message continues. Absent means a one-off run that seeds
     # from its prompt alone -- the behaviour every run had before threading, and
     # still the behaviour when the panel has no conversation open.
@@ -118,6 +125,10 @@ class TaskResponse(BaseModel):
     id: int
     status: str
     mode: str
+    # The model this run actually used, echoed back so the panel can label a
+    # past message with the model that answered it rather than with whatever
+    # the picker happens to say now.
+    model: str
     prompt: str
     # Which thread this run belongs to, or None for a one-off. The panel needs
     # it to put the run's messages under the right conversation.

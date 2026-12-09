@@ -268,6 +268,47 @@ class TestSubmit:
         assert response.status_code == 201, response.text
         assert response.json()["data"]["mode"] == "review"
 
+    def test_model_defaults_to_opus(self, api) -> None:
+        """A submit that names no model is the behaviour every submit had."""
+        client, _ = api
+        headers = auth(client, "default-model@example.com")
+        project_id = new_project(client, headers)
+
+        response = client.post(
+            f"/projects/{project_id}/agent/tasks",
+            json={"prompt": "do the thing"},
+            headers=headers,
+        )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["data"]["model"] == "claude-opus-5"
+
+    def test_the_chosen_model_is_stored_on_the_row_and_echoed_back(self, api) -> None:
+        """The row, not the settings: review happens later, and the panel has
+        to be able to say which model answered a message it is re-rendering."""
+        client, _ = api
+        headers = auth(client, "chosen-model@example.com")
+        project_id = new_project(client, headers)
+
+        response = submit(client, headers, project_id, model="claude-haiku-4-5")
+
+        assert response.status_code == 201, response.text
+        assert response.json()["data"]["model"] == "claude-haiku-4-5"
+        with db() as session:
+            task = session.get(AgentTask, response.json()["data"]["id"])
+            assert task.model == "claude-haiku-4-5"
+
+    def test_a_model_we_do_not_price_is_a_422(self, api) -> None:
+        """The trust boundary. An unpriced model would spend against a cap
+        computed at someone else's rates."""
+        client, _ = api
+        headers = auth(client, "bogus-model@example.com")
+        project_id = new_project(client, headers)
+
+        response = submit(client, headers, project_id, model="gpt-9")
+
+        assert response.status_code == 422, response.text
+
     def test_an_empty_prompt_is_a_422(self, api) -> None:
         client, _ = api
         headers = auth(client, "blank@example.com")
