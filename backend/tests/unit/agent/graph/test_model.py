@@ -16,6 +16,7 @@ from __future__ import annotations
 import pytest
 
 from src.agent.graph.model import (
+    CACHE_BREAKPOINT_EVERY,
     build_client,
     call_model,
     cost_microdollars,
@@ -235,3 +236,84 @@ class TestBuildClient:
         """
         with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
             build_client(keyless_settings())
+
+
+class TestABreakpointNeverLandsOnThinking:
+    """The 400 a replayed conversation produced:
+
+        messages.1.content.0.thinking.cache_control:
+        Extra inputs are not permitted
+
+    A thinking block rejects `cache_control`, and thinking LEADS an assistant
+    turn -- so a breakpoint landing on the first block of one hits it every
+    time. Unreachable until conversations were replayed, because before that
+    every run started at its own prompt and no earlier assistant turn was in
+    `messages` to be marked.
+    """
+
+    def _marked(self, turns):
+        return [
+            block
+            for turn in turns
+            for block in turn["content"]
+            if "cache_control" in block
+        ]
+
+    def test_a_thinking_block_is_never_marked(self) -> None:
+        """Sized so a breakpoint lands ON the thinking block.
+
+        Breakpoints are placed from the end every CACHE_BREAKPOINT_EVERY
+        blocks, so a transcript of exactly that many + 1 puts one on index 0.
+        Thinking goes there, which is the real 400's position
+        (`messages.1.content.0.thinking`). A shorter transcript cannot
+        discriminate: every breakpoint happens to land on markable content and
+        the old code passes too.
+        """
+        settings = keyless_settings()
+        messages = [
+            {"role": "user", "content": "fix the margins"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": ""},
+                *(
+                    {"type": "text", "text": f"line {n}"}
+                    for n in range(CACHE_BREAKPOINT_EVERY)
+                ),
+            ]},
+        ]
+
+        turns = with_cache_breakpoints(messages, settings)
+
+        for block in self._marked(turns):
+            assert block["type"] not in ("thinking", "redacted_thinking")
+        # And it still cached SOMETHING -- a fix that placed no breakpoints at
+        # all would pass the assertion above while silently ending caching.
+        assert self._marked(turns)
+
+    def test_it_walks_back_to_the_text_below_the_thinking(self) -> None:
+        # Backwards, not forwards: a breakpoint caches everything up to and
+        # including its block, so moving it earlier shortens a valid prefix
+        # while moving it later would cache content not yet sent.
+        settings = keyless_settings()
+        messages = [
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "earlier"},
+                {"type": "thinking", "thinking": ""},
+            ]},
+        ]
+
+        turns = with_cache_breakpoints(messages, settings)
+
+        assert turns[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+        assert "cache_control" not in turns[0]["content"][1]
+
+    def test_a_turn_of_nothing_but_thinking_marks_nothing(self) -> None:
+        # No markable block anywhere: the request loses a cache hit, which is
+        # the right trade against losing the whole call to a 400.
+        settings = keyless_settings()
+        messages = [
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": ""}]},
+        ]
+
+        turns = with_cache_breakpoints(messages, settings)
+
+        assert self._marked(turns) == []

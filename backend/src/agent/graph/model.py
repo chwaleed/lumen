@@ -120,14 +120,48 @@ def with_cache_breakpoints(messages: list, settings: Settings) -> list:
     """
     turns = [{**message, "content": content_blocks(message)} for message in messages]
     blocks = [block for turn in turns for block in turn["content"]]
+    marked: set[int] = set()
     for index in _breakpoint_indices(len(blocks)):
-        # ponytail: a block that is neither a dict nor a pydantic model cannot
-        # carry a marker, so it is skipped rather than crashing the turn. Both
-        # halves of a real transcript normalise to dicts above, so this is a
-        # guard against a future block shape, not a live path.
-        if isinstance(blocks[index], dict):
-            blocks[index]["cache_control"] = {"type": "ephemeral"}
+        target = _markable_at_or_before(blocks, index)
+        # None means every block from here back is unmarkable, and two
+        # breakpoints can also walk back onto the same block. Both are no-ops
+        # rather than errors: a breakpoint that cannot be placed costs a cache
+        # hit, and a duplicate marker would waste one of the four the request
+        # is allowed.
+        if target is not None and target not in marked:
+            blocks[target]["cache_control"] = {"type": "ephemeral"}
+            marked.add(target)
     return turns
+
+
+# A thinking block REJECTS `cache_control` -- "messages.1.content.0.thinking
+# .cache_control: Extra inputs are not permitted", a 400 that kills the run.
+# Thinking leads an assistant turn, so a breakpoint landing on the first block
+# of one hits it every time.
+#
+# This only became reachable when conversations started being replayed: before
+# that every run began at its own prompt, so earlier assistant turns -- and
+# their thinking -- were never in `messages` to be marked.
+UNMARKABLE_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+
+def _markable_at_or_before(blocks: list, index: int) -> int | None:
+    """The nearest block at or before `index` that can carry a marker.
+
+    Walks BACKWARDS rather than forwards: a breakpoint caches everything up to
+    and including its block, so moving it earlier shortens the cached prefix
+    but keeps it valid, while moving it later would cache content the next
+    turn has not sent yet.
+    """
+    while index >= 0:
+        block = blocks[index]
+        # A block that is not a dict cannot carry a marker at all. Both halves
+        # of a real transcript normalise to dicts above, so this is a guard
+        # against a future block shape rather than a live path.
+        if isinstance(block, dict) and block.get("type") not in UNMARKABLE_BLOCK_TYPES:
+            return index
+        index -= 1
+    return None
 
 
 def call_model(
